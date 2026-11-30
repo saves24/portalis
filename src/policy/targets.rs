@@ -76,8 +76,28 @@ const RESERVED_TARGETS: [&str; 25] = [
     "/usr/sbin/umount",
 ];
 
-const PROTECTED_TARGETS: [&str; 32] = [
+const PROTECTED_TARGETS: [&str; 52] = [
+    "/etc/apt",
+    "/etc/dbus-1/system.d",
+    "/etc/ssh/sshd_config.d",
+    "/etc/tmpfiles.d",
+    "/usr/lib/modprobe.d",
+    "/usr/lib/udev",
+    "/var/spool/anacron",
+    "/var/spool/at",
+    "/var/spool/cron",
+    "/usr/local",
     "/etc/portalis",
+    "/etc/update-motd.d",
+    "/etc/grub.d",
+    "/etc/initramfs-tools",
+    "/etc/systemd/system-generators",
+    "/etc/systemd/system.conf.d",
+    "/etc/sysctl.d",
+    "/etc/modules-load.d",
+    "/etc/ssl/certs",
+    "/etc/ca-certificates",
+    "/etc/pki",
     "/etc/sudoers.d",
     "/etc/cron.d",
     "/etc/cron.hourly",
@@ -113,7 +133,7 @@ const PROTECTED_TARGETS: [&str; 32] = [
 
 /// True when the operator accepts protected host paths for this import.
 pub(crate) fn allow_protected_paths() -> bool {
-    crate::util::env_flag("PORTALIS_ALLOW_PROTECTED_PATHS")
+    crate::util::root_env_flag("PORTALIS_ALLOW_PROTECTED_PATHS")
 }
 
 /// True when a live path is reserved for the manager or a root helper.

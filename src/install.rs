@@ -36,7 +36,64 @@ use links::{move_file, relink_after_failed_remove, warn_missing_backup};
 
 /// Undoes activations a crash left half-applied; write commands call this.
 pub fn recover_interrupted(paths: &Paths, db: &crate::db::Db) -> Result<usize> {
+    clear_stale_build_dirs(paths);
     journal::replay(paths, &paths.target_root(), Some(db))
+}
+
+/// Removes build workspaces left by a command that was killed.
+/// The state lock is held.
+fn clear_stale_build_dirs(paths: &Paths) {
+    let Ok(entries) = fs::read_dir(paths.state_dir()) else {
+        return;
+    };
+    let mut stale: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("build-") && entry.path().is_dir() {
+            stale.push(entry.path());
+        }
+    }
+    kill_builders_in(&stale);
+    for dir in stale {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// Kills processes whose working directory or executable sits in a workspace
+/// that the next command is about to remove.
+fn kill_builders_in(workspaces: &[PathBuf]) {
+    if workspaces.is_empty() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|text| text.parse::<i32>().ok()) else {
+            continue;
+        };
+        if pid == std::process::id() as i32 {
+            continue;
+        }
+        let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok();
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok();
+        let inside = cwd.iter().chain(exe.iter()).any(|path| {
+            workspaces
+                .iter()
+                .any(|workspace| path.starts_with(workspace))
+        });
+        if inside {
+            // Safety: the pid names a process working inside a workspace owned
+            // by this manager, and the call only sends a signal.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 /// What stood at a live path before this attempt replaced it.
@@ -92,7 +149,8 @@ pub fn discard_recovery(paths: &Paths) -> Result<usize> {
             let name = entry.file_name().to_string_lossy().to_string();
             let journal = (name.starts_with("activation-journal-")
                 || name.starts_with("operation-journal-"))
-                && name.ends_with(".jsonl");
+                && name.ends_with(".jsonl")
+                || (name.starts_with("rollback-adopted-") && name.ends_with(".json"));
             if !journal {
                 continue;
             }

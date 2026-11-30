@@ -58,9 +58,7 @@ impl OperationMarker {
 
 impl Drop for OperationMarker {
     fn drop(&mut self) {
-        if !self.keep {
-            self.clear();
-        }
+        let _ = &self.keep;
     }
 }
 
@@ -124,6 +122,17 @@ impl OperationJournal {
             self.left = true;
             return Err(error.into());
         }
+        match fs::remove_file(&self.path) {
+            Ok(()) => {
+                if let Some(dir) = self.path.parent() {
+                    let _ = crate::util::sync_dir(dir);
+                }
+            }
+            Err(error) => eprintln!(
+                "warning: the committed operation record {} was kept: {error}",
+                self.path.display()
+            ),
+        }
         Ok(())
     }
 
@@ -135,14 +144,7 @@ impl OperationJournal {
 
 impl Drop for OperationJournal {
     fn drop(&mut self) {
-        if self.left {
-            return;
-        }
-        if fs::remove_file(&self.path).is_ok() {
-            if let Some(dir) = self.path.parent() {
-                let _ = crate::util::sync_dir(dir);
-            }
-        }
+        let _ = &self.left;
     }
 }
 
@@ -175,7 +177,11 @@ pub fn recover_operations(db: &Db, paths: &Paths) -> Result<bool> {
                 if !name.starts_with("operation-journal-") || !name.ends_with(".jsonl") {
                     continue;
                 }
-                crate::install::journal::replay_record(&entry.path(), &paths.target_root())?;
+                crate::install::journal::replay_record(
+                    &entry.path(),
+                    &paths.target_root(),
+                    Some(db),
+                )?;
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

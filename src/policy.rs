@@ -36,10 +36,33 @@ pub fn validate_at(recipe: &Recipe, outcome: &BuildOutcome, target_root: &Path) 
             validate_link(&file.path, target, target_root, &outcome.store_path)?;
         }
     }
+    for dir in &outcome.manifest.dirs {
+        validate_directory_path(&dir.path)?;
+        validate_sensitive_path(&dir.path)?;
+    }
     Ok(())
 }
 
+/// Validates a directory entry: the same component rules as a file path, but a
+/// directory may name a system directory.
+pub(crate) fn validate_directory_path(path: &str) -> Result<()> {
+    validate_path_components(path)
+}
+
+const TOP_LEVEL: [&str; 20] = [
+    "etc", "usr", "bin", "sbin", "lib", "lib32", "lib64", "libx32", "boot", "var", "opt", "srv",
+    "mnt", "media", "root", "home", "proc", "sys", "dev", "run",
+];
+
 fn validate_path(path: &str) -> Result<()> {
+    validate_path_components(path)?;
+    if TOP_LEVEL.contains(&normalise(path).as_str()) {
+        bail!("manifest path names a system directory: {path}");
+    }
+    Ok(())
+}
+
+fn validate_path_components(path: &str) -> Result<()> {
     if path.chars().any(char::is_control) {
         bail!("manifest path holds a control character: {path:?}");
     }

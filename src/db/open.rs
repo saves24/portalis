@@ -185,7 +185,32 @@ impl Db {
         };
         db.migrate_pending_manifest()?;
         db.migrate_link_tables()?;
+        db.migrate_unique_paths()?;
         Ok(db)
+    }
+
+    /// Adds the one-row-per-path indexes when the history has no duplicates.
+    fn migrate_unique_paths(&self) -> Result<()> {
+        for (table, index) in [
+            ("files", "files_path_unique"),
+            ("pending_files", "pending_files_path_unique"),
+        ] {
+            let duplicates: i64 = self.conn.query_row(
+                &format!("SELECT COUNT(*) FROM (SELECT path FROM {table} GROUP BY path HAVING COUNT(*) > 1)"),
+                [],
+                |row| row.get(0),
+            )?;
+            if duplicates > 0 {
+                eprintln!(
+                    "warning: {table} records {duplicates} path(s) more than once; the unique index is not created"
+                );
+                continue;
+            }
+            self.conn.execute_batch(&format!(
+                "CREATE UNIQUE INDEX IF NOT EXISTS {index} ON {table}(path)"
+            ))?;
+        }
+        Ok(())
     }
 
     /// Adds the staged manifest column to databases that predate it.

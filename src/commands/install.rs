@@ -214,29 +214,43 @@ fn sign_manifest(
     let canonical = outcome.manifest.canonical_bytes()?;
     let signature = sign::sign_bytes(&canonical, paths)?;
     let trusted = sign::has_trusted_keys(&paths.trusted_keys())?;
-    if !trusted {
-        eprintln!(
-            "warning: no trusted keys in {}; accepting an unsigned package",
-            paths.trusted_keys().display()
-        );
-    }
-    if trusted || require_signature(paths)? {
-        match signature.as_deref() {
-            Some(sig) => {
-                if !sign::verify_bytes(&canonical, sig, &paths.trusted_keys())? {
-                    return Err(crate::error::Coded::new(
-                        crate::error::Code::SignatureRequired,
-                        format!("signature verification failed for {}", recipe.package.name),
-                    )
-                    .into());
+    match signature.as_deref() {
+        Some(sig) => {
+            if !trusted {
+                if allow_unsigned {
+                    say!("signed   not stored: no trusted key accepts it");
+                    return Ok(None);
                 }
-                say!("signed   verified");
+                return Err(crate::error::Coded::new(
+                    crate::error::Code::SignatureRequired,
+                    format!(
+                        "the build was signed but no trusted key can verify it; add its public key to {} or set PORTALIS_ALLOW_UNSIGNED=1",
+                        paths.trusted_keys().display()
+                    ),
+                )
+                .into());
             }
-            None => {
+            if !sign::verify_bytes(&canonical, sig, &paths.trusted_keys())? {
+                return Err(crate::error::Coded::new(
+                    crate::error::Code::SignatureRequired,
+                    format!("signature verification failed for {}", recipe.package.name),
+                )
+                .into());
+            }
+            say!("signed   verified");
+        }
+        None => {
+            if !trusted && !require_signature(paths)? {
+                eprintln!(
+                    "warning: {} {} is unsigned; trusted keys are not configured",
+                    recipe.package.name, recipe.package.version
+                );
+            }
+            if trusted || require_signature(paths)? {
                 if !allow_unsigned {
                     return Err(crate::error::Coded::new(
                         crate::error::Code::SignatureRequired,
-                        "trusted keys are configured but this build is unsigned \
+                        "a signature is required but this build is unsigned \
                          (set PORTALIS_ALLOW_UNSIGNED=1 to override)",
                     )
                     .into());
@@ -458,4 +472,174 @@ impl Drop for TempPayload {
             let _ = std::fs::remove_dir_all(work);
         }
     }
+}
+
+/// Routes an install between the host and an alcove.
+pub(crate) fn install_dispatch(
+    target: String,
+    archive: Option<String>,
+    work: bool,
+    paths: &Paths,
+    db: &mut db::Db,
+) -> Result<()> {
+    if work {
+        if archive.is_some() {
+            bail!("--work takes one archive");
+        }
+        return install_in_alcove(crate::alcove::DEFAULT, &target, true);
+    }
+    match archive {
+        None if target == "alcove" => create_alcove(crate::alcove::DEFAULT),
+        None => install_cmd(paths, db, target),
+        Some(name) if target == "alcove" => create_alcove(&name),
+        Some(file) => install_in_alcove(&target, &file, false),
+    }
+}
+
+fn create_alcove(name: &str) -> Result<()> {
+    let root = crate::alcove::ensure(name)?;
+    say!("alcove   {name} at {}", root.display());
+    let names = crate::alcove::list()?;
+    say!("alcoves  {}", names.join(", "));
+    if name == crate::alcove::DEFAULT {
+        say!("next     moirse install --work <archive>");
+    } else {
+        say!("next     moirse install {name} <archive>");
+    }
+    Ok(())
+}
+
+fn install_in_alcove(name: &str, archive: &str, create: bool) -> Result<()> {
+    let root = crate::alcove::path(name)?;
+    if create {
+        crate::alcove::ensure(name)?;
+    } else if !crate::alcove::exists(name)? {
+        bail!("alcove {name} does not exist; run moirse install alcove {name}");
+    }
+    let host = Paths::new();
+    let paths = Paths::at(root).with_config_root(host.root);
+    paths.ensure_layout()?;
+    std::fs::create_dir_all(paths.target_root().join("apps"))
+        .context("creating the policy directory")?;
+    let _lock = crate::util::lock_state(&paths.state_dir())?;
+    let mut db = db::Db::open(&paths, db::Access::Write)?;
+    crate::install::recover_operations(&db, &paths)?;
+    let _ = crate::install::recover_interrupted(&paths, &db)?;
+    install_cmd(&paths, &mut db, archive.to_string())?;
+    let entries = match crate::commands::entries::refresh(name, &db) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!("warning: entry points were not written: {error:#}");
+            Vec::new()
+        }
+    };
+    if !entries.is_empty() {
+        for line in entries {
+            say!("{line}");
+        }
+        say!(
+            "note     sandbox policy in {}",
+            paths.target_root().join("apps").display()
+        );
+    }
+    Ok(())
+}
+
+/// The switches a remove command carries.
+pub(crate) struct RemoveOptions {
+    pub(crate) purge: bool,
+    pub(crate) pending_only: bool,
+    pub(crate) force: bool,
+}
+
+/// Routes a remove between the host and an alcove.
+pub(crate) fn remove_dispatch(
+    first: Option<String>,
+    package: Option<String>,
+    work: bool,
+    alcove: Option<String>,
+    options: &RemoveOptions,
+    paths: &Paths,
+    db: &mut db::Db,
+) -> Result<()> {
+    if let Some(alcove) = alcove {
+        if first.is_some() || work || package.is_some() || options.pending_only || options.purge {
+            bail!("--alcove takes no name, package, --work, --pending or --purge");
+        }
+        return remove_alcove(&alcove, options.force);
+    }
+    let first = first.ok_or_else(|| anyhow::anyhow!("missing NAME"))?;
+    if work {
+        if package.is_some() {
+            bail!("--work takes one package");
+        }
+        return remove_in_alcove(crate::alcove::DEFAULT, &first, options);
+    }
+    match package {
+        None => remove_host(&first, db, paths, options),
+        Some(pkg) => remove_in_alcove(&first, &pkg, options),
+    }
+}
+
+fn remove_alcove(name: &str, force: bool) -> Result<()> {
+    let root = crate::alcove::path(name)?;
+    if !crate::alcove::exists(name)? {
+        bail!("alcove {name} does not exist");
+    }
+    let paths = Paths::at(root.clone());
+    let _lock = crate::util::lock_state(&paths.state_dir())?;
+    let packages = match db::Db::open(&paths, db::Access::Read) {
+        Ok(db) => db.packages()?.len() + db.pending_packages()?.len(),
+        Err(error) if !paths.db_file().exists() => {
+            let _ = error;
+            0
+        }
+        Err(error) if force => {
+            eprintln!(
+                "warning: the alcove database could not be read ({error:#}); deleting anyway"
+            );
+            0
+        }
+        Err(error) => return Err(error),
+    };
+    if packages > 0 && !force {
+        bail!("alcove {name} holds {packages} package(s); add --force to delete it");
+    }
+    std::fs::remove_dir_all(&root).with_context(|| format!("removing {}", root.display()))?;
+    for line in crate::commands::entries::remove_alcove(name)? {
+        say!("{line}");
+    }
+    say!("alcove    removed {}", root.display());
+    Ok(())
+}
+
+fn remove_host(name: &str, db: &mut db::Db, paths: &Paths, options: &RemoveOptions) -> Result<()> {
+    if options.pending_only {
+        return install::drop_staged(name, db);
+    }
+    install::ensure_index(db, paths)?;
+    install::sync_depends(db, paths)?;
+    install::remove(name, db, paths, options.purge, options.force)
+}
+
+fn remove_in_alcove(name: &str, pkg: &str, options: &RemoveOptions) -> Result<()> {
+    let root = crate::alcove::path(name)?;
+    if !crate::alcove::exists(name)? {
+        bail!("alcove {name} does not exist");
+    }
+    let host = Paths::new();
+    let paths = Paths::at(root).with_config_root(host.root);
+    let _lock = crate::util::lock_state(&paths.state_dir())?;
+    let db = db::Db::open(&paths, db::Access::Write)?;
+    if options.pending_only {
+        install::drop_staged(pkg, &db)?;
+    } else {
+        crate::install::recover_operations(&db, &paths)?;
+        let _ = crate::install::recover_interrupted(&paths, &db)?;
+        install::remove(pkg, &db, &paths, options.purge, options.force)?;
+    }
+    for line in crate::commands::entries::refresh(name, &db)? {
+        say!("{line}");
+    }
+    Ok(())
 }

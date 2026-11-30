@@ -48,10 +48,10 @@ fn extract_with_times<R: Read>(reader: &mut R, root: &Path, preserve_times: bool
             if member.kind == Kind::Directory {
                 continue;
             }
-            bail!("archive member has no usable path: {}", member.path);
+            bail!("archive member has no usable path: {:?}", member.path);
         }
         let Some((name, dirs)) = parts.split_last() else {
-            bail!("archive member has no usable path: {}", member.path);
+            bail!("archive member has no usable path: {:?}", member.path);
         };
         let dir = ensure_dirs(root_fd, dirs)?;
         let name_c = std::ffi::CString::new(name.as_str())?;
@@ -70,7 +70,7 @@ fn extract_with_times<R: Read>(reader: &mut R, root: &Path, preserve_times: bool
             Kind::Symlink => create_symlink(dir.as_raw_fd(), &name_c, &member)?,
             Kind::HardLink => create_hardlink(root_fd, dir.as_raw_fd(), &name_c, &member)?,
             Kind::Unsupported(kind) => bail!(
-                "archive member {} has an unsupported type ({kind})",
+                "archive member {:?} has an unsupported type ({kind})",
                 member.path
             ),
         }
@@ -133,7 +133,7 @@ fn create_directory(
         // Safety: fd came from openat above and is not used again.
         unsafe { libc::close(fd) };
     }
-    directories.push((parts.to_vec(), member.mode & 0o7777, member.mtime));
+    directories.push((parts.to_vec(), member.mode & 0o1777, member.mtime));
     Ok(())
 }
 
@@ -321,7 +321,7 @@ fn ensure_link_stays_inside(path: &str, target: &str) -> Result<()> {
             ".." => {
                 budget -= 1;
                 if budget < 0 {
-                    bail!("archive member {path} links outside the tree: {target}");
+                    bail!("archive member {path:?} links outside the tree: {target:?}");
                 }
             }
             _ => budget += 1,
@@ -333,7 +333,7 @@ fn ensure_link_stays_inside(path: &str, target: &str) -> Result<()> {
 /// Splits a member path, refusing anything that could leave the tree.
 fn safe_parts(path: &str) -> Result<Vec<String>> {
     if path.starts_with('/') {
-        bail!("archive member has an absolute path: {path}");
+        bail!("archive member has an absolute path: {path:?}");
     }
     let mut parts = Vec::new();
     for part in path.split('/') {

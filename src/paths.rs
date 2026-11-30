@@ -25,6 +25,7 @@ pub fn is_recipe(path: &Path) -> bool {
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub root: PathBuf,
+    config_root: PathBuf,
 }
 
 impl Default for Paths {
@@ -80,14 +81,34 @@ fn close_directory(path: &Path, mode: u32) -> Result<()> {
 
 impl Paths {
     pub fn new() -> Self {
+        let root = root_from(std::env::var_os("PORTALIS_ROOT"));
         Self {
-            root: root_from(std::env::var_os("PORTALIS_ROOT")),
+            config_root: root.clone(),
+            root,
         }
     }
 
     /// Builds a path set rooted at `root`, used by tests and sandboxes.
     pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root = root.into();
+        Self {
+            config_root: root.clone(),
+            root,
+        }
+    }
+
+    /// Reads policy, trusted keys and the signing key from `root`.
+    pub fn with_config_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.config_root = root.into();
+        self
+    }
+
+    pub(crate) fn config_etc(&self) -> PathBuf {
+        if self.config_root == Path::new("/") {
+            PathBuf::from(ETC_DIR)
+        } else {
+            self.config_root.join(ETC_DIR.trim_start_matches('/'))
+        }
     }
 
     /// Prepends the configured root to an absolute path inside it.
@@ -112,7 +133,7 @@ impl Paths {
     }
 
     pub fn config_file(&self) -> PathBuf {
-        self.etc().join(CONFIG_NAME)
+        self.config_etc().join(CONFIG_NAME)
     }
 
     pub fn recipe_file(&self, name: &str) -> PathBuf {
@@ -120,11 +141,11 @@ impl Paths {
     }
 
     pub fn recipes(&self) -> PathBuf {
-        self.etc().join("packages")
+        self.config_etc().join("packages")
     }
 
     pub fn trusted_keys(&self) -> PathBuf {
-        self.etc().join("trusted-keys")
+        self.config_etc().join("trusted-keys")
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -210,6 +231,29 @@ fn root_from(value: Option<std::ffi::OsString>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Identity of a live path without following its final component: the parent
+/// directory's device/inode plus the file name. A bind mount can expose the same
+/// directory under more than one absolute path, while `canonicalize` may still
+/// return different spellings for the two views.
+pub(crate) fn location_id(path: &Path) -> Option<(u64, u64, std::ffi::OsString)> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_os_string();
+    let meta = std::fs::metadata(parent).ok()?;
+    Some((meta.dev(), meta.ino(), name))
+}
+
+impl Paths {
+    /// True when this path set is an alcove.
+    pub(crate) fn is_alcove(&self) -> bool {
+        self.root
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .map(|name| name == "alcoves")
+            .unwrap_or(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +281,20 @@ mod tests {
             .ensure_layout()
             .expect_err("symlinked layout accepted");
         assert!(format!("{error}").contains("symlink"), "{error:#}");
+    }
+
+    #[test]
+    fn alias_paths_have_the_same_location_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).expect("real");
+        let file = real.join("file");
+        std::fs::write(&file, b"x").expect("file");
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).expect("alias");
+        assert_eq!(
+            location_id(&real.join("file")),
+            location_id(&alias.join("file"))
+        );
     }
 }

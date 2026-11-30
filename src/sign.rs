@@ -5,7 +5,7 @@ use std::path::Path;
 
 const PRIVATE_KEY: &str = "signing.key";
 pub fn sign_bytes(data: &[u8], paths: &crate::Paths) -> Result<Option<String>> {
-    let key_path = paths.etc().join(PRIVATE_KEY);
+    let key_path = paths.config_etc().join(PRIVATE_KEY);
     if !key_path.exists() {
         return Ok(None);
     }

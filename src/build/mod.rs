@@ -147,7 +147,6 @@ struct PreparedBuild {
 
 fn prepare_build(
     recipe: &Recipe,
-    paths: &Paths,
     dep_stores: &[PathBuf],
     work: &Path,
     source: &mut fs::File,
@@ -156,8 +155,7 @@ fn prepare_build(
     validate_writable(recipe)?;
     validate_read(recipe)?;
     let deps = dependency_mounts(recipe, dep_stores)?;
-    let build_root = crate::build_container::base(paths)?;
-    let sandbox_policy = sandbox_policy(recipe, work, build_root.as_deref(), &deps);
+    let sandbox_policy = sandbox_policy(recipe, work, &deps);
     let creds = build_user();
     // Unpacking and patching write the source tree with the lower privileges.
     let fs_creds = unpack_user();
@@ -204,6 +202,67 @@ fn execute_build(
     Ok(())
 }
 
+/// The workspace a fresh build runs in, with the guards that clean it up.
+struct Workspace {
+    _descendants: BuildDescendants,
+    _scrub: crate::scrub::LogScrub,
+    dir: tempfile::TempDir,
+    scrub_paths: bool,
+    scrub_map: Vec<(String, String)>,
+}
+
+fn open_workspace(paths: &Paths, log_path: &Path, log: &mut std::fs::File) -> Result<Workspace> {
+    let dir = tempfile::Builder::new()
+        .prefix("build-")
+        .tempdir_in(paths.state_dir())
+        .context("creating build directory")?;
+    let (scrub_paths, scrub_map, scrub) = scrub_logger(paths, dir.path(), log_path);
+    let descendants = BuildDescendants;
+    log_limits(paths, dir.path(), log)?;
+    Ok(Workspace {
+        _descendants: descendants,
+        _scrub: scrub,
+        dir,
+        scrub_paths,
+        scrub_map,
+    })
+}
+
+/// The inputs of one prebuilt package import.
+struct BinaryJob<'a> {
+    recipe: &'a Recipe,
+    source: &'a mut std::fs::File,
+    source_sha: &'a str,
+    recipe_sha: &'a str,
+    source_path: &'a Path,
+    paths: &'a Paths,
+    log_path: &'a Path,
+    work: &'a Path,
+    scrub_paths: bool,
+    scrub_map: &'a [(String, String)],
+    local: Option<&'a LocalFlags>,
+    allow_path_leak: bool,
+    log: &'a mut std::fs::File,
+}
+
+fn build_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
+    install_binary(
+        job.recipe,
+        job.source_path,
+        job.source,
+        job.source_sha,
+        job.recipe_sha,
+        job.paths,
+        job.log_path,
+        job.work,
+        job.scrub_paths,
+        job.scrub_map,
+        job.local,
+        job.allow_path_leak,
+        job.log,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     recipe: &Recipe,
@@ -238,36 +297,30 @@ pub fn build(
         store_path: planned_store,
         rpath: rpath_entries,
     } = plan;
-    let work = tempfile::Builder::new()
-        .prefix("build-")
-        .tempdir_in(paths.state_dir())
-        .context("creating build directory")?;
-    let (scrub_paths, scrub_map, _scrub) = scrub_logger(paths, work.path(), &log_path);
-    let _descendants = BuildDescendants;
-    // ceilings apply to binary packages too: install_binary reads them
-    log_limits(paths, work.path(), &mut log)?;
+    let workspace = open_workspace(paths, &log_path, &mut log)?;
+    let scrub_paths = workspace.scrub_paths;
+    let scrub_map = &workspace.scrub_map;
     if recipe.source.kind == "binary" {
-        return install_binary(
+        return build_binary(BinaryJob {
             recipe,
+            source: &mut source,
+            source_sha: &source_sha,
+            recipe_sha: &recipe_sha,
             source_path,
-            &mut source,
-            &source_sha,
-            &recipe_sha,
             paths,
-            &log_path,
-            work.path(),
+            log_path: &log_path,
+            work: workspace.dir.path(),
             scrub_paths,
-            &scrub_map,
+            scrub_map,
             local,
             allow_path_leak,
-            &mut log,
-        );
+            log: &mut log,
+        });
     }
     let prepared = prepare_build(
         recipe,
-        paths,
         dep_stores,
-        work.path(),
+        workspace.dir.path(),
         &mut source,
         &mut log,
     )?;
@@ -281,7 +334,7 @@ pub fn build(
         &prepared.deps,
     );
     let (eff_cflags, eff_rustflags) =
-        compiler_envs(recipe, local, &mut envs, scrub_paths, work.path());
+        compiler_envs(recipe, local, &mut envs, scrub_paths, workspace.dir.path());
     refresh_makeflags(&mut envs, recipe);
     execute_build(recipe, &prepared, &envs, &rpath_entries, &mut log)?;
     let mut allowed = vec![planned_store.clone()];
@@ -289,7 +342,7 @@ pub fn build(
     check_scrubbed(
         &prepared.stage,
         scrub_paths,
-        &scrub_map,
+        scrub_map,
         &allowed,
         allow_path_leak,
     )?;

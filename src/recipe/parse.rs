@@ -159,7 +159,36 @@ fn validate_names(recipe: &Recipe) -> Result<()> {
     {
         bail!("source.dir must be a relative path without '..'");
     }
+    for dependency in &recipe.package.depends {
+        if dependency.is_empty()
+            || dependency.contains('/')
+            || has_parent_component(dependency)
+            || dependency
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            bail!("package.depends holds an unsafe package name: {dependency:?}");
+        }
+    }
+    const RESERVED_ENV: [&str; 7] = [
+        "PATH",
+        "HOME",
+        "DESTDIR",
+        "PREFIX",
+        "SRCDIR",
+        "LD_PRELOAD",
+        "TMPDIR",
+    ];
+    for name in recipe.build.env.keys() {
+        if RESERVED_ENV.contains(&name.as_str()) {
+            bail!("build.env may not set {name}");
+        }
+    }
     Ok(())
+}
+
+fn is_hex_digest(value: &str) -> bool {
+    value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn validate_cargo_args(recipe: &Recipe) -> Result<()> {
@@ -198,7 +227,7 @@ fn validate_patch_names(recipe: &Recipe) -> Result<()> {
         if patch.file.is_empty() || patch.file.contains('/') || has_parent_component(&patch.file) {
             bail!("patch.file must be a plain name");
         }
-        if patch.sha256.len() != 64 {
+        if patch.sha256.len() != 64 || !is_hex_digest(&patch.sha256) {
             bail!("patch.sha256 must be a 64 character hex digest");
         }
     }
@@ -348,7 +377,7 @@ fn normalise_read_path(path: &str) -> Result<String> {
 }
 
 fn validate_kinds(recipe: &Recipe) -> Result<()> {
-    if recipe.source.sha256.len() != 64 {
+    if recipe.source.sha256.len() != 64 || !is_hex_digest(&recipe.source.sha256) {
         bail!("source.sha256 must be a 64 character hex digest");
     }
     match recipe.source.kind.as_str() {

@@ -5,7 +5,7 @@ use crate::elf::host_library_dirs;
 use crate::paths::Paths;
 use crate::recipe::Recipe;
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod files;
 mod manifest;
@@ -61,6 +61,10 @@ pub(crate) fn verify(db: &Db, paths: &Paths) -> Result<()> {
     let mut problems = 0usize;
     for line in leftover_problems(db, paths)? {
         say!("{line}");
+        problems += 1;
+    }
+    for path in db.duplicate_paths()? {
+        say!("DUPLICATE {path} is recorded by more than one package");
         problems += 1;
     }
     // a database written before manifests were stored has no rows for anything:
@@ -122,6 +126,7 @@ pub(crate) fn verify(db: &Db, paths: &Paths) -> Result<()> {
         }
     }
     problems += runpath_problems(db, &store, &host_dirs)?;
+    problems += unrecorded_links(db, paths, &target_root)?;
     if problems == 0 {
         say!("verified {} packages: clean", db.packages()?.len());
         return Ok(());
@@ -131,4 +136,77 @@ pub(crate) fn verify(db: &Db, paths: &Paths) -> Result<()> {
 
 pub(crate) fn is_preserved(list: &[String], path: &str) -> bool {
     list.iter().any(|p| path == p)
+}
+
+/// Live symlinks that point into the store but hold no ledger row.
+fn unrecorded_links(db: &Db, paths: &Paths, target_root: &Path) -> Result<usize> {
+    use std::collections::HashSet;
+    let store = std::fs::canonicalize(paths.store()).unwrap_or_else(|_| paths.store());
+    let mut recorded = HashSet::new();
+    let mut recorded_paths: HashSet<PathBuf> = HashSet::new();
+    for (_, path, target) in db.all_files()? {
+        if target.is_empty() {
+            continue;
+        }
+        let path = paths.under_path(Path::new(&path));
+        if let Some(id) = crate::paths::location_id(&path) {
+            recorded.insert(id);
+        }
+        recorded_paths.insert(path);
+    }
+    let mut problems = 0usize;
+    let store_etc = paths.store_etc();
+    for entry in walkdir::WalkDir::new(target_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.path().starts_with(&store) || entry.path().starts_with(&store_etc) {
+                return false;
+            }
+            entry.depth() != 1
+                || !matches!(
+                    entry.file_name().to_str(),
+                    Some("proc") | Some("sys") | Some("dev")
+                )
+        })
+    {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                let denied = error
+                    .io_error()
+                    .map(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+                    .unwrap_or(false);
+                if denied {
+                    continue;
+                }
+                return Err(error.into());
+            }
+        };
+        if !entry.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            entry.path().parent().unwrap_or(Path::new("/")).join(target)
+        };
+        let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        let recorded_entry = crate::paths::location_id(entry.path())
+            .map(|id| recorded.contains(&id))
+            .unwrap_or(false)
+            || recorded_paths.contains(entry.path());
+        if !resolved.starts_with(&store) || recorded_entry {
+            continue;
+        }
+        say!(
+            "EXTRA    {} points into the store but holds no ledger row",
+            entry.path().display()
+        );
+        problems += 1;
+    }
+    Ok(problems)
 }

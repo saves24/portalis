@@ -2,14 +2,18 @@
 use super::{drop_journal, Entry, Previous, COMMIT, PREFIX};
 use crate::links::{live_path, remove_in_live};
 use crate::paths::Paths;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::Path;
 
 /// Undoes one record a command wrote before it rewrote the tree; answers how
 /// many paths it put back and keeps the record when one cannot be.
-pub(crate) fn replay_record(path: &Path, target_root: &Path) -> Result<usize> {
-    replay_file(path, target_root, None, true)
+pub(crate) fn replay_record(
+    path: &Path,
+    target_root: &Path,
+    db: Option<&crate::db::Db>,
+) -> Result<usize> {
+    replay_file(path, target_root, db, true)
 }
 
 /// Undoes every activation a crash left half-applied, and answers how many
@@ -76,6 +80,11 @@ pub(super) fn replay_file(
                 return Ok(0);
             }
         }
+        let store = if db.is_some() {
+            header_store(&text)
+        } else {
+            None
+        };
         let mut failed = false;
         let mut damaged = false;
         let torn_tail = !text.ends_with('\n');
@@ -111,7 +120,7 @@ pub(super) fn replay_file(
                 );
                 continue;
             }
-            match undo(&plan, target_root, reverse) {
+            match undo(&plan, target_root, reverse, store.as_deref(), journal) {
                 Ok(count) => restored += count,
                 Err(error) => {
                     failed = true;
@@ -212,25 +221,96 @@ pub(super) fn landed(db: Option<&crate::db::Db>, text: &str) -> Result<bool> {
         .unwrap_or(false))
 }
 
-fn undo(plan: &Entry, target_root: &Path, recreate: bool) -> Result<usize> {
+fn undo(
+    plan: &Entry,
+    target_root: &Path,
+    recreate: bool,
+    store: Option<&str>,
+    journal: &Path,
+) -> Result<usize> {
     let live = live_path(target_root, &plan.path);
     let installed = matches!(
         fs::symlink_metadata(&live).map(|meta| meta.file_type().is_symlink()),
         Ok(true)
     );
     match &plan.previous {
-        Previous::Displaced { backup } => undo_displaced(target_root, plan, backup, &live),
-        Previous::Restored { backup } => undo_restored(plan, backup, &live),
-        Previous::Symlink { target } => {
-            undo_symlink(target_root, plan, target, &live, installed, recreate)
+        Previous::Displaced { backup } => {
+            undo_displaced(target_root, plan, backup, &live, store, journal)
         }
-        Previous::Missing => undo_missing(target_root, plan, installed),
+        Previous::Restored { backup } => undo_restored(plan, backup, &live, journal),
+        Previous::Symlink { target } => {
+            undo_symlink(target_root, plan, target, &live, installed, recreate, store)
+        }
+        Previous::Missing => undo_missing(target_root, plan, installed, store),
     }
 }
 
+/// The store directory a journal header names, when it names one.
+fn header_store(text: &str) -> Option<String> {
+    let line = text.lines().next()?;
+    let store = line.split_whitespace().last()?;
+    if store.starts_with('/') {
+        Some(store.to_string())
+    } else {
+        None
+    }
+}
+
+/// True when `live` is missing or still points into `store`.
+fn still_ours(target_root: &Path, live: &Path, store: Option<&str>) -> bool {
+    let Some(store) = store else {
+        return true;
+    };
+    match fs::symlink_metadata(live) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(live) {
+            Ok(target) => {
+                let text = target.to_string_lossy().to_string();
+                let relative = target
+                    .strip_prefix(target_root)
+                    .map(|rest| format!("/{}", rest.display()))
+                    .unwrap_or(text.clone());
+                Path::new(&relative).starts_with(Path::new(store))
+                    || Path::new(&text).starts_with(Path::new(store))
+            }
+            Err(_) => false,
+        },
+        Ok(_) => false,
+        Err(_) => false,
+    }
+}
+
+/// Resolves a backup path a journal records, refusing one outside the backup area.
+fn checked_backup(journal: &Path, backup: &str) -> Result<std::path::PathBuf> {
+    let root = journal
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("journal has no parent"))?
+        .join("backup");
+    let candidate = std::path::PathBuf::from(backup);
+    if !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        bail!("journal backup path is not a plain absolute path: {backup}");
+    }
+    if !candidate.starts_with(&root) {
+        bail!("journal backup path leaves the backup area: {backup}");
+    }
+    Ok(candidate)
+}
+
 /// Puts back what a displaced live path held.
-fn undo_displaced(target_root: &Path, plan: &Entry, backup: &str, live: &Path) -> Result<usize> {
-    let backup = Path::new(backup);
+fn undo_displaced(
+    target_root: &Path,
+    plan: &Entry,
+    backup: &str,
+    live: &Path,
+    store: Option<&str>,
+    journal: &Path,
+) -> Result<usize> {
+    let backup = checked_backup(journal, backup)?;
+    let backup = backup.as_path();
     if !backup.exists() {
         // a regular file at the live path is the restored one; anything
         // else cannot be confirmed
@@ -249,6 +329,13 @@ fn undo_displaced(target_root: &Path, plan: &Entry, backup: &str, live: &Path) -
             )
             .into())
         };
+    }
+    if !still_ours(target_root, live, store) {
+        eprintln!(
+            "warning: {} no longer points into the recorded store; it was left in place",
+            plan.path
+        );
+        return Ok(0);
     }
     remove_in_live(target_root, &plan.path).with_context(|| format!("clearing {}", plan.path))?;
     if backup.is_dir() {
@@ -269,8 +356,9 @@ fn undo_displaced(target_root: &Path, plan: &Entry, backup: &str, live: &Path) -
 }
 
 /// Puts a restored original back into the backup area.
-fn undo_restored(plan: &Entry, backup: &str, live: &Path) -> Result<usize> {
-    let backup = Path::new(backup);
+fn undo_restored(plan: &Entry, backup: &str, live: &Path, journal: &Path) -> Result<usize> {
+    let backup = checked_backup(journal, backup)?;
+    let backup = backup.as_path();
     let meta = match fs::symlink_metadata(live) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -320,6 +408,7 @@ fn undo_symlink(
     live: &Path,
     installed: bool,
     recreate: bool,
+    store: Option<&str>,
 ) -> Result<usize> {
     // the path held a link before, and it goes back pointing where it did
     if !installed {
@@ -329,6 +418,13 @@ fn undo_symlink(
         }
         return Ok(0);
     }
+    if !still_ours(target_root, live, store) {
+        eprintln!(
+            "warning: {} was changed after the interruption; it was left in place",
+            plan.path
+        );
+        return Ok(0);
+    }
     remove_in_live(target_root, &plan.path).with_context(|| format!("clearing {}", plan.path))?;
     crate::links::safe_symlink(target_root, &plan.path, target)
         .with_context(|| format!("pointing {} at {target}", plan.path))?;
@@ -336,8 +432,21 @@ fn undo_symlink(
 }
 
 /// Clears a path the record says was absent before.
-fn undo_missing(target_root: &Path, plan: &Entry, installed: bool) -> Result<usize> {
+fn undo_missing(
+    target_root: &Path,
+    plan: &Entry,
+    installed: bool,
+    store: Option<&str>,
+) -> Result<usize> {
     if !installed {
+        return Ok(0);
+    }
+    let live = live_path(target_root, &plan.path);
+    if !still_ours(target_root, &live, store) {
+        eprintln!(
+            "warning: {} was created after the interruption; it was left in place",
+            plan.path
+        );
         return Ok(0);
     }
     remove_in_live(target_root, &plan.path).with_context(|| format!("clearing {}", plan.path))?;

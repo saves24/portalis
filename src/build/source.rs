@@ -97,9 +97,15 @@ pub(crate) fn recipe_hash(
         hasher.update(b"host-abi\0");
         hasher.update(crate::host_abi::fingerprint()?.as_bytes());
         hasher.update(b"\0");
-        hasher.update(b"rootfs\0");
-        hasher.update(crate::rootfs::image_digest().unwrap_or("none").as_bytes());
-        hasher.update(b"\0");
+        // Constant marker for builds without an image.
+        hasher.update(b"rootfs\0none\0");
+        hasher.update(b"view\0");
+        for (host, inside) in crate::util::sandbox::read_only_view() {
+            hasher.update(host.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(inside.as_bytes());
+            hasher.update(b"\0");
+        }
     }
     // Hashes the scrub switch.
     hasher.update(b"scrub\0");
@@ -124,7 +130,7 @@ pub(crate) fn recipe_hash(
         .collect())
 }
 
-/// Compiler mappings: the build tree only.
+/// Compiler mappings: the workspace to /build and the target root to /.
 pub(super) fn flag_mappings(work: &Path) -> Vec<(String, String)> {
     vec![(work.to_string_lossy().to_string(), "/build".to_string())]
 }

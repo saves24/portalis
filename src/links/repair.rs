@@ -74,7 +74,7 @@ pub(crate) fn repair_links(db: &Db, paths: &Paths) -> Result<()> {
                     // A package-owned link keeps its own target; a link into the
                     // package store follows the store that owns the row.
                     if current != desired
-                        && current.starts_with(&store_root)
+                        && Path::new(&current).starts_with(Path::new(&store_root))
                         && !resolves_inside(&live, &current, &pkg.store_path)
                     {
                         crate::policy::validate_link_target(
@@ -105,7 +105,10 @@ pub(crate) fn repair_links(db: &Db, paths: &Paths) -> Result<()> {
                     missing += 1;
                 }
             }
-            if rewrote && link_target.starts_with(&store_root) && link_target != desired {
+            if rewrote
+                && Path::new(&link_target).starts_with(Path::new(&store_root))
+                && link_target != desired
+            {
                 db.set_file_target(&pkg.name, &path, &desired)?;
             }
         }

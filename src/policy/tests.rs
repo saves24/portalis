@@ -239,3 +239,37 @@ fn a_link_into_etc_is_not_a_protected_target() {
         Path::new("/")
     ));
 }
+
+#[test]
+fn a_top_level_system_directory_is_refused() {
+    let error =
+        validate(&recipe(""), &outcome(file("/etc"))).expect_err("top-level directory accepted");
+    assert!(format!("{error}").contains("system directory"));
+}
+
+#[test]
+fn an_apt_drop_in_is_refused() {
+    let error = validate(
+        &recipe(""),
+        &outcome(file("/etc/apt/apt.conf.d/99evil.conf")),
+    )
+    .expect_err("apt drop-in accepted");
+    assert!(format!("{error}").contains("host-sensitive"));
+}
+
+#[test]
+fn a_root_crontab_is_refused() {
+    let error = validate(&recipe(""), &outcome(file("/var/spool/cron/crontabs/root")))
+        .expect_err("root crontab accepted");
+    assert!(format!("{error}").contains("host-sensitive"));
+}
+
+#[test]
+fn an_sshd_drop_in_is_refused() {
+    let error = validate(
+        &recipe(""),
+        &outcome(file("/etc/ssh/sshd_config.d/99evil.conf")),
+    )
+    .expect_err("sshd drop-in accepted");
+    assert!(format!("{error}").contains("host-sensitive"));
+}

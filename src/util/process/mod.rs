@@ -8,6 +8,7 @@ mod sandbox;
 
 pub(crate) use run::BUILD_PATH;
 pub use run::{capture_unprivileged, run_logged_as, run_unprivileged};
+pub(crate) use sandbox::{alcove_child_setup, socket_filter};
 
 /// Resolves a host helper from a system directory with root ownership.
 pub(crate) fn trusted_program(name: &str) -> Option<std::path::PathBuf> {

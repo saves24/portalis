@@ -115,16 +115,23 @@ fn write_recovery(
         signature: signature.to_string(),
         entries: entries.to_vec(),
     };
+    let temporary = path.with_file_name(format!(
+        ".{}-{}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
     let mut file = fs::OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+        .open(&temporary)
+        .with_context(|| format!("creating {}", temporary.display()))?;
     file.write_all(&serde_json::to_vec(&body)?)?;
     file.sync_all()?;
+    fs::rename(&temporary, path)
+        .with_context(|| format!("moving {} into place", temporary.display()))?;
     if let Some(dir) = path.parent() {
         crate::util::sync_dir(dir)?;
     }
@@ -161,10 +168,23 @@ pub(super) fn recover_adopted(db: &Db, paths: &Paths) -> Result<()> {
             continue;
         }
         let marker = entry.path();
-        let body: AdoptedRecovery = serde_json::from_slice(
-            &fs::read(&marker).with_context(|| format!("reading {}", marker.display()))?,
-        )
-        .with_context(|| format!("parsing {}", marker.display()))?;
+        let body: AdoptedRecovery = match fs::read(&marker)
+            .with_context(|| format!("reading {}", marker.display()))
+            .and_then(|raw| {
+                serde_json::from_slice(&raw)
+                    .with_context(|| format!("parsing {}", marker.display()))
+            }) {
+            Ok(body) => body,
+            Err(error) => {
+                let broken = marker.with_extension("corrupt");
+                let _ = fs::rename(&marker, &broken);
+                eprintln!(
+                    "warning: {error:#}; the record was moved to {}",
+                    broken.display()
+                );
+                continue;
+            }
+        };
         let current = db.current_state()?;
         if recovery_signature(&current)? != body.signature {
             let _ = fs::remove_file(&marker);
@@ -332,16 +352,16 @@ fn commit_generation(
         removed,
         linked,
     } = commit;
-    if let Some(path) = &recovery {
-        let _ = fs::remove_file(path);
-        if let Some(dir) = path.parent() {
-            let _ = crate::util::sync_dir(dir);
-        }
-    }
     if let Some(journal) = record.take() {
         if let Err(error) = journal.commit() {
             marker.keep();
             return Err(error);
+        }
+    }
+    if let Some(path) = &recovery {
+        let _ = fs::remove_file(path);
+        if let Some(dir) = path.parent() {
+            let _ = crate::util::sync_dir(dir);
         }
     }
     let target_names: std::collections::HashSet<&str> =
@@ -371,8 +391,15 @@ fn commit_generation(
         );
     }
     let keep = generations_to_keep(paths);
-    if let Err(error) = db.prune_generations(keep, &protected_generations(paths)) {
-        eprintln!("warning: old generations were not pruned: {error:#}");
+    match protected_generations(paths) {
+        Ok(protected) => {
+            if let Err(error) = db.prune_generations(keep, &protected) {
+                eprintln!("warning: old generations were not pruned: {error:#}");
+            }
+        }
+        Err(error) => eprintln!(
+            "warning: the last-good generation was not readable, so old generations were not pruned: {error:#}"
+        ),
     }
     for warning in run_ld_cache_hooks(target_root) {
         eprintln!("warning: {warning}");
@@ -516,7 +543,10 @@ fn reapply_links(
                 previous,
             })?;
         }
-        crate::policy::validate_link_target(target_root, path, link_target, None)?;
+        let store = link_target
+            .strip_suffix(path.as_str())
+            .map(std::path::PathBuf::from);
+        crate::policy::validate_link_target(target_root, path, link_target, store.as_deref())?;
         if let Err(error) = safe_symlink(target_root, path, link_target) {
             // Links created by this attempt are dropped, then the ones it removed
             // are recreated.
@@ -550,9 +580,17 @@ fn restore_rows(target_root: &Path, rows: &[crate::db::FileRow]) {
             .map(|meta| meta.file_type().is_symlink())
             .unwrap_or(true)
         {
-            if let Err(error) =
-                crate::policy::validate_link_target(target_root, &row.path, &row.link_target, None)
-                    .and_then(|()| safe_symlink(target_root, &row.path, &row.link_target))
+            let store = row
+                .link_target
+                .strip_suffix(row.path.as_str())
+                .map(std::path::PathBuf::from);
+            if let Err(error) = crate::policy::validate_link_target(
+                target_root,
+                &row.path,
+                &row.link_target,
+                store.as_deref(),
+            )
+            .and_then(|()| safe_symlink(target_root, &row.path, &row.link_target))
             {
                 eprintln!("warning: {} was not pointed back: {error:#}", row.path);
             }

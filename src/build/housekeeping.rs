@@ -23,10 +23,14 @@ pub(super) fn apply_resource_limits(paths: &Paths, work: &Path) -> Result<util::
         }
     };
     if let Some(mb) = number("build.limit_memory_mb")? {
-        limits.address_space = mb * 1024 * 1024;
+        limits.address_space = mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| anyhow::anyhow!("build.limit_memory_mb is too large"))?;
     }
     if let Some(mb) = number("build.limit_file_mb")? {
-        limits.file_size = mb * 1024 * 1024;
+        limits.file_size = mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| anyhow::anyhow!("build.limit_file_mb is too large"))?;
     }
     if let Some(seconds) = number("build.limit_cpu_seconds")? {
         limits.cpu_seconds = seconds;

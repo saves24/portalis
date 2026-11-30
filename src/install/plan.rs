@@ -135,16 +135,12 @@ pub fn install(
         Ok(staged) => staged,
         Err(error) => {
             db.abort();
+            prune_generations(db, paths);
             return Err(error);
         }
     };
     db.commit()?;
-    let keep = generations_to_keep(paths);
-    if let Ok(removed) = db.prune_generations(keep, &protected_generations(paths)) {
-        if removed > 0 {
-            say!("pruned   {removed} old generation(s), keeping {keep}");
-        }
-    }
+    prune_generations(db, paths);
     say!(
         "staged   {} {} ({} links, {} configs)",
         recipe.package.name,
@@ -160,4 +156,17 @@ pub fn install(
         db,
     );
     Ok(())
+}
+
+/// Trims the generation history and reports what was dropped.
+fn prune_generations(db: &Db, paths: &Paths) {
+    let keep = generations_to_keep(paths);
+    let protected = protected_generations(paths).unwrap_or_default();
+    match db.prune_generations(keep, &protected) {
+        Ok(removed) if removed > 0 => {
+            say!("pruned   {removed} old generation(s), keeping {keep}");
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("warning: old generations were not pruned: {error:#}"),
+    }
 }

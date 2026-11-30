@@ -36,6 +36,8 @@ pub(crate) struct Derived {
     pub temporary: bool,
     /// Directory holding the temporary payload, removed by the caller.
     pub work: PathBuf,
+    /// A build-system marker found near the top of the archive, if any.
+    pub source_like: Option<String>,
 }
 
 /// Builds the recipe a prebuilt package needs: no build steps, rooted at `/`.
@@ -174,7 +176,7 @@ pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Deriv
 
     // the caller takes over the payload on success; anything registered in the
     // guard goes when this returns early
-    let (setuid, setgid) = privileged_modes(&payload, creds)?;
+    let (setuid, setgid, source_like) = privileged_modes(&payload, creds)?;
     refuse_privileged(&file_name, &setuid, &setgid, keep_privileged)?;
     let sha = crate::util::sha256_file(&payload)
         .with_context(|| format!("hashing {}", payload.display()))?;
@@ -186,6 +188,7 @@ pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Deriv
         payload,
         temporary,
         work,
+        source_like,
     })
 }
 
@@ -223,21 +226,32 @@ impl Drop for TempGuard {
 }
 
 /// Paths that carry the setuid bit and paths that carry the setgid bit, read
-/// from the archive headers.
+/// from the archive headers. Also reports a build-system marker near the top of
+/// the archive.
 fn privileged_modes(
     payload: &Path,
     creds: Option<(u32, u32)>,
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> Result<(Vec<String>, Vec<String>, Option<String>)> {
     let mut file =
         std::fs::File::open(payload).with_context(|| format!("opening {}", payload.display()))?;
     let mut setuid = Vec::new();
     let mut setgid = Vec::new();
+    let mut source_like: Option<String> = None;
     for member in crate::archive::member_modes(&mut file, creds)? {
         let relative = member
             .path
             .trim_start_matches("./")
             .trim_start_matches('/')
             .to_string();
+        if let Some(marker) = source_marker(&relative) {
+            let replace = source_like
+                .as_deref()
+                .map(|current| marker_rank(marker) > marker_rank(current))
+                .unwrap_or(true);
+            if replace {
+                source_like = Some(marker.to_string());
+            }
+        }
         let privileged = member.mode & 0o6000 != 0;
         if privileged {
             one_line("a privileged path", &relative)?;
@@ -284,7 +298,43 @@ fn privileged_modes(
             setgid.push(format!("{relative}:{group}"));
         }
     }
-    Ok((setuid, setgid))
+    Ok((setuid, setgid, source_like))
+}
+
+/// A build-system marker near the top of an archive. A source tarball normally
+/// has one of these directly below its wrapper directory; a prebuilt package
+/// puts files under usr/, and deeper Makefiles are documentation, not sources.
+fn source_marker(relative: &str) -> Option<&'static str> {
+    let path = relative.trim_start_matches("./").trim_start_matches('/');
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() > 2 {
+        return None;
+    }
+    match *parts.last()? {
+        "configure" => Some("configure"),
+        "configure.ac" => Some("configure.ac"),
+        "CMakeLists.txt" => Some("CMakeLists.txt"),
+        "meson.build" => Some("meson.build"),
+        "Cargo.toml" => Some("Cargo.toml"),
+        "Makefile" | "makefile" | "GNUmakefile" | "Makefile.am" => Some("Makefile"),
+        "setup.py" => Some("setup.py"),
+        "pyproject.toml" => Some("pyproject.toml"),
+        _ => None,
+    }
+}
+
+/// Prefer the strongest build-system signal when a source tree ships several
+/// build-system files at once.
+fn marker_rank(marker: &str) -> u8 {
+    match marker {
+        "configure" | "configure.ac" => 6,
+        "Cargo.toml" => 5,
+        "meson.build" => 4,
+        "CMakeLists.txt" => 3,
+        "Makefile" => 2,
+        "setup.py" | "pyproject.toml" => 1,
+        _ => 0,
+    }
 }
 
 /// Refuses text that cannot sit on a single recipe line.

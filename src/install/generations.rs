@@ -5,15 +5,20 @@ use anyhow::{Context, Result};
 use std::io::Write;
 
 /// Generation ids referenced by the boot and recovery anchors.
-pub(super) fn protected_generations(paths: &Paths) -> Vec<i64> {
-    [paths.last_good()]
-        .iter()
-        .filter_map(|path| {
-            let raw = std::fs::read_to_string(path).ok()?;
-            let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
-            doc.get("generation")?.as_i64()
-        })
-        .collect()
+pub(super) fn protected_generations(paths: &Paths) -> Result<Vec<i64>> {
+    let path = paths.last_good();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let doc: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    let generation = doc
+        .get("generation")
+        .and_then(|value| value.as_i64())
+        .ok_or_else(|| anyhow::anyhow!("{} names no generation", path.display()))?;
+    Ok(vec![generation])
 }
 
 /// `[maintenance] retain_generations`, default five.

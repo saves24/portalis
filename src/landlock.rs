@@ -1,4 +1,4 @@
-//! Restricting a build with Landlock, for machines that have no bubblewrap.
+//! Restricting build steps and alcove entries with Landlock.
 //!
 //! A ruleset grants read access beneath the toolchain view and write access
 //! beneath the workspace. It carries no mount namespace.
@@ -172,6 +172,141 @@ impl Ruleset {
         let dev_null = Path::new("/dev/null");
         if dev_null.exists() {
             ruleset.allow_path(dev_null, ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE)?;
+        }
+        Ok(ruleset)
+    }
+
+    /// Builds the ruleset used by an alcove launcher: the alcove tree is
+    /// readable and executable, the host loader files stay readable, and only
+    /// the policy paths are writable. Network access is handled at the kernel
+    /// level when the policy forbids it.
+    pub fn for_alcove(
+        root: &Path,
+        writable: &[std::path::PathBuf],
+        readable: &[std::path::PathBuf],
+        allow_network: bool,
+    ) -> Result<Self> {
+        let abi = abi_version().ok_or_else(|| anyhow::anyhow!("landlock is not available"))?;
+        let mut handled_access_fs = ACCESS_FS_EXECUTE
+            | ACCESS_FS_WRITE_FILE
+            | ACCESS_FS_READ_FILE
+            | ACCESS_FS_READ_DIR
+            | ACCESS_FS_REMOVE_DIR
+            | ACCESS_FS_REMOVE_FILE
+            | ACCESS_FS_MAKE_DIR
+            | ACCESS_FS_MAKE_REG
+            | ACCESS_FS_MAKE_FIFO
+            | ACCESS_FS_MAKE_SOCK
+            | ACCESS_FS_MAKE_SYM
+            | ACCESS_FS_MAKE_CHAR
+            | ACCESS_FS_MAKE_BLOCK;
+        let mut handled_access_net = 0u64;
+        if abi >= 2 {
+            handled_access_fs |= ACCESS_FS_REFER;
+        }
+        if abi >= 3 {
+            handled_access_fs |= ACCESS_FS_TRUNCATE;
+        }
+        if abi >= 4 && !allow_network {
+            handled_access_net = ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP;
+        }
+        let scoped = if abi >= 6 {
+            SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
+        } else {
+            0
+        };
+        let attr = RulesetAttr {
+            handled_access_fs,
+            handled_access_net,
+            scoped,
+        };
+        let before_scoped = RulesetAttrBeforeScoped {
+            handled_access_fs,
+            handled_access_net,
+        };
+        // Safety: the call only reads the attribute structure.
+        let fd = unsafe {
+            if abi >= 6 {
+                libc::syscall(
+                    libc::SYS_landlock_create_ruleset,
+                    &attr as *const RulesetAttr,
+                    std::mem::size_of::<RulesetAttr>(),
+                    0u32,
+                )
+            } else {
+                libc::syscall(
+                    libc::SYS_landlock_create_ruleset,
+                    &before_scoped as *const RulesetAttrBeforeScoped,
+                    std::mem::size_of::<RulesetAttrBeforeScoped>(),
+                    0u32,
+                )
+            }
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let ruleset = Ruleset { fd: fd as RawFd };
+        ruleset.allow_path(
+            root,
+            ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR | ACCESS_FS_EXECUTE,
+        )?;
+        for path in [
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib32",
+            "/lib64",
+            "/libx32",
+            "/usr/bin",
+            "/usr/lib",
+            "/usr/lib32",
+            "/usr/lib64",
+            "/usr/libexec",
+            "/usr/local/lib",
+            "/etc/ld.so.cache",
+            "/etc/ld.so.conf",
+            "/etc/ld.so.conf.d",
+            "/etc/nsswitch.conf",
+            "/etc/passwd",
+            "/etc/group",
+            "/etc/hosts",
+            "/etc/resolv.conf",
+            "/etc/localtime",
+            "/etc/ssl/certs",
+            "/etc/ca-certificates",
+            "/proc",
+            "/sys",
+            "/dev",
+        ] {
+            let path = Path::new(path);
+            if path.exists() {
+                ruleset.allow_read_path(path)?;
+            }
+        }
+        for path in readable {
+            if path.exists() {
+                ruleset.allow_read_path(path)?;
+            }
+        }
+        for path in writable {
+            let Ok(metadata) = std::fs::metadata(path) else {
+                continue;
+            };
+            let access = if metadata.is_dir() {
+                handled_access_fs
+            } else {
+                ACCESS_FS_READ_FILE
+                    | ACCESS_FS_WRITE_FILE
+                    | ACCESS_FS_EXECUTE
+                    | (handled_access_fs & ACCESS_FS_TRUNCATE)
+            };
+            ruleset.allow_path(path, access)?;
+        }
+        for path in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
+            let path = Path::new(path);
+            if path.exists() {
+                ruleset.allow_path(path, ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE)?;
+            }
         }
         Ok(ruleset)
     }

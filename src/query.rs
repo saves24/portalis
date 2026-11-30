@@ -80,18 +80,37 @@ fn show_package(paths: &Paths, db: &db::Db, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn list_packages(db: &db::Db) -> Result<()> {
+fn signature_label(
+    paths: &Paths,
+    db: &db::Db,
+    pkg: &crate::db::PackageRow,
+) -> Result<&'static str> {
+    let Some(signature) = pkg.signature.as_deref() else {
+        return Ok("-");
+    };
+    let Some(canonical) = db.manifest_of(&pkg.name)? else {
+        return Ok("signed (unverified)");
+    };
+    if crate::util::sha256_bytes(canonical.as_bytes()) != pkg.manifest_digest {
+        return Ok("signed (unverified)");
+    }
+    if !crate::sign::has_trusted_keys(&paths.trusted_keys())? {
+        return Ok("signed (unverified)");
+    }
+    if crate::sign::verify_bytes(canonical.as_bytes(), signature, &paths.trusted_keys())? {
+        Ok("signed")
+    } else {
+        Ok("signed (rejected)")
+    }
+}
+
+fn list_packages(paths: &Paths, db: &db::Db) -> Result<()> {
     let packages = db.packages()?;
     if packages.is_empty() {
         say!("no packages installed");
     }
     for pkg in packages {
-        let state = match pkg.signature.is_some() {
-            // a signature with no manifest is listed as signed (unverified)
-            true if db.manifest_of(&pkg.name)?.is_none() => "signed (unverified)",
-            true => "signed",
-            false => "-",
-        };
+        let state = signature_label(paths, db, &pkg)?;
         say!(
             "{:<28} {:<12} {:<44} {}",
             pkg.name,
@@ -156,8 +175,7 @@ pub(crate) fn query_cmd(paths: &Paths, db: &db::Db, args: QueryArgs) -> Result<(
         crate::verify::verify(db, paths)?;
     } else if check {
         check_recipes(paths)?;
-        // the index follows the recipes, and every command that writes brings it
-        // in step; a read-only report only says so
+        // Read-only reports do not update the index.
         if !db.is_writable() {
             eprintln!(
                 "note: edits to package.depends are picked up by the next command that writes"
@@ -166,7 +184,7 @@ pub(crate) fn query_cmd(paths: &Paths, db: &db::Db, args: QueryArgs) -> Result<(
     } else if let Some(name) = logs {
         print_logs(paths, &name, tail)?;
     } else {
-        list_packages(db)?;
+        list_packages(paths, db)?;
     }
     Ok(())
 }

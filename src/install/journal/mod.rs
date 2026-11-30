@@ -515,7 +515,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(replay_record(&journal_path, &root).unwrap(), 2);
+        assert_eq!(replay_record(&journal_path, &root, None).unwrap(), 2);
         assert_eq!(
             fs::read_to_string(&backup).unwrap(),
             "original\n",
@@ -593,7 +593,7 @@ mod tests {
         )
         .unwrap();
 
-        replay_record(&journal, &root).expect("a cut last record is not damage");
+        replay_record(&journal, &root, None).expect("a cut last record is not damage");
         assert!(!journal.exists(), "the clean journal was kept");
         let _ = fs::remove_dir_all(&root);
     }

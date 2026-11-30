@@ -159,10 +159,10 @@ pub(crate) fn ensure_live_directory(root: &Path, rel: &str, mode: u32) -> Result
     let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
     if rc == 0 {
         let directory = open_dir_at(parent.as_raw_fd(), &name.to_string_lossy())?;
-        let mode = if mode & 0o777 == 0 {
+        let mode = if mode & 0o1777 == 0 {
             0o755
         } else {
-            mode & 0o777
+            mode & 0o1777
         };
         // Safety: the descriptor belongs to the directory just created.
         if unsafe { libc::fchmod(directory.as_raw_fd(), mode) } != 0 {
@@ -173,8 +173,20 @@ pub(crate) fn ensure_live_directory(root: &Path, rel: &str, mode: u32) -> Result
     }
     let error = std::io::Error::last_os_error();
     if error.kind() == std::io::ErrorKind::AlreadyExists {
-        let _directory = open_dir_at(parent.as_raw_fd(), &name.to_string_lossy())?;
-        return Ok(false);
+        match open_dir_at(parent.as_raw_fd(), &name.to_string_lossy()) {
+            Ok(_directory) => return Ok(false),
+            Err(_) => {
+                // A merged-/usr host has /bin, /sbin and /lib as symlinks to
+                // directories. Accept an existing link only when it resolves
+                // inside the target root and names a directory.
+                let candidate = root.join(rel);
+                let canonical_root = fs::canonicalize(root)?;
+                let resolved = fs::canonicalize(&candidate)?;
+                if resolved.starts_with(&canonical_root) && resolved.is_dir() {
+                    return Ok(false);
+                }
+            }
+        }
     }
     Err(error.into())
 }
@@ -213,6 +225,7 @@ pub(crate) fn remove_in_live(root: &Path, rel: &str) -> Result<()> {
         }
         return Err(error.into());
     }
+    sync_dir_fd(dir.as_raw_fd())?;
     Ok(())
 }
 
@@ -267,6 +280,20 @@ pub(crate) fn copy_into_live(
         }
         // Safety: fchmod only changes the mode of the descriptor above.
         if unsafe { libc::fchmod(fd, source_meta.mode() & 0o7777) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let times = [
+            libc::timespec {
+                tv_sec: source_meta.atime(),
+                tv_nsec: source_meta.atime_nsec(),
+            },
+            libc::timespec {
+                tv_sec: source_meta.mtime(),
+                tv_nsec: source_meta.mtime_nsec(),
+            },
+        ];
+        // Safety: futimens only reads the descriptor and the two timestamps.
+        if unsafe { libc::futimens(fd, times.as_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         out.sync_all()?;

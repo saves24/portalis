@@ -65,7 +65,7 @@ fn open_log(
     recipe_sha: &str,
     local: Option<&LocalFlags>,
 ) -> Result<(fs::File, PathBuf)> {
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stamp = crate::clock::compact();
     let log_path = paths.logs().join(format!(
         "{}-{}-{}.log",
         recipe.package.name, recipe.package.version, stamp
@@ -274,6 +274,9 @@ pub(crate) fn install_binary(
         chown_tree(work, uid, gid)?;
     }
     unpack_archive(source, &stage, work, creds, log)?;
+    if let Some((uid, _)) = creds {
+        crate::util::stop_build_descendants(uid)?;
+    }
     // rewrite absolute link targets into the tree, keep the rest
     close_absolute_links_at(&stage, &paths.target_root())?;
     validate_tree_links(&stage, true)?;
@@ -345,12 +348,17 @@ pub(crate) fn seal(inputs: SealInputs<'_>, log: &mut fs::File) -> Result<BuildOu
     if collect_files(inputs.stage)?.is_empty() && collect_dirs(inputs.stage)?.is_empty() {
         bail!("build produced no files or directories in stage");
     }
+    let (setuid, setgid): (&[String], &[String]) = if inputs.paths.is_alcove() {
+        (&[], &[])
+    } else {
+        (&inputs.recipe.install.setuid, &inputs.recipe.install.setgid)
+    };
     let files = store::place_store(
         inputs.stage,
         inputs.store_path,
         inputs.recipe_sha,
-        &inputs.recipe.install.setuid,
-        &inputs.recipe.install.setgid,
+        setuid,
+        setgid,
         inputs.paths,
     )?;
 
@@ -422,14 +430,14 @@ pub(crate) fn expose_etc(store_path: &Path, name: &str, paths: &Paths) -> Result
 /// caller already runs unprivileged and cannot switch accounts. Setting it on a
 /// root invocation means untrusted archives are written as root.
 pub(crate) fn unpack_user() -> Option<(u32, u32)> {
-    if crate::util::env_flag("PORTALIS_ROOT_BUILD") {
+    if crate::util::root_env_flag("PORTALIS_ROOT_BUILD") {
         return None;
     }
     Some((util::BUILD_UID, util::BUILD_GID))
 }
 
 pub(crate) fn build_user() -> Option<(u32, u32)> {
-    if crate::util::env_flag("PORTALIS_ROOT_BUILD") {
+    if crate::util::root_env_flag("PORTALIS_ROOT_BUILD") {
         return None;
     }
     // root is the account inside the bubblewrap namespaces. Every other
@@ -544,6 +552,24 @@ pub(crate) fn check_setgid_groups(paths: &Paths, allowed_setgid: &[String]) -> R
     Ok(())
 }
 
+/// Counts every name that points at one inode below `root`.
+fn inode_names(root: &std::path::Path) -> std::collections::HashMap<(u64, u64), u64> {
+    let mut counts = std::collections::HashMap::new();
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() || meta.nlink() <= 1 {
+            continue;
+        }
+        use std::os::unix::fs::MetadataExt;
+        *counts.entry((meta.dev(), meta.ino())).or_insert(0) += 1;
+    }
+    counts
+}
+
 fn normalise_owner(
     path: &Path,
     allowed_setuid: &[String],
@@ -551,6 +577,7 @@ fn normalise_owner(
 ) -> Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let aliases = inode_names(path);
 
     for entry in walkdir::WalkDir::new(path).follow_links(false) {
         let entry = entry?;
@@ -575,10 +602,15 @@ fn normalise_owner(
             .metadata()
             .with_context(|| format!("reading {}", entry.path().display()))?;
         if meta.is_file() && meta.nlink() > 1 {
-            bail!(
-                "refusing to normalise the hard-linked entry {}",
-                entry.path().display()
-            );
+            use std::os::unix::fs::MetadataExt;
+            let names = aliases.get(&(meta.dev(), meta.ino())).copied().unwrap_or(0);
+            if names < meta.nlink() {
+                bail!(
+                    "refusing to normalise the hard-linked entry {}: {} link(s) outside the tree",
+                    entry.path().display(),
+                    meta.nlink() - names
+                );
+            }
         }
         let fd = handle.as_raw_fd();
         // Safety: fd is an open descriptor for the entry and stays alive
@@ -636,6 +668,48 @@ fn normalise_owner(
         }
     }
     Ok(())
+}
+
+/// Include directories a dependency actually installed into, regardless of the
+/// prefix its recipe chose.
+pub(crate) fn dep_include_dirs(dep: &std::path::Path) -> Vec<std::path::PathBuf> {
+    dep_dirs_named(dep, &["include"])
+}
+
+/// pkg-config directories a dependency actually installed into.
+pub(crate) fn dep_pkgconfig_dirs(dep: &std::path::Path) -> Vec<std::path::PathBuf> {
+    dep_dirs_named(dep, &["pkgconfig"])
+}
+
+/// Prefix roots a dependency exposes for CMake: the parent of every include or
+/// library directory.
+pub(crate) fn dep_prefix_dirs(dep: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for dir in dep_include_dirs(dep).into_iter().chain(dep_lib_dirs(dep)) {
+        if let Some(parent) = dir.parent() {
+            out.push(parent.to_path_buf());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn dep_dirs_named(dep: &std::path::Path, names: &[&str]) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in walkdir::WalkDir::new(dep).follow_links(false) {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy();
+        if names.iter().any(|candidate| name == *candidate) {
+            out.push(entry.path().to_path_buf());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Library directories a dependency actually installed into.

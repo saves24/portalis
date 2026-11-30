@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use std::ffi::CString;
 use std::fs;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// Restores a backup entry of any file type to its live path.
@@ -49,6 +50,16 @@ fn safe_symlink_inner(root: &Path, rel: &str, target: &str) -> Result<()> {
         bail!("empty live path");
     };
     let dir = open_live_parent_dir(root, dirs)?;
+    if !crate::util::root_env_flag("PORTALIS_ALLOW_WRITABLE_PARENT") {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+        if meta.uid() != 0 || meta.permissions().mode() & 0o022 != 0 {
+            bail!(
+                "refusing to link inside {}: the parent is writable by another account",
+                rel
+            );
+        }
+    }
     let name = CString::new(*name)?;
     // Safety: a zeroed stat is a valid buffer for the call that fills it in.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };

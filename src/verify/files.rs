@@ -156,11 +156,16 @@ fn link_problems(
     target: &Path,
 ) -> usize {
     let mut problems = 0usize;
-    if let Err(error) =
-        crate::policy::validate_link_target(target_root, path, link_target, Some(Path::new(store)))
-    {
-        say!("UNSAFE   {path} -> {link_target}: {error:#}");
-        problems += 1;
+    if target.is_absolute() {
+        if let Err(error) = crate::policy::validate_link_target(
+            target_root,
+            path,
+            link_target,
+            Some(Path::new(store)),
+        ) {
+            say!("UNSAFE   {path} -> {link_target}: {error:#}");
+            problems += 1;
+        }
     }
     match fs::read_link(live) {
         Ok(current) if current == target => {}
@@ -176,6 +181,15 @@ fn link_problems(
             say!("MISSING  {path} (symlink absent)");
             problems += 1;
         }
+    }
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        live.parent().unwrap_or_else(|| Path::new("/")).join(target)
+    };
+    if !resolved.exists() && fs::symlink_metadata(&resolved).is_err() {
+        say!("DANGLING {path} -> {} does not exist", resolved.display());
+        problems += 1;
     }
     problems
 }
@@ -238,7 +252,7 @@ pub(super) fn directory_problems(
                 problems += 1;
             }
             Ok(meta) => {
-                let actual = meta.permissions().mode() & 0o777;
+                let actual = meta.permissions().mode() & 0o1777;
                 if actual != directory.mode {
                     say!(
                         "DIR      {} expected {:o} found {:o}",
@@ -267,8 +281,12 @@ pub(super) fn runpath_problems(db: &Db, store: &Path, host_dirs: &[PathBuf]) -> 
         if pkg.rpath.is_empty() {
             continue;
         }
-        for (path, _sha, link_target, _mode) in db.files_of(&pkg.name)? {
-            let target = PathBuf::from(&link_target);
+        for (path, sha, link_target, _mode) in db.files_of(&pkg.name)? {
+            let target = if sha.is_empty() {
+                store.join(path.trim_start_matches('/'))
+            } else {
+                PathBuf::from(&link_target)
+            };
             if !is_elf(&target) {
                 continue;
             }

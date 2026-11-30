@@ -90,35 +90,67 @@ pub(super) fn base_envs<'a>(
         merge_env_with(&mut envs, "LIBRARY_PATH", libs, ":");
     }
     if !deps.is_empty() {
-        let mut include_flags = Vec::with_capacity(deps.len());
-        let mut link_flags = Vec::with_capacity(deps.len());
-        let mut pkg_config = Vec::with_capacity(deps.len());
-        let mut library_path = Vec::with_capacity(deps.len());
-        let mut cmake_prefix = Vec::with_capacity(deps.len());
+        let mut include_flags = Vec::new();
+        let mut link_flags = Vec::new();
+        let mut pkg_config = Vec::new();
+        let mut library_path = Vec::new();
+        let mut cmake_prefix = Vec::new();
         for (name, path) in deps {
-            let prefix = if util::sandbox_enabled() {
-                format!("/deps/{name}")
-            } else {
-                path.to_string_lossy().to_string()
-            };
-            include_flags.push(format!("-I{prefix}/usr/include"));
-            link_flags.push(format!("-L{prefix}/usr/lib"));
-            link_flags.push(format!("-L{prefix}/usr/lib64"));
-            pkg_config.push(format!("{prefix}/usr/lib/pkgconfig"));
-            pkg_config.push(format!("{prefix}/usr/share/pkgconfig"));
-            library_path.push(format!("{prefix}/usr/lib"));
-            library_path.push(format!("{prefix}/usr/lib64"));
-            cmake_prefix.push(prefix);
+            for dir in crate::stage::dep_include_dirs(path) {
+                include_flags.push(format!("-I{}", dep_visible(name, path, &dir)));
+            }
+            for dir in crate::stage::dep_lib_dirs(path) {
+                let visible = dep_visible(name, path, &dir);
+                link_flags.push(format!("-L{visible}"));
+                library_path.push(visible);
+            }
+            for dir in crate::stage::dep_pkgconfig_dirs(path) {
+                pkg_config.push(dep_visible(name, path, &dir));
+            }
+            for dir in crate::stage::dep_prefix_dirs(path) {
+                cmake_prefix.push(dep_visible(name, path, &dir));
+            }
         }
-        merge_env(&mut envs, "CPPFLAGS", include_flags.join(" "));
-        merge_env(&mut envs, "CFLAGS", include_flags.join(" "));
-        merge_env(&mut envs, "LDFLAGS", link_flags.join(" "));
-        merge_env_with(&mut envs, "PKG_CONFIG_PATH", pkg_config.join(":"), ":");
-        merge_env_with(&mut envs, "PKG_CONFIG_LIBDIR", pkg_config.join(":"), ":");
-        merge_env_with(&mut envs, "LIBRARY_PATH", library_path.join(":"), ":");
-        merge_env_with(&mut envs, "CMAKE_PREFIX_PATH", cmake_prefix.join(":"), ":");
+        include_flags.sort();
+        include_flags.dedup();
+        link_flags.sort();
+        link_flags.dedup();
+        pkg_config.sort();
+        pkg_config.dedup();
+        library_path.sort();
+        library_path.dedup();
+        cmake_prefix.sort();
+        cmake_prefix.dedup();
+        if !include_flags.is_empty() {
+            merge_env(&mut envs, "CPPFLAGS", include_flags.join(" "));
+            merge_env(&mut envs, "CFLAGS", include_flags.join(" "));
+        }
+        if !link_flags.is_empty() {
+            merge_env(&mut envs, "LDFLAGS", link_flags.join(" "));
+        }
+        if !pkg_config.is_empty() {
+            merge_env_with(&mut envs, "PKG_CONFIG_PATH", pkg_config.join(":"), ":");
+            merge_env_with(&mut envs, "PKG_CONFIG_LIBDIR", pkg_config.join(":"), ":");
+        }
+        if !library_path.is_empty() {
+            merge_env_with(&mut envs, "LIBRARY_PATH", library_path.join(":"), ":");
+        }
+        if !cmake_prefix.is_empty() {
+            merge_env_with(&mut envs, "CMAKE_PREFIX_PATH", cmake_prefix.join(":"), ":");
+        }
     }
     envs
+}
+
+/// A dependency path as the build process sees it: the store mount under the
+/// sandbox, or the store itself outside one.
+fn dep_visible(name: &str, dep: &Path, path: &Path) -> String {
+    if util::sandbox_enabled() {
+        let relative = path.strip_prefix(dep).unwrap_or(path);
+        format!("/deps/{name}/{}", relative.to_string_lossy())
+    } else {
+        path.to_string_lossy().to_string()
+    }
 }
 
 /// Compiler flags from the recipe and the local overrides; returns the
@@ -232,7 +264,6 @@ pub(super) fn scrub_logger(
 pub(super) fn sandbox_policy(
     recipe: &Recipe,
     work: &Path,
-    build_root: Option<&Path>,
     deps: &[(String, PathBuf)],
 ) -> util::SandboxPolicy {
     let mut writable = recipe.build.writable.clone();
@@ -241,8 +272,8 @@ pub(super) fn sandbox_policy(
         network: recipe.build.network,
         writable,
         read: recipe.build.read.clone(),
-        root: build_root.map(Path::to_path_buf),
         deps: deps.to_vec(),
+        workspace: Some(work.to_path_buf()),
     }
 }
 

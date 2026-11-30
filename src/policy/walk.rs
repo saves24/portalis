@@ -1,7 +1,7 @@
 //! Walking a link target one component at a time, without following anything
 //! outside the root.
 
-use super::targets::{allow_protected_paths, is_protected_link_target};
+use super::targets::{allow_protected_paths, is_protected_link_target, is_protected_path};
 use super::trust::{
     check_component_trust, check_store_boundary, trusted_directory, ComponentTrust,
 };
@@ -247,7 +247,8 @@ pub(super) fn resolve_target_root(
         } else {
             target_root.join(live_path)
         };
-        let live_parent = live.parent().unwrap_or(Path::new("/"));
+        let relative_live = live.strip_prefix(&target_root).unwrap_or(&live);
+        let live_parent = relative_live.parent().unwrap_or(Path::new(""));
         for component in live_parent.components() {
             match component {
                 Component::Normal(name) => pending.push_back(LinkPart::Normal(name.to_os_string())),
@@ -361,13 +362,27 @@ pub(super) fn finish_target_validation(
     if resolved == Path::new("/") {
         bail!("link target points at the live root");
     }
-    if !allow_protected_paths()
-        && is_protected_link_target(&resolved.to_string_lossy(), store, target_root)
-    {
-        bail!(
-            "link target points at a protected host path: {}",
-            resolved.display()
-        );
+    if !allow_protected_paths() {
+        let relative = resolved.strip_prefix(target_root).unwrap_or(&resolved);
+        let text = format!("/{}", relative.display())
+            .trim_end_matches('/')
+            .to_string();
+        let text = text.as_str();
+        let inside_own_store = store
+            .map(|path| resolved.starts_with(path))
+            .unwrap_or(false);
+        if !inside_own_store && is_protected_path(text) {
+            bail!(
+                "link target points at a protected host path: {}",
+                resolved.display()
+            );
+        }
+        if is_protected_link_target(text, store, target_root) {
+            bail!(
+                "link target points at a protected host path: {}",
+                resolved.display()
+            );
+        }
     }
     check_store_boundary(&resolved, store, store_root, require_own_store)?;
     Ok(())

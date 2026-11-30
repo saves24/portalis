@@ -96,7 +96,8 @@ fn activate_pending_where(db: &mut Db, paths: &Paths, only: Option<&str>) -> Res
 /// Restores the live paths an activation replaced: a link goes back, a file
 /// comes out of the backup directory, a new path is removed. A path whose
 /// backup is missing is left exactly as it is.
-pub(super) fn restore_created(target_root: &Path, created: &[(String, Previous)]) {
+pub(super) fn restore_created(target_root: &Path, created: &[(String, Previous)]) -> usize {
+    let mut failures = 0usize;
     for (path, previous) in created {
         let step = (|| -> Result<()> {
             match previous {
@@ -129,9 +130,11 @@ pub(super) fn restore_created(target_root: &Path, created: &[(String, Previous)]
             Ok(())
         })();
         if let Err(error) = step {
+            failures += 1;
             eprintln!("warning: {path} was not put back: {error:#}");
         }
     }
+    failures
 }
 
 /// Applies one staged package: its live links, its ledger rows, then its hooks.
@@ -152,7 +155,11 @@ fn activation_plan(
                 Ok(target) => super::journal::Previous::Symlink {
                     target: target.to_string_lossy().to_string(),
                 },
-                Err(_) if fs::symlink_metadata(&live).is_ok() => {
+                Err(_)
+                    if fs::symlink_metadata(&live)
+                        .map(|m| m.is_file())
+                        .unwrap_or(false) =>
+                {
                     super::journal::Previous::Displaced {
                         backup: paths
                             .state_dir()
@@ -203,9 +210,15 @@ fn apply_directories(
     };
     let mut created = Vec::new();
     for dir in &manifest.dirs {
-        if !crate::policy::allow_protected_paths() && crate::policy::is_protected_path(&dir.path) {
+        crate::policy::validate_directory_path(&dir.path)?;
+        let (protected, resolved) = resolved_activation_path(target_root, &dir.path)?;
+        if !crate::policy::allow_protected_paths() && crate::policy::is_protected_path(&protected) {
             remove_directories(target_root, &created);
-            bail!("refusing to create protected directory {}", dir.path);
+            bail!(
+                "refusing to create {}: it resolves to protected path {}",
+                dir.path,
+                resolved.display()
+            );
         }
         match ensure_live_directory(target_root, &dir.path, dir.mode) {
             Ok(true) => created.push(dir.path.clone()),
@@ -222,9 +235,41 @@ fn apply_directories(
 fn remove_directories(target_root: &Path, directories: &[String]) {
     for directory in directories.iter().rev() {
         if let Err(error) = remove_live_directory(target_root, directory) {
-            eprintln!("warning: {directory} was not removed: {error:#}");
+            let not_empty = error
+                .downcast_ref::<std::io::Error>()
+                .map(|io| io.kind() == std::io::ErrorKind::DirectoryNotEmpty)
+                .unwrap_or(false);
+            if !not_empty {
+                eprintln!("warning: {directory} was not removed: {error:#}");
+            }
         }
     }
+}
+
+fn verify_staged_signature(db: &Db, paths: &Paths, pkg: &crate::db::PackageRow) -> Result<()> {
+    if !crate::resolve::require_signature(paths)? {
+        return Ok(());
+    }
+    let Some(manifest) = db.pending_manifest(&pkg.name)? else {
+        bail!("refusing to activate {}: no manifest is staged", pkg.name);
+    };
+    let Some(signature) = pkg.signature.as_deref().filter(|sig| !sig.is_empty()) else {
+        bail!(
+            "refusing to activate {}: the staged package is unsigned",
+            pkg.name
+        );
+    };
+    if !crate::sign::verify_bytes(
+        &manifest.canonical_bytes()?,
+        signature,
+        &paths.trusted_keys(),
+    )? {
+        bail!(
+            "refusing to activate {}: the staged signature does not verify",
+            pkg.name
+        );
+    }
+    Ok(())
 }
 
 fn settle_activation(
@@ -235,45 +280,132 @@ fn settle_activation(
     journal: &mut super::journal::Journal,
     shipped: &std::collections::BTreeSet<String>,
 ) -> Result<usize> {
+    let root = fs::canonicalize(target_root)
+        .with_context(|| format!("resolving {}", target_root.display()))?;
+    for (path, _sha, _link, _mode, kind) in db.pending_of(&pkg.name)? {
+        if kind != "symlink" || crate::policy::allow_protected_paths() {
+            continue;
+        }
+        let live = crate::links::live_path(target_root, &path);
+        let Ok(resolved) = fs::canonicalize(&live) else {
+            continue;
+        };
+        let Ok(relative) = resolved.strip_prefix(&root) else {
+            continue;
+        };
+        let text = format!("/{}", relative.display());
+        let inside_own_store = resolved.starts_with(Path::new(&pkg.store_path));
+        if !inside_own_store && crate::policy::is_protected_path(&text) {
+            bail!(
+                "refusing to activate {path}: it resolves to protected path {}",
+                resolved.display()
+            );
+        }
+    }
     db.promote_pending(&pkg.name)?;
     db.clear_pending(&pkg.name)?;
     db.commit()?;
     if let Err(error) = journal.commit() {
         eprintln!("warning: the activation record was not marked as committed: {error:#}");
     }
+    Ok(settle_after_commit(db, paths, pkg, target_root, shipped))
+}
+
+/// Bookkeeping that runs after the activation is committed. A failure here is
+/// reported and leaves a marker for the next write command; it never undoes the
+/// committed tree.
+fn settle_after_commit(
+    db: &mut Db,
+    paths: &Paths,
+    pkg: &crate::db::PackageRow,
+    target_root: &Path,
+    shipped: &std::collections::BTreeSet<String>,
+) -> usize {
     let label = format!("activation of {} {}", pkg.name, pkg.version);
-    let marker = OperationMarker::start(paths, &label)?;
-    let mut record = OperationJournal::begin(paths, &label)?;
-    db.begin()?;
+    let marker = match OperationMarker::start(paths, &label) {
+        Ok(marker) => marker,
+        Err(error) => {
+            eprintln!("warning: the activation bookkeeping did not start: {error:#}");
+            return 0;
+        }
+    };
+    let mut record = match OperationJournal::begin(paths, &label) {
+        Ok(record) => record,
+        Err(error) => {
+            marker.keep();
+            eprintln!("warning: the activation journal did not start: {error:#}");
+            return 0;
+        }
+    };
+    if let Err(error) = db.begin() {
+        record.keep();
+        marker.keep();
+        eprintln!("warning: the removal phase did not start: {error:#}");
+        return 0;
+    }
+    let mut keep_marker = false;
     let dropped = match drop_unshipped_files(db, target_root, &pkg.name, shipped, &mut record) {
         Ok(dropped) => {
+            let digest = match db.state_digest() {
+                Ok(digest) => digest,
+                Err(error) => {
+                    db.abort();
+                    record.keep();
+                    marker.keep();
+                    eprintln!("warning: the removal record was not stamped: {error:#}");
+                    return 0;
+                }
+            };
+            if let Err(error) = record.target(&digest) {
+                db.abort();
+                record.keep();
+                marker.keep();
+                eprintln!("warning: the removal record was not stamped: {error:#}");
+                return 0;
+            }
             if let Err(error) = db.commit() {
                 record.keep();
                 marker.keep();
-                return Err(error);
+                eprintln!(
+                    "warning: files this version no longer ships were not removed: {error:#}"
+                );
+                return 0;
             }
             if let Err(error) = record.commit() {
                 marker.keep();
-                return Err(error);
+                eprintln!("warning: the removal record was not marked as committed: {error:#}");
+                return dropped;
             }
-            marker.finish();
             dropped
         }
         Err(error) => {
             db.abort();
             record.keep();
-            marker.keep();
-            return Err(error);
+            keep_marker = true;
+            eprintln!("warning: files this version no longer ships were not removed: {error:#}");
+            0
         }
     };
     if let Err(error) = db.snapshot(&format!("activate {} {}", pkg.name, pkg.version)) {
         eprintln!("warning: the activation generation was not recorded: {error:#}");
     }
     let keep = generations_to_keep(paths);
-    if let Err(error) = db.prune_generations(keep, &protected_generations(paths)) {
-        eprintln!("warning: old generations were not pruned: {error:#}");
+    match protected_generations(paths) {
+        Ok(protected) => {
+            if let Err(error) = db.prune_generations(keep, &protected) {
+                eprintln!("warning: old generations were not pruned: {error:#}");
+            }
+        }
+        Err(error) => eprintln!(
+            "warning: the last-good generation was not readable, so old generations were not pruned: {error:#}"
+        ),
     }
-    Ok(dropped)
+    if keep_marker {
+        marker.keep();
+    } else {
+        marker.finish();
+    }
+    dropped
 }
 
 fn finish_activation(db: &Db, pkg: &crate::db::PackageRow, target_root: &Path) {
@@ -294,6 +426,7 @@ fn activate_one(
     target_root: &Path,
     pkg: &crate::db::PackageRow,
 ) -> Result<bool> {
+    verify_staged_signature(db, paths, pkg)?;
     let marker = ActivationMarker::start(paths, &pkg.name, &pkg.version)?;
     let entries = db.pending_of(&pkg.name)?;
     let shipped: std::collections::BTreeSet<String> =
@@ -332,7 +465,7 @@ fn activate_one(
     };
     if kept > 0 && pkg.state != crate::db::PackageState::StagedForced {
         // put back what this attempt replaced, then roll the ledger back
-        restore_created(target_root, &created);
+        let failures = restore_created(target_root, &created);
         remove_directories(target_root, &created_dirs);
         db.abort();
         let _ = repair_links(db, paths);
@@ -340,7 +473,9 @@ fn activate_one(
             "keep     {} staged: {kept} files are still unmanaged (re-run with PORTALIS_FORCE=1)",
             pkg.name
         );
-        journal.finish();
+        if failures == 0 {
+            journal.finish();
+        }
         return Ok(false);
     }
     let dropped = match settle_activation(db, paths, pkg, target_root, &mut journal, &shipped) {
@@ -509,10 +644,29 @@ pub(super) fn apply_pending_file(
             .with_context(|| format!("setting the mode of {}", link_target))?;
     }
     let mut backup: Option<PathBuf> = None;
+    let live_exists = fs::symlink_metadata(&live).is_ok();
+    if !live_exists {
+        if let Some((owner, _)) = db.pending_owner(&path)? {
+            if owner != pkg.name {
+                bail!("refusing to create {path}: it is staged by another package ({owner})");
+            }
+        }
+        if let Some((owner, _)) = db.owner(&path)? {
+            if owner != pkg.name {
+                bail!("refusing to create {path}: it is linked by another package ({owner})");
+            }
+        }
+    }
     if let Ok(meta) = fs::symlink_metadata(&live) {
         if meta.file_type().is_symlink() {
             check_existing_link(db, pkg, &path)?;
         } else if pkg.state == crate::db::PackageState::StagedForced {
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to replace {}: it is not a regular file",
+                    live.display()
+                );
+            }
             match backup_existing(db, paths, pkg, &path, &live, kept)? {
                 Backup::Kept => return Ok(()),
                 Backup::Moved(moved) => backup = Some(moved),

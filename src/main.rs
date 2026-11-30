@@ -1,10 +1,11 @@
 #[macro_use]
 mod json;
+mod alcove;
 mod archive;
 mod build;
-mod build_container;
 mod check;
 mod cli;
+mod clock;
 mod commands;
 mod db;
 mod db_edges;
@@ -32,7 +33,7 @@ mod verify;
 
 use crate::cli::{Cli, Commands};
 use crate::commands::clean_cmd;
-use crate::commands::install::install_cmd;
+use crate::commands::install::{install_dispatch, remove_dispatch, RemoveOptions};
 use crate::query::{query_cmd, QueryArgs};
 use anyhow::{bail, Result};
 use clap::Parser;
@@ -43,7 +44,7 @@ pub(crate) use resolve::ARCH_SEGMENTS;
 const BACKUP_RETENTION_DAYS: u64 = 30;
 
 pub fn now() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    clock::date_time()
 }
 
 /// The name the command installs under; release artifacts keep `portalis`.
@@ -88,7 +89,16 @@ fn open_database(paths: &Paths, reading: bool) -> Result<db::Db> {
         Ok(db) => Ok(db),
         // a database that exists but cannot be opened is a permission problem;
         // one that is missing is simply a fresh system
-        Err(error) if reading && paths.db_file().exists() => {
+        Err(error)
+            if reading
+                && paths.db_file().exists()
+                && error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .map(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+                        .unwrap_or(false)
+                }) =>
+        {
             bail!("{error}\nthe package database is not readable by this account; run this as root")
         }
         Err(error) => Err(error),
@@ -135,22 +145,38 @@ fn run_query(args: QueryArgs, paths: &Paths, db: &mut db::Db) -> Result<()> {
 
 fn dispatch(command: Commands, paths: &Paths, db: &mut db::Db) -> Result<()> {
     match command {
-        Commands::Install { target } => {
-            install_cmd(paths, db, target)?;
+        Commands::Install {
+            target,
+            archive,
+            work,
+        } => {
+            install_dispatch(target, archive, work, paths, db)?;
         }
         Commands::Remove {
             name,
+            package,
             purge,
             pending_only,
             force,
+            work,
+            alcove,
         } => {
-            if pending_only {
-                install::drop_staged(&name, db)?;
-            } else {
-                install::ensure_index(db, paths)?;
-                install::sync_depends(db, paths)?;
-                install::remove(&name, db, paths, purge, force)?;
-            }
+            remove_dispatch(
+                name,
+                package,
+                work,
+                alcove,
+                &RemoveOptions {
+                    purge,
+                    pending_only,
+                    force,
+                },
+                paths,
+                db,
+            )?;
+        }
+        Commands::LandlockExec { .. } => {
+            bail!("the internal alcove command cannot run through dispatch")
         }
         Commands::Rollback { id } => {
             install::ensure_index(db, paths)?;
@@ -172,13 +198,43 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     util::set_quiet(cli.quiet);
     json::enable(util::env_flag("PORTALIS_JSON"));
+    if let Some(Commands::LandlockExec {
+        root,
+        package,
+        target,
+        args,
+    }) = &cli.command
+    {
+        return crate::alcove::landlock::exec(root, package, target, args);
+    }
     check_listing(&cli)?;
-    let paths = Paths::new();
+    if let Some(name) = cli.alcove.as_deref() {
+        match &cli.command {
+            None | Some(Commands::Rollback { .. }) => {}
+            Some(_) => bail!(
+                "--alcove applies to the package list and rollback; name the alcove in install and remove instead"
+            ),
+        }
+        if !crate::alcove::exists(name)? {
+            bail!("alcove {name} does not exist");
+        }
+    }
+    let paths = match cli.alcove.as_deref() {
+        Some(name) => {
+            let host = Paths::new();
+            Paths::at(crate::alcove::path(name)?).with_config_root(host.root)
+        }
+        None => Paths::new(),
+    };
     let clean_preview = matches!(&cli.command, Some(Commands::Clean { yes: false, .. }));
     let reading = (cli.command.is_none() || clean_preview)
         && !util::env_flag("PORTALIS_APPLY_PENDING")
         && !cli.discard_recovery;
     if reading && !paths.db_file().exists() {
+        if clean_preview {
+            say!("nothing  to clean");
+            return Ok(());
+        }
         if cli.check {
             return query::check_recipes(&paths);
         }

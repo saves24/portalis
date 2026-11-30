@@ -101,6 +101,19 @@ fn run_logged_with(
     if sandboxed {
         sandbox = sandbox_arguments(policy, cwd, effective_uid, log)?;
     }
+    let workspace = policy
+        .and_then(|policy| policy.workspace.as_deref())
+        .filter(|_| !sandbox.is_empty())
+        .map(|workspace| workspace.to_string_lossy().into_owned());
+    let virtualize = |text: &str| match workspace.as_deref() {
+        Some(workspace) => rewrite_workspace(text, workspace),
+        None => text.to_string(),
+    };
+    let args: Vec<String> = args.iter().map(|arg| virtualize(arg)).collect();
+    let extra_env: Vec<(&str, String)> = extra_env
+        .iter()
+        .map(|(key, value)| (*key, virtualize(value)))
+        .collect();
     writeln!(
         log,
         "\n$ {}{} {}",
@@ -110,11 +123,11 @@ fn run_logged_with(
     )?;
     let mut cmd = prepare_command(
         &program,
-        args,
+        &args,
         cwd,
         &sandbox,
         log,
-        extra_env,
+        &extra_env,
         credentials,
         landlock.is_some(),
     )?;
@@ -140,8 +153,9 @@ fn run_logged_with(
             ));
         }
     }
+    crate::util::require_single_threaded()?;
     let child = cmd.spawn().with_context(|| format!("running {program}"))?;
-    wait_for_child(child, &program, args, log)
+    wait_for_child(child, &program, &args, log)
 }
 
 /// Resolves a bare program name against the search path the child receives.
@@ -246,10 +260,29 @@ fn drain_in_background<R>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>>
 where
     R: std::io::Read + Send + 'static,
 {
+    const LIMIT: usize = 1024 * 1024;
     std::thread::spawn(move || {
         let mut buffer = Vec::new();
+        let mut truncated = false;
         if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut buffer);
+            let mut chunk = [0u8; 8192];
+            loop {
+                match std::io::Read::read(&mut pipe, &mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if buffer.len() < LIMIT {
+                            let room = LIMIT - buffer.len();
+                            buffer.extend_from_slice(&chunk[..read.min(room)]);
+                        }
+                        if read > 0 && buffer.len() >= LIMIT {
+                            truncated = true;
+                        }
+                    }
+                }
+            }
+        }
+        if truncated {
+            buffer.extend_from_slice(b"\n[output truncated]\n");
         }
         buffer
     })
@@ -287,7 +320,8 @@ pub fn capture_unprivileged(
     cwd: &Path,
     credentials: Option<(u32, u32)>,
 ) -> Result<std::process::Output> {
-    let mut cmd = Command::new(program);
+    let program = resolve_program(program);
+    let mut cmd = Command::new(&program);
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()
@@ -310,7 +344,7 @@ pub fn capture_unprivileged(
         false,
         None,
         Some(&[cwd]),
-        program,
+        &program,
         cwd,
         &mut confinement_log,
     )?;
@@ -326,6 +360,7 @@ pub fn capture_unprivileged(
     unsafe {
         cmd.pre_exec(sandbox_child_setup(credentials, landlock_fd, socket_filter));
     }
+    crate::util::require_single_threaded()?;
     let mut child = cmd
         .spawn()
         .map_err(|error| anyhow::anyhow!("running {program}: {error}"))?;
@@ -352,4 +387,91 @@ pub fn capture_unprivileged(
         stdout: out_reader.join().unwrap_or_default(),
         stderr: err_reader.join().unwrap_or_default(),
     })
+}
+
+fn is_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'~' | b'+')
+}
+
+fn at_left_boundary(bytes: &[u8], start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    let previous = bytes[start - 1];
+    if previous == b'/' || !is_path_byte(previous) {
+        return true;
+    }
+    // A short option can be glued to an absolute path: -I/tmp/workspace.
+    start >= 2 && bytes[start - 2] == b'-'
+}
+
+fn at_right_boundary(bytes: &[u8], end: usize) -> bool {
+    match bytes.get(end) {
+        None => true,
+        Some(byte) => *byte == b'/' || !is_path_byte(*byte),
+    }
+}
+
+fn rewrite_workspace(text: &str, workspace: &str) -> String {
+    let workspace = workspace.trim_end_matches('/');
+    if workspace.is_empty() || workspace == "/" {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut rewritten = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(offset) = text[cursor..].find(workspace) {
+        let start = cursor + offset;
+        let end = start + workspace.len();
+        rewritten.push_str(&text[cursor..end]);
+        if at_left_boundary(bytes, start) && at_right_boundary(bytes, end) {
+            rewritten.truncate(rewritten.len() - workspace.len());
+            rewritten.push_str("/build");
+        }
+        cursor = end;
+    }
+    rewritten.push_str(&text[cursor..]);
+    rewritten
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rewrite_workspace;
+
+    #[test]
+    fn a_workspace_path_is_rewritten_on_component_boundaries() {
+        assert_eq!(rewrite_workspace("/x/work", "/x/work"), "/build");
+        assert_eq!(
+            rewrite_workspace("/x/work/include/lib.h", "/x/work"),
+            "/build/include/lib.h"
+        );
+        assert_eq!(
+            rewrite_workspace("--prefix=/x/work", "/x/work"),
+            "--prefix=/build"
+        );
+        assert_eq!(
+            rewrite_workspace("-I/x/work/include", "/x/work"),
+            "-I/build/include"
+        );
+        assert_eq!(
+            rewrite_workspace("PATH=/x/work/bin:/usr/bin", "/x/work"),
+            "PATH=/build/bin:/usr/bin"
+        );
+    }
+
+    #[test]
+    fn a_workspace_name_that_only_shares_a_prefix_is_not_rewritten() {
+        assert_eq!(
+            rewrite_workspace("/x/work2/file", "/x/work"),
+            "/x/work2/file"
+        );
+        assert_eq!(
+            rewrite_workspace("/x/work-extra/file", "/x/work"),
+            "/x/work-extra/file"
+        );
+        assert_eq!(
+            rewrite_workspace("prefix/x/work/file", "/x/work"),
+            "prefix/x/work/file"
+        );
+    }
 }

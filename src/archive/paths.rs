@@ -58,22 +58,28 @@ pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result
         if !target.is_absolute() {
             continue;
         }
-        crate::policy::validate_link_target(target_root, "", &target.to_string_lossy(), None)?;
-        let rest = match target.strip_prefix("/") {
-            Ok(rest) => rest,
-            Err(_) => bail!(
-                "symlink has a target that is not a plain path: {} -> {}",
-                link.display(),
-                target.display()
-            ),
+        let rest = if let Ok(relative) = target.strip_prefix(root) {
+            relative.to_path_buf()
+        } else if let Ok(relative) = target.strip_prefix("/build/stage") {
+            relative.to_path_buf()
+        } else {
+            match target.strip_prefix("/") {
+                Ok(rest) => rest.to_path_buf(),
+                Err(_) => bail!(
+                    "symlink has a target that is not a plain path: {} -> {}",
+                    link.display(),
+                    target.display()
+                ),
+            }
         };
-        if !exists_inside(root, rest) {
+        if !exists_inside(root, &rest) {
             // An absolute link names the live root; it is kept as the archive
-            // wrote it.
+            // wrote it, and only then is the host-side policy applied.
+            crate::policy::validate_link_target(target_root, "", &target.to_string_lossy(), None)?;
             continue;
         }
         let parent = link.strip_prefix(root)?.parent().unwrap_or(Path::new(""));
-        let relative = relative_target(parent, rest)?;
+        let relative = relative_target(parent, &rest)?;
         std::fs::remove_file(link)?;
         std::os::unix::fs::symlink(&relative, link)?;
     }

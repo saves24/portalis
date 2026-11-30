@@ -18,7 +18,6 @@ compares every activated file with its recorded hash.
 
 The manager performs no network access and does not install dependencies
 automatically. Compiler flags and build arguments are supplied by the recipe.
-The mechanism is summarized below.
 
 ## Features
 
@@ -37,10 +36,10 @@ The mechanism is summarized below.
   Ed25519 key and checked against trusted public keys. With
   `security.require_signature = true`, an unverifiable package is refused.
 - Source archives are unpacked under an unprivileged account. Build steps run
-  under bubblewrap when it is available, under Landlock when it is not, and
-  under the unprivileged account alone when neither mechanism is available.
-  Writes are limited to the source tree, the staging directory, and directories
-  declared by the recipe. The following host trees cannot be declared writable:
+  under bubblewrap when it is available, otherwise under Landlock; when neither
+  mechanism is available the build is refused. Only archive unpacking and patch application run
+  under the unprivileged account alone. Writes are limited to the source tree,
+  the staging directory, and directories declared by the recipe. The following host trees cannot be declared writable:
   `/etc`, `/usr`, `/home`, `/root`, `/var`, `/boot`, `/proc`, `/sys`, `/dev`,
   `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/libx32`, `/run`, `/opt`,
   `/srv`, `/mnt`, `/media`, and `/tmp`.
@@ -58,48 +57,46 @@ The mechanism is summarized below.
 - Compiled binaries and text files are rewritten so that build-host paths do not
   appear in the installed package.
 
-## Build container
+## Build isolation
 
-Source builds use a disposable build container. When the binary embeds a root
-filesystem, Portalis unpacks it once into `/run/portalis/rootfs/<sha256>` or
-`/var/lib/portalis/rootfs` with persistent caching, then starts bubblewrap with
-the following view.
+### Build container
 
-- `/` is the embedded root filesystem, including the static BusyBox at
-  `/busybox` and `/bin/sh`;
+Source builds run in a build container created at runtime by bubblewrap when it
+is available; otherwise they use the Landlock fallback.
+
 - the host toolchain directories `/usr/bin`, `/usr/sbin`, `/usr/lib`,
   `/usr/lib32`, `/usr/lib64`, `/usr/libexec`, `/usr/include`, `/usr/share`, and
   `/usr/local` are mounted read-only;
-- `/etc` and `/usr/portalis` are temporary filesystems;
+- the workspace is mounted writable at `/build`, and build steps run there;
+- `/etc`, `/usr/portalis`, and `/var` are temporary filesystems;
 - `/usr/portalis/packages` is mounted read-only;
 - dependency stores are mounted read-only at `/deps/<name>`;
-- the workspace and staging directory are writable;
 - `/dev`, `/proc`, `/tmp`, and `/dev/shm` are fresh namespaces.
 
 Build steps run as namespace root with all capabilities dropped. When bubblewrap
-is unavailable, they run as uid/gid 65534 under Landlock. Without an embedded
-root filesystem, the build uses the host read-only toolchain view instead of the
-embedded root. Dependency include, library, pkg-config, CMake, and rpath paths
-are added from the declared dependency stores. The component responsibilities are
-summarized below.
+is unavailable, they run as uid/gid 65534 under Landlock. Dependency include,
+library, pkg-config, CMake, and rpath paths are added from the declared
+dependency stores.
 
 ### Component responsibilities
 
 | Component | Responsibility |
 | --- | --- |
-| bubblewrap or Landlock | Provides mount, process, network, and capability isolation; it does not provide a userland or compiler. |
-| Embedded rootfs | Provides the `/` base, static BusyBox and `/bin/sh`, the minimal userland, and the disposable root used by check. |
+| bubblewrap | Provides mount, process, network, and capability isolation; it does not provide a userland or compiler. |
+| Landlock | Provides filesystem rules and optional network scoping only; it creates no mount, PID, IPC or network namespace and drops no capability. |
+| Embedded rootfs | Provides the disposable root used by check and the rootfs base for alcoves. |
 | Host toolchain mounts | Provide the compiler, linker, headers, libraries, and build utilities; these mounts are read-only. |
 | Dependency stores | Provide declared build dependencies at `/deps/<name>`; their include, library, pkg-config, CMake, and rpath paths are added by the build environment. |
-| Workspace and staging directory | Provide the writable build area; the embedded rootfs and package store remain read-only. |
+| Workspace and staging directory | Provide the writable build area; the package store remains read-only. |
 | Package store | Provides the immutable package store mounted read-only for dependency resolution and build isolation. |
 
 ## Mechanism
 
-1. `moirse install <archive>` resolves a recipe, or treats the archive as a
-   prebuilt package when no recipe matches.
+1. `moirse install <archive>` resolves a recipe. If no recipe matches, a source
+   archive with a recognized build marker produces a basic recipe and stops for
+   review; a prebuilt archive is imported directly.
 2. The archive is checked against the recipe pin, and the store path is derived
-   from the recipe, host ABI, embedded rootfs, dependency stores, and confinement.
+   from the recipe, host ABI, dependency stores, and confinement.
 3. A source package is unpacked under an unprivileged account and built in the
    container described above. A prebuilt package skips the build steps.
 4. The result is sealed in the package store with a manifest and a completion
@@ -115,7 +112,73 @@ summarized below.
 with their completion markers. A signed manifest is checked against trusted
 keys; `security.require_signature = true` refuses unverifiable packages.
 `moirse rollback <id>` restores a generation without rebuilding the stores.
-The mechanism section above summarizes the terminology and recovery flow.
+
+## Alcove
+
+An alcove is a persistent, isolated root filesystem instance created from the
+embedded rootfs image. Each instance maintains an independent package database
+and package store below `/var/lib/portalis/alcoves/<name>/`; packages installed in
+an alcove do not modify the host package set. The default instance is named
+`work`. Instance names contain 1 to 32 characters and may use ASCII letters,
+digits, `-`, `_`, and `.`.
+
+### Basic properties
+
+- The package database and package store belong to the alcove; host
+  configuration, recipes, trusted keys, and the signing key are read from the
+  host.
+- Executable commands installed under `/usr/bin`, `/usr/sbin`, `/bin`, and
+  `/sbin` are exposed through launcher scripts in `/usr/local/bin`; package
+  files remain below the alcove root.
+- Installing or removing a package refreshes the launchers for that alcove and
+  removes stale launchers. A launcher owned by another package or alcove is
+  refused.
+- An alcove is a persistent directory tree below `/var/lib/portalis/alcoves/`;
+  it is not a virtual machine or a block device.
+
+Creating an alcove requires a binary with an embedded rootfs image:
+
+```sh
+moirse install alcove
+moirse install alcove <name>
+```
+
+The first form creates the default instance, `work`; the second form creates a
+named instance.
+
+Installation and selection:
+
+- `moirse install --work <archive>` installs into the default instance and
+  creates it when absent.
+- `moirse install <name> <archive>` installs into an existing named instance.
+  The instance must first be created with `moirse install alcove <name>`.
+- `moirse --alcove <name>` selects the instance for the package list and
+  rollback.
+
+For executable commands installed under `/usr/bin`, `/usr/sbin`, `/bin`, or
+`/sbin`, the host provides launcher scripts in `/usr/local/bin`. When bubblewrap
+can create an unprivileged user namespace, the launcher executes the command in a
+bubblewrap sandbox; otherwise it executes the command under Landlock with a socket
+filter. The alcove root is read-only except for paths explicitly permitted by the
+policy. The Landlock path restricts filesystem access and network use, but does
+not create separate mount or PID namespaces and does not apply `host` mounts.
+
+Each package is associated with a policy file at `apps/<pkg>.toml` inside the
+alcove. The file supports `network` (default `true`), `read`, `write`, and `host`.
+The default write set contains `$HOME` and `$PWD`; the `host` list exposes selected
+host paths read-only below `/host`. Policy changes take effect when the package is
+reinstalled.
+
+The creation of an alcove does not require bubblewrap and does not write an
+AppArmor profile or other host system configuration. An alcove is a persistent
+directory tree whose commands execute in a sandbox; it is not a virtual machine.
+
+Removal:
+
+- `moirse remove --work <package>` removes one package from the default instance.
+- `moirse remove <alcove> <package>` removes one package from a named instance.
+- `moirse remove --alcove <name>` deletes the instance, its packages, and its
+  launchers; it requires `--force` while packages remain.
 
 ## Installation
 
@@ -128,10 +191,10 @@ checksum, extracts the binary, and installs it. Run the installer as root:
 curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh
 ```
 
-To pin a specific release, pass the version to the script:
+To install the latest release explicitly, pass `latest`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh -s -- 0.1.1
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh -s -- latest
 ```
 
 The installer places the binary at `/usr/lib/portalis/portalis`, creates the
@@ -167,10 +230,9 @@ An installer that downloads a release requires `curl` or `wget`, `openssl`
 manager also uses `xz`, `zstd`, or `bzip2` when a package archive uses the
 corresponding compression format. `bubblewrap` is optional; when it is
 unavailable, build steps use the Landlock fallback described above. When neither
-bubblewrap nor Landlock is available, build steps run under the unprivileged
-account alone and offline steps are refused. A check command requires
-`bubblewrap`; when `check.required` is false and bubblewrap is unavailable, the
-check is skipped with a warning.
+bubblewrap nor Landlock is available, build steps are refused. A check command
+requires `bubblewrap`; when `check.required` is false and bubblewrap is
+unavailable, the check is skipped with a warning.
 
 An installer that is given a local binary does not download a release; the
 archive must therefore be verified before extraction.
@@ -193,7 +255,13 @@ process and are not identical to an unconfigured local build.
 | Command | Purpose |
 | --- | --- |
 | `moirse` | List installed packages |
-| `moirse install <archive>` | Build and apply a package from an archive, or import it when no recipe matches |
+| `moirse install <archive>` | Build and apply a package from an archive; generate a basic recipe for a source archive without a recipe, or import a prebuilt archive |
+| `moirse install --work <archive>` | Install an archive into the default alcove |
+| `moirse install <alcove> <archive>` | Install an archive into a named alcove |
+| `moirse install alcove [name]` | Create an alcove from the embedded image |
+| `moirse remove --work <package>` | Remove one package from the default alcove |
+| `moirse remove <alcove> <package>` | Remove one package from a named alcove |
+| `moirse remove --alcove <name>` | Delete an alcove, its packages and entry points (`--force` while packages remain) |
 | `moirse remove <package>` | Unlink a package |
 | `moirse remove <package> --purge` | Unlink a package and delete its store directory |
 | `moirse remove <package> --pending` | Drop a staged copy only; the installed version remains |
@@ -202,6 +270,7 @@ process and are not identical to an unconfigured local build.
 | `moirse clean [--logs] [--store] [--backups] [--yes]` | Remove old logs, unreferenced stores, stale build trees, and superseded backups |
 | `moirse --show <package>` | Show one package: version, size, dependencies, dependents, and files |
 | `moirse --file <path>` | Name the package that owns a path |
+| `moirse --alcove <name>` | Select a named alcove for the package list and rollback |
 | `moirse --history` | List generation snapshots |
 | `moirse --verify` | Compare every activated file with its recorded hash and every store with its completion marker |
 | `moirse --check` | Parse every recipe and report the invalid ones |
@@ -209,7 +278,7 @@ process and are not identical to an unconfigured local build.
 | `moirse --logs <package> [--tail N]` | List build logs, or print the last N lines of the newest log |
 | `moirse --quiet` | Suppress progress lines during a long-running command |
 | `moirse --discard-recovery` | Drop an activation or operation journal that blocks write commands, reporting each path removed |
-| `moirse --version` | Print the version and the embedded root filesystem identifier, if present |
+| `moirse --version` | Print the version and the rootfs status (`rootfs none` when no image is embedded) |
 
 The inspection flags `--show`, `--file`, `--history`, `--orphans`, `--verify`,
 `--check`, and `--logs` cannot be combined with a subcommand. `--tail` requires
@@ -219,9 +288,9 @@ nothing without `--yes`.
 `remove` refuses while another installed package depends on the target package;
 `--force` overrides that check. `remove --purge` also refuses to delete a store
 directory that a running process still maps; `--force` overrides the check.
-Write commands perform housekeeping: they remove stale build directories after
-one hour and prune old build logs without requiring a separate `clean`
-invocation.
+Installation commands perform housekeeping: build directories older than
+`maintenance.stale_build_age_seconds` are removed and old build logs are pruned
+without a separate `clean` invocation.
 
 ## Recipes
 
@@ -338,10 +407,13 @@ entry without a group, or one naming a group that is absent, refuses the
 installation.
 
 A prebuilt package declares `source.kind = binary` and has no build steps. An
-archive that matches no recipe is imported as a prebuilt package: the name and
-version are read from the file name, or from the control fields when the archive
-is a `.deb`. An archive wrapped in a single top-level directory is refused; the
-archive root must correspond to the filesystem root.
+archive that matches no recipe is inspected before import: an archive with a
+recognized build marker receives a generated basic recipe and is not installed
+until the recipe is reviewed; an archive without such a marker is imported as a
+prebuilt package. The name and version are read from the file name, or from the
+control fields when the archive is a `.deb`. An archive wrapped in a single
+top-level directory is refused; the archive root must correspond to the
+filesystem root.
 
 Imported archives preserve ordinary modes. A setuid or setgid bit in an imported
 archive is refused unless the installation sets `PORTALIS_KEEP_PRIVILEGED=1`;
@@ -366,6 +438,8 @@ security.require_signature = true
 
 maintenance.retain_generations = 5
 maintenance.backup_retention_days = 30
+maintenance.stale_build_age_seconds = 3600
+maintenance.build_logs_per_package = 50
 
 build.scrub_paths = true
 
@@ -383,13 +457,15 @@ rootfs.cache = runtime
 | `security.require_signature` | `false` | Refuse manifests that do not verify with a trusted key; this checks local trust, not upstream provenance |
 | `maintenance.retain_generations` | `5` | Number of generations retained before rollback data is reclaimed |
 | `maintenance.backup_retention_days` | `30` | Age after which superseded backups may be removed |
+| `maintenance.stale_build_age_seconds` | `3600` | Age after which an unfinished build workspace may be removed |
+| `maintenance.build_logs_per_package` | `50` | Build logs kept per package |
 | `build.scrub_paths` | `true` | Rewrite build-host paths from staged files |
 | `build.jobs` | unset | Parallel build jobs; unset means half of the available cores |
 | `build.limit_memory_mb` | unset | Address-space ceiling in MiB; unset means half of host memory |
 | `build.limit_file_mb` | unset | Per-file size ceiling in MiB; unset means half of the free workspace space |
 | `build.limit_cpu_seconds` | unset | CPU-time ceiling; unset means no CPU-time cap |
 | `build.limit_open_files` | unset | Open-file ceiling; unset means half of the hard limit |
-| `rootfs.cache` | `runtime` | `runtime` or `tmpfs` for `/run`; `persistent` for `/var/lib/portalis/rootfs` |
+| `rootfs.cache` | `runtime` | Rootfs cache location for check runs: `runtime` or `tmpfs` under `/run`, `persistent` under `/var/lib/portalis/rootfs` |
 
 A value of `0` removes the corresponding resource ceiling. `build.jobs = 0`
 selects the default worker count. Each build step has a separate timeout of 3600
@@ -397,15 +473,15 @@ seconds unless `PORTALIS_BUILD_TIMEOUT` specifies another positive value. A
 malformed configuration aborts an installation rather than silently relaxing a
 requirement.
 
-Confinement is selected in this order: bubblewrap, Landlock, then the
-unprivileged account alone. `PORTALIS_NO_BWRAP=1` skips only bubblewrap;
-Landlock remains active when available. On the Landlock path, a seccomp filter
-blocks INET and INET6 sockets for offline steps. No switch removes the selected
-mechanism. When neither bubblewrap nor Landlock is available, an offline step is
-refused because the process cannot guarantee that sockets are blocked.
+Confinement is selected in this order: bubblewrap, then Landlock. `PORTALIS_NO_BWRAP=1`
+skips only bubblewrap; Landlock remains active when available. On the Landlock
+path, a seccomp filter blocks INET and INET6 sockets for offline steps. No switch
+removes the selected mechanism. When neither bubblewrap nor Landlock is
+available, build steps are refused because the process cannot guarantee that
+sockets are blocked.
 
 The build hash includes the active confinement mechanism, the host ABI
-fingerprint, the embedded rootfs digest, and dependency store paths. A recipe
+fingerprint, and dependency store paths. A recipe
 therefore resolves to a different store path when those inputs differ. The
 `PORTALIS_WIDE_READ` setting is ignored for build steps.
 
@@ -429,10 +505,10 @@ therefore resolves to a different store path when those inputs differ. The
 | `/etc/systemd/system/shutdown.target.wants/portalis.service` | Unit that applies staged activations at shutdown |
 
 A store path covers the recipe and the environment in which the build ran. A
-different confinement mode, host ABI, rootfs image, dependency set, or scrub
-setting produces a different directory.
+different confinement mode, host ABI, dependency set, or scrub setting produces
+a different directory.
 
-## Operational notes
+## Usage notes
 
 - Write commands modify system paths and must run as root. Use
   `PORTALIS_DRY_RUN=1 moirse install <archive>` to report the files a
@@ -466,18 +542,18 @@ setting produces a different directory.
 - `rollback` restores a generation but keeps the store directories, so a
   rollback does not require a rebuild. `moirse clean --store` reclaims stores
   that no package or retained generation references.
-- An archive imported without a recipe records the SHA-256 of the payload it
-  installs. For a `.deb`, this is the payload member rather than the outer
-  archive. The hash identifies the file; it does not authenticate it.
-  `security.require_signature` checks local trusted keys; it does not establish
-  that an external source produced the package.
+- An archive imported as a prebuilt package without a recipe records the SHA-256
+  of the payload it installs. For a `.deb`, this is the payload member rather
+  than the outer archive. The hash identifies the file; it does not authenticate
+  it. `security.require_signature` checks local trusted keys; it does not
+  establish that an external source produced the package.
 - An imported archive that ships a setuid or setgid file is refused unless
   `PORTALIS_KEEP_PRIVILEGED=1` is set. A setgid entry records the group named by
   the file header; installation resolves that group in the target root and
   refuses the package when the group is absent.
 - `--discard-recovery` removes an activation or operation journal that blocks
   write commands and reports each path it removes. It is intended for an
-  operator who has inspected the journal and chosen to discard it; normal
+  user who has inspected the journal and chosen to discard it; normal
   recovery should be allowed to complete.
 
 ## License

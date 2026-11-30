@@ -154,7 +154,7 @@ pub(crate) fn collect_dirs(root: &Path) -> Result<Vec<ManifestDir>> {
             );
         };
         let mode =
-            std::os::unix::fs::PermissionsExt::mode(&entry.metadata()?.permissions()) & 0o777;
+            std::os::unix::fs::PermissionsExt::mode(&entry.metadata()?.permissions()) & 0o1777;
         dirs.push(ManifestDir {
             path: format!("/{rel_text}"),
             mode,
@@ -166,7 +166,7 @@ pub(crate) fn collect_dirs(root: &Path) -> Result<Vec<ManifestDir>> {
 
 /// The mode a directory gets after the store owner is normalized.
 pub(crate) fn normalised_dir_mode(mode: u32) -> u32 {
-    mode & 0o777 & !0o022
+    mode & 0o1777 & !0o022
 }
 
 /// The digest of both the file manifest and the directory metadata.

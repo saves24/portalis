@@ -3,8 +3,8 @@ use sha2::{Digest, Sha256};
 
 mod config;
 mod limits;
-mod process;
-mod sandbox;
+pub(crate) mod process;
+pub(crate) mod sandbox;
 pub use config::{load_conf, Conf};
 pub(crate) use limits::apply_limits;
 pub use limits::{build_timeout_seconds, default_limits, set_limits, Limits};
@@ -81,6 +81,33 @@ pub fn note(text: &str) {
 }
 
 /// Reads a switch from the environment: only 1/true/yes/on turn it on.
+pub fn root_env_flag(name: &str) -> bool {
+    if !env_flag(name) {
+        return false;
+    }
+    // Safety: getuid and geteuid read the process credentials.
+    unsafe { libc::getuid() == 0 && libc::geteuid() == 0 }
+}
+
+/// Refuses to fork when other threads are running; a child of a threaded
+/// process may not call the allocator or the standard library.
+pub(crate) fn require_single_threaded() -> anyhow::Result<()> {
+    #[cfg(test)]
+    {
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        let count = std::fs::read_dir("/proc/self/task")
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        if count > 1 {
+            anyhow::bail!("refusing to fork with {count} threads running");
+        }
+        Ok(())
+    }
+}
+
 pub fn env_flag(name: &str) -> bool {
     match std::env::var(name) {
         Ok(value) => matches!(
@@ -205,10 +232,12 @@ mod tests {
     #[test]
     fn the_build_view_offers_the_toolchain() {
         let view = read_only_view();
-        assert!(
-            view.iter().any(|(host, _)| host == "/usr"),
-            "the toolchain tree is missing from the build view"
-        );
+        for wanted in ["/usr/bin", "/usr/lib", "/usr/include"] {
+            assert!(
+                view.iter().any(|(host, _)| host == wanted),
+                "{wanted} is missing from the build view"
+            );
+        }
     }
 
     #[test]
@@ -351,8 +380,8 @@ quoted = \"keep # inside\"
             network: false,
             writable: vec![writable.to_string_lossy().into_owned()],
             read: Vec::new(),
-            root: None,
             deps: Vec::new(),
+            workspace: None,
         };
         let mut log = std::fs::File::create(dir.path().join("log")).unwrap();
         let target = writable.join("ok");
@@ -391,8 +420,8 @@ quoted = \"keep # inside\"
             network: true,
             writable: Vec::new(),
             read: Vec::new(),
-            root: None,
             deps: Vec::new(),
+            workspace: None,
         };
         let allowed = run_logged_as(
             "sh",
@@ -438,7 +467,7 @@ quoted = \"keep # inside\"
         let mut log = std::fs::File::create(dir.path().join("log")).unwrap();
         let result = run_logged_as(
             "sh",
-            &["-c".to_string(), "test ! -w /usr".to_string()],
+            &["-c".to_string(), "test ! -w /usr/bin".to_string()],
             dir.path(),
             &mut log,
             &[],
@@ -447,7 +476,7 @@ quoted = \"keep # inside\"
         );
         assert!(
             result.is_ok(),
-            "sandbox did not make /usr read-only: {result:?}"
+            "sandbox did not make /usr/bin read-only: {result:?}"
         );
     }
 

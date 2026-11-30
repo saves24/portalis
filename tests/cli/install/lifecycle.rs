@@ -594,6 +594,48 @@ fn an_upgrade_drops_the_files_the_new_version_no_longer_ships() {
 }
 
 #[test]
+fn a_staged_package_that_now_requires_a_signature_does_not_reach_the_live_tree() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = fixture(
+        &sb,
+        "late-signature",
+        "1.0",
+        "/",
+        "mkdir -p $DESTDIR/boot && cp payload.txt $DESTDIR/boot/late-signature",
+    );
+    let out = sb.ok(&["install", archive.to_str().unwrap()]);
+    assert!(out.contains("staged"), "the package was not staged:\n{out}");
+    fs::write(
+        sb.root.join("etc/portalis/config.port"),
+        b"security.require_signature = true\n",
+    )
+    .expect("write the config");
+
+    let out = sb.run_env(&[], &[("PORTALIS_APPLY_PENDING", "1")]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "an unsigned staged package was activated under require_signature:\n{text}"
+    );
+    assert!(
+        text.contains("signature") || text.contains("unsigned"),
+        "the refusal did not name the signature policy:\n{text}"
+    );
+    assert!(
+        !sb.root.join("boot/late-signature").exists(),
+        "the staged unsigned package reached the live tree"
+    );
+}
+
+#[test]
 fn an_unsigned_install_is_refused_when_a_signature_is_required() {
     if !require_root() {
         return;
@@ -667,6 +709,62 @@ fn a_signing_key_other_accounts_can_read_is_refused() {
     assert!(
         text.contains("readable beyond its owner"),
         "the refusal did not explain the key mode:\n{text}"
+    );
+}
+
+#[test]
+fn a_signing_key_without_a_trusted_public_key_refuses_the_install() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = fixture(
+        &sb,
+        "untrusted-key",
+        "1.0",
+        "/usr",
+        "mkdir -p $DESTDIR$PREFIX/bin && cp payload.txt $DESTDIR$PREFIX/bin/untrusted-key",
+    );
+
+    let key = sb.root.join("etc/portalis/signing.key");
+    fs::create_dir_all(key.parent().expect("config dir")).expect("portalis config dir");
+    fs::write(&key, [5u8; 32]).expect("signing key");
+    let mut permissions = fs::metadata(&key).expect("key metadata").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
+    fs::set_permissions(&key, permissions).expect("key mode");
+
+    let out = sb.run(&["install", archive.to_str().unwrap()]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "a signed build without a trusted key was installed:\n{text}"
+    );
+    assert!(
+        text.contains("no trusted key"),
+        "the refusal did not name the missing trusted key:\n{text}"
+    );
+    assert!(
+        !sb.root.join("usr/bin/untrusted-key").exists(),
+        "the package reached the live tree"
+    );
+
+    let out = sb.run_env(
+        &["install", archive.to_str().unwrap()],
+        &[("PORTALIS_ALLOW_UNSIGNED", "1")],
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "the override did not accept the build:\n{text}"
     );
 }
 

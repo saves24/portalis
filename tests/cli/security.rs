@@ -94,6 +94,67 @@ fn an_archive_without_a_recipe_is_imported() {
 }
 
 #[test]
+fn a_source_archive_without_a_recipe_gets_a_safe_basic_recipe() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let top = "auto-1.0";
+    let src = sb.root.join("fixtures").join(top);
+    fs::create_dir_all(&src).expect("fixture source");
+    fs::write(src.join("configure"), "#!/bin/sh\n:\n").expect("configure");
+    fs::write(src.join("payload.txt"), "hello\n").expect("payload");
+    let archive = sb.root.join("fixtures").join(format!("{top}.tar.gz"));
+    assert!(
+        Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(sb.root.join("fixtures"))
+            .arg(top)
+            .status()
+            .expect("tar")
+            .success(),
+        "tar failed"
+    );
+
+    let out = sb.run(&["install", archive.to_str().unwrap()]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "a source archive without a recipe was installed without review:\n{text}"
+    );
+    assert!(
+        text.contains("generated a basic recipe"),
+        "the generated recipe was not reported:\n{text}"
+    );
+
+    let recipe = sb.recipe_dir().join("auto.port");
+    let written = fs::read_to_string(&recipe).expect("generated recipe");
+    assert!(
+        written.contains("build.system = autotools"),
+        "the generated recipe did not infer autotools:\n{written}"
+    );
+    assert!(
+        written.contains("install.prefix = /usr\n"),
+        "the generated recipe uses a protected prefix:\n{written}"
+    );
+    assert!(
+        !written.contains("install.prefix = /usr/local"),
+        "the generated recipe uses the protected /usr/local prefix:\n{written}"
+    );
+    assert!(
+        written.contains("upstream release"),
+        "the generated recipe does not ask for an upstream hash check:\n{written}"
+    );
+}
+
+#[test]
 fn an_archive_that_does_not_match_the_pin_is_refused_until_it_is_repinned() {
     if !require_root() {
         return;

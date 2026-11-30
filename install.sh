@@ -17,9 +17,35 @@ BINDIR="$PREFIX/bin"
 UNITDIR=/etc/systemd/system
 UNIT=portalis.service
 CMD=moirse
+# The oldest release accepted when the caller asks for "latest".
+MIN_VERSION=${PORTALIS_MIN_VERSION:-0.1.2}
 
 say() { printf '%s\n' "$*"; }
 die() { say "install.sh: $*" >&2; exit 1; }
+
+version_at_least() {
+    minimum=${1#v}
+    actual=${2#v}
+    old_ifs=$IFS
+    IFS=.
+    set -- $minimum
+    min_major=${1:-0}
+    min_minor=${2:-0}
+    min_patch=${3:-0}
+    set -- $actual
+    got_major=${1:-0}
+    got_minor=${2:-0}
+    got_patch=${3:-0}
+    IFS=$old_ifs
+    case "$min_major$min_minor$min_patch$got_major$got_minor$got_patch" in
+        *[!0-9]*) return 1 ;;
+    esac
+    [ "$got_major" -gt "$min_major" ] && return 0
+    [ "$got_major" -lt "$min_major" ] && return 1
+    [ "$got_minor" -gt "$min_minor" ] && return 0
+    [ "$got_minor" -lt "$min_minor" ] && return 1
+    [ "$got_patch" -ge "$min_patch" ]
+}
 
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo sh install.sh)"
 
@@ -85,6 +111,18 @@ if [ -z "$binary" ]; then
               | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)
         [ -n "$tag" ] || die "cannot find the latest release; pass a version instead"
         version=${tag#v}
+        version_at_least "$MIN_VERSION" "$version" \
+            || die "latest release v$version is older than the minimum v$MIN_VERSION; refusing a silent downgrade"
+        if [ -x "$LIBDIR/portalis" ]; then
+            installed=$("$LIBDIR/portalis" --version 2>/dev/null | sed -n '1s/.* //p')
+            case "$installed" in
+                [0-9]*.[0-9]*.[0-9]*) ;;
+                *) installed= ;;
+            esac
+            if [ -n "$installed" ] && ! version_at_least "$installed" "$version"; then
+                die "latest release v$version is older than the installed $installed; refusing a silent downgrade"
+            fi
+        fi
     fi
 
     tmpdir=$(mktemp -d)
@@ -146,6 +184,7 @@ cat > "$UNITDIR/$UNIT" <<EOF
 Description=Portalis package activation
 DefaultDependencies=no
 After=local-fs.target
+RequiresMountsFor=/etc/portalis /var/lib/portalis /var/db/portalis /var/log/portalis /usr/portalis "$LIBDIR"
 Before=shutdown.target reboot.target halt.target kexec.target
 
 [Service]
@@ -160,6 +199,10 @@ WantedBy=shutdown.target
 EOF
 
 # Enable the unit only for the system unit directory.
+if ! command -v bwrap >/dev/null 2>&1; then
+    echo "note: bubblewrap is not installed; alcove entries fall back to Landlock" >&2
+fi
+
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
     # Enable the unit; a failure is a warning.

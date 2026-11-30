@@ -62,10 +62,19 @@ impl Drop for CheckRoot {
     fn drop(&mut self) {
         if self.mounted {
             if let Some(program) = system_program("umount") {
-                let _ = Command::new(program)
+                match Command::new(program)
                     .env_clear()
                     .arg(self.root.path())
-                    .status();
+                    .status()
+                {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        eprintln!("warning: the check root was not unmounted ({status})")
+                    }
+                    Err(error) => {
+                        eprintln!("warning: the check root was not unmounted: {error}")
+                    }
+                }
             }
         }
     }
@@ -214,16 +223,24 @@ pub fn run(
     let Some(plan) = check_plan(recipe, outcome)? else {
         return Ok(());
     };
-    let Some((_root, args)) = prepare_check_root(
+    let (_root, args) = match prepare_check_root(
         recipe,
         outcome,
         paths,
         dependencies,
         &plan.command,
         plan.required,
-    )?
-    else {
-        return Ok(());
+    ) {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => return Ok(()),
+        Err(error) if !plan.required => {
+            eprintln!(
+                "warning: check skipped for {} {}: {error:#}",
+                recipe.package.name, recipe.package.version
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error),
     };
     let (log, status) = match run_check_command(&args, paths, plan.timeout) {
         Ok(result) => result,

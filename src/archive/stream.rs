@@ -96,6 +96,7 @@ fn start_decompressor(
             crate::util::apply_limits()
         });
     }
+    crate::util::require_single_threaded()?;
     command.spawn().map_err(|error| {
         anyhow::anyhow!(
             "cannot start {} to read the archive: {error}",

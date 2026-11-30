@@ -124,8 +124,12 @@ impl Db {
         }
         for file in &state.files {
             tx.execute(
-                "INSERT OR REPLACE INTO files (pkg, path, sha256, link_target, mode)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO files (pkg, path, sha256, link_target, mode)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(pkg, path) DO UPDATE SET
+                     sha256 = excluded.sha256,
+                     link_target = excluded.link_target,
+                     mode = excluded.mode",
                 params![
                     file.pkg,
                     file.path,
@@ -162,15 +166,15 @@ impl Db {
             .collect::<rusqlite::Result<Vec<i64>>>()?;
         let mut retained: HashSet<i64> = ids.iter().take(keep).copied().collect();
         retained.extend(protected.iter().copied());
+        let transaction = self.conn.unchecked_transaction()?;
         let mut removed = 0usize;
         for id in ids {
             if retained.contains(&id) {
                 continue;
             }
-            removed += self
-                .conn
-                .execute("DELETE FROM generations WHERE id = ?1", [id])?;
+            removed += transaction.execute("DELETE FROM generations WHERE id = ?1", [id])?;
         }
+        transaction.commit()?;
         Ok(removed)
     }
 }

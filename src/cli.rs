@@ -33,7 +33,7 @@ pub(crate) struct Cli {
     #[arg(long, value_name = "PACKAGE")]
     pub(crate) logs: Option<String>,
     /// Print the last N lines of the build log
-    #[arg(long, value_name = "LINES")]
+    #[arg(long, value_name = "LINES", requires = "logs")]
     pub(crate) tail: Option<usize>,
     /// Silence the progress lines a long command prints while it works
     #[arg(long)]
@@ -41,20 +41,44 @@ pub(crate) struct Cli {
     /// Drop the record that blocks write commands, after printing what it names
     #[arg(long)]
     pub(crate) discard_recovery: bool,
+    /// Select a named alcove for the package list and rollback
+    #[arg(long, value_name = "NAME")]
+    pub(crate) alcove: Option<String>,
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
+    /// Internal: run an alcove entry under Landlock when bwrap is unavailable
+    #[command(name = "__landlock-exec", hide = true)]
+    LandlockExec {
+        root: String,
+        package: String,
+        target: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Build and apply a package from an archive
     Install {
-        /// Path to a source or binary archive
+        /// Archive path, an alcove name (with NAME), or "alcove" to create one
+        #[arg(value_name = "TARGET")]
         target: String,
+        /// Alcove name when TARGET is "alcove"
+        #[arg(value_name = "NAME")]
+        archive: Option<String>,
+        /// Install an archive into the default alcove
+        #[arg(long)]
+        work: bool,
     },
     /// Unlink a package, optionally deleting its store directory
     Remove {
-        name: String,
+        /// Package name, or an alcove name when PACKAGE is given
+        #[arg(value_name = "NAME", required_unless_present = "alcove")]
+        name: Option<String>,
+        /// Package to remove from the alcove named by NAME
+        #[arg(value_name = "PACKAGE")]
+        package: Option<String>,
         #[arg(long)]
         purge: bool,
         /// Drop a staged copy only; the installed version stays
@@ -63,6 +87,12 @@ pub(crate) enum Commands {
         /// Remove even when a file is in use, the store is busy, or another package depends on it
         #[arg(long)]
         force: bool,
+        /// Remove from the default alcove
+        #[arg(long)]
+        work: bool,
+        /// Remove the alcove itself, with its packages and entry points
+        #[arg(long, value_name = "ALCOVE")]
+        alcove: Option<String>,
     },
     /// Restore the package set recorded in a generation
     Rollback { id: i64 },
@@ -97,7 +127,7 @@ pub(crate) fn install_flags() -> InstallFlags {
         allow_unsigned: util::env_flag("PORTALIS_ALLOW_UNSIGNED"),
         local: util::env_flag("PORTALIS_LOCAL"),
         dry_run: util::env_flag("PORTALIS_DRY_RUN"),
-        keep_privileged: util::env_flag("PORTALIS_KEEP_PRIVILEGED"),
+        keep_privileged: util::root_env_flag("PORTALIS_KEEP_PRIVILEGED"),
         update_pin: util::env_flag("PORTALIS_UPDATE_PIN"),
         allow_path_leak: util::env_flag("PORTALIS_ALLOW_PATH_LEAK"),
     }

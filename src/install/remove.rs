@@ -122,6 +122,7 @@ fn unlink_files(
     files: &[(String, String, String, u32)],
     adopted: &std::collections::HashMap<String, String>,
     record: &mut Option<super::operations::OperationJournal>,
+    force: bool,
 ) -> Result<(usize, usize, usize)> {
     let mut removed = 0usize;
     let mut kept = 0usize;
@@ -161,6 +162,12 @@ fn unlink_files(
                             }
                         }
                     } else {
+                        if adopted.contains_key(path) && !force {
+                            bail!(
+                                "refusing to remove {path}: it no longer holds this package's link, \
+                                 and its adopted backup is still pending; restore it first or pass --force"
+                            );
+                        }
                         kept += 1;
                     }
                 }
@@ -321,8 +328,15 @@ fn record_removal(db: &Db, paths: &Paths, name: &str) {
         eprintln!("warning: {name} was removed, but its generation record failed: {error:#}");
     }
     let keep = generations_to_keep(paths);
-    if let Err(error) = db.prune_generations(keep, &protected_generations(paths)) {
-        eprintln!("warning: old generations were not pruned: {error:#}");
+    match protected_generations(paths) {
+        Ok(protected) => {
+            if let Err(error) = db.prune_generations(keep, &protected) {
+                eprintln!("warning: old generations were not pruned: {error:#}");
+            }
+        }
+        Err(error) => eprintln!(
+            "warning: the last-good generation was not readable, so old generations were not pruned: {error:#}"
+        ),
     }
 }
 
@@ -341,28 +355,28 @@ pub fn remove(name: &str, db: &Db, paths: &Paths, purge: bool, force: bool) -> R
     let marker = super::OperationMarker::start(paths, &format!("remove of {name}"))?;
     let mut record = Some(super::operations::OperationJournal::begin(
         paths,
-        &format!("remove of {name}"),
+        &format!("remove of {name} {}", pkg.store_path),
     )?);
     if let Some(journal) = record.as_mut() {
         journal.target(&target_digest)?;
     }
-    let (removed, kept, restored) = match unlink_files(&target_root, &files, &adopted, &mut record)
-    {
-        Ok(counts) => counts,
-        Err(error) => {
-            // Repairs links from the database after a failed unlink.
-            if let Err(repair) = repair_links(db, paths) {
-                if let Some(journal) = record.take() {
-                    journal.keep();
+    let (removed, kept, restored) =
+        match unlink_files(&target_root, &files, &adopted, &mut record, force) {
+            Ok(counts) => counts,
+            Err(error) => {
+                // Repairs links from the database after a failed unlink.
+                if let Err(repair) = repair_links(db, paths) {
+                    if let Some(journal) = record.take() {
+                        journal.keep();
+                    }
+                    marker.keep();
+                    return Err(error.context(format!(
+                        "removing {name} failed and the links could not be reconciled: {repair:#}"
+                    )));
                 }
-                marker.keep();
-                return Err(error.context(format!(
-                    "removing {name} failed and the links could not be reconciled: {repair:#}"
-                )));
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
     if let Err(error) = db.delete_package(name) {
         let (relinked, skipped) = relink_after_failed_remove(&target_root, &files);
         if skipped > 0 {

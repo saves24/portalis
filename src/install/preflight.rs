@@ -56,7 +56,7 @@ fn check_dependencies(recipe: &Recipe, db: &Db) -> Result<()> {
 
 /// No live parent directory another account can replace.
 fn check_writable_parents(outcome: &crate::build::BuildOutcome, target_root: &Path) -> Result<()> {
-    if crate::util::env_flag("PORTALIS_ALLOW_WRITABLE_PARENT") {
+    if crate::util::root_env_flag("PORTALIS_ALLOW_WRITABLE_PARENT") {
         return Ok(());
     }
     let mut shared: Vec<String> = Vec::new();
@@ -164,7 +164,17 @@ fn check_live_conflicts(
                     }
                 }
             }
-            Ok(_) => {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(crate::error::Coded::new(
+                        crate::error::Code::ConflictUnmanaged,
+                        format!(
+                            "refusing to replace {}: it is not a regular file",
+                            live.display()
+                        ),
+                    )
+                    .into());
+                }
                 if !opts.force {
                     return Err(crate::error::Coded::new(
                         crate::error::Code::ConflictUnmanaged,

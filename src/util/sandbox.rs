@@ -10,16 +10,30 @@ pub struct SandboxPolicy {
     pub writable: Vec<String>,
     /// Extra host paths a build may read on top of the fixed toolchain view.
     pub read: Vec<String>,
-    /// Static root the build starts from, when one is embedded.
-    pub root: Option<std::path::PathBuf>,
     /// Dependency stores mounted read-only at /deps/<name>.
     pub deps: Vec<(String, std::path::PathBuf)>,
+    /// Build workspace mounted at /build.
+    pub workspace: Option<std::path::PathBuf>,
 }
 
 /// Read-only view a build gets: toolchain and loader files. Missing paths skip.
-pub(super) fn read_only_view() -> Vec<(String, String)> {
-    const TREES: [&str; 7] = [
-        "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
+pub(crate) fn read_only_view() -> Vec<(String, String)> {
+    const TREES: [&str; 15] = [
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/lib",
+        "/usr/lib32",
+        "/usr/lib64",
+        "/usr/libexec",
+        "/usr/include",
+        "/usr/share",
+        "/usr/local",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/libx32",
     ];
     const ETC: [&str; 14] = [
         "/etc/ld.so.cache",

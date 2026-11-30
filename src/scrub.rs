@@ -323,10 +323,8 @@ fn mentions_path(data: &[u8], path: &str) -> bool {
     {
         let start = at + found;
         let after = start + base.len();
-        // a path is a directory prefix when a separator follows it, or the
-        // match reaches the end of the file; a line break or NUL also ends a
-        // string that names it
-        if after == data.len() || matches!(data[after], b'/' | b'\n' | b'\r' | 0) {
+        let next = data.get(after).copied().unwrap_or(0);
+        if after == data.len() || (!is_name_byte(next) && next != b' ' && next != b'\t') {
             return true;
         }
         at = start + 1;

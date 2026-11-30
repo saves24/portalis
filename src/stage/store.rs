@@ -172,6 +172,7 @@ pub(super) fn place_store(
     // naming a group this system lacks is invalid even when a matching store
     // is already present.
     let groups = super::declared_groups(paths, setgid)?;
+    super::normalise_owner(stage, setuid, &groups)?;
     if store_exists(store_path)? {
         let marker_path = store_path.join(crate::archive::STORE_MARKER);
         let marker = match fs::read_to_string(&marker_path) {
@@ -232,10 +233,10 @@ pub(super) fn place_store(
         let _ = fs::remove_file(store_path);
         bail!("store path became a symlink; refusing to continue");
     }
-    super::normalise_owner(store_path, setuid, &groups)?;
     let files = collect_files(store_path)?;
     let dirs = collect_dirs(store_path)?;
     let content = tree_digest(&files, &dirs)?;
+    sync_tree(store_path)?;
     if let Err(error) = write_marker(store_path, recipe_sha, &digest_of(&files)?, &content) {
         let _ = fs::remove_dir_all(store_path);
         return Err(error).context("writing the store marker");
@@ -243,32 +244,47 @@ pub(super) fn place_store(
     Ok(files)
 }
 
+/// Flushes the store's filesystem before its completion marker is written.
+fn sync_tree(root: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let directory =
+        std::fs::File::open(root).with_context(|| format!("opening {}", root.display()))?;
+    // Safety: syncfs only reads the descriptor and flushes its filesystem.
+    if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("syncing {}", root.display()));
+    }
+    Ok(())
+}
+
 /// Writes the completion marker, replacing whatever holds that name and never
 /// following it.
 fn write_marker(store: &Path, recipe_sha: &str, content: &str, tree: &str) -> Result<()> {
     use std::io::Write;
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = store.join(crate::archive::STORE_MARKER);
-    match fs::symlink_metadata(&path) {
-        Ok(_) => match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("clearing {}", path.display()))
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = store.join(format!(
+        ".portalis-marker-{}-{sequence}",
+        std::process::id()
+    ));
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temporary)
+            .with_context(|| format!("creating {}", temporary.display()))?;
+        file.write_all(crate::archive::marker_text(recipe_sha, content, tree).as_bytes())
+            .with_context(|| format!("writing {}", temporary.display()))?;
+        file.sync_all()
+            .with_context(|| format!("flushing {}", temporary.display()))?;
+        fs::rename(&temporary, &path).with_context(|| format!("replacing {}", path.display()))?;
+        crate::util::sync_dir(store)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    file.write_all(crate::archive::marker_text(recipe_sha, content, tree).as_bytes())
-        .with_context(|| format!("writing {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("flushing {}", path.display()))?;
-    crate::util::sync_dir(store)?;
-    Ok(())
+    result.context("writing the store marker")
 }

@@ -3,6 +3,7 @@
 use crate::links::{live_path, safe_symlink};
 use anyhow::{Context, Result};
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -46,17 +47,41 @@ pub(super) fn move_file(from: &Path, to: &Path) -> Result<()> {
             fs::copy(from, &temporary)?;
             std::fs::set_permissions(&temporary, meta.permissions())?;
             std::os::unix::fs::chown(&temporary, Some(meta.uid()), Some(meta.gid()))?;
-            fs::OpenOptions::new()
+            let file = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(&temporary)?
-                .sync_all()?;
+                .open(&temporary)?;
+            let times = [
+                libc::timespec {
+                    tv_sec: meta.atime(),
+                    tv_nsec: meta.atime_nsec(),
+                },
+                libc::timespec {
+                    tv_sec: meta.mtime(),
+                    tv_nsec: meta.mtime_nsec(),
+                },
+            ];
+            // Safety: futimens only reads the descriptor and the two timestamps.
+            if unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            file.sync_all()?;
         }
         fs::rename(&temporary, to)?;
+        let to_parent = to
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("{} has no parent", to.display()))?;
+        crate::util::sync_dir(to_parent)?;
         if meta.is_dir() {
             fs::remove_dir_all(from)?;
         } else {
             fs::remove_file(from)?;
+        }
+        let from_parent = from
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("{} has no parent", from.display()))?;
+        if from_parent != to_parent {
+            crate::util::sync_dir(from_parent)?;
         }
         Ok(())
     })();
@@ -68,7 +93,6 @@ pub(super) fn move_file(from: &Path, to: &Path) -> Result<()> {
         }
     }
     result?;
-    sync_parents()?;
     Ok(())
 }
 

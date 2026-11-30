@@ -401,7 +401,7 @@ fn a_retargeted_store_symlink_fails_verification() {
         "1.0",
         "/usr",
         "mkdir -p $DESTDIR$PREFIX/lib && cp payload.txt $DESTDIR$PREFIX/lib/real \
-         && ln -s lib/real $DESTDIR$PREFIX/lib/alias",
+         && ln -s real $DESTDIR$PREFIX/lib/alias",
     );
     sb.ok(&["install", archive.to_str().unwrap()]);
     assert!(sb.ok(&["--verify"]).contains("clean"));

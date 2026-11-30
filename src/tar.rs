@@ -131,7 +131,8 @@ impl<R: Read> Cursor<R> {
                                 .next()
                                 .and_then(|part| part.parse::<i64>().ok())
                         }
-                        _ => {}
+                        "uid" | "gid" | "uname" | "gname" | "atime" | "ctime" | "charset" => {}
+                        other => bail!("archive uses the unsupported pax key {other}"),
                     }
                 }
             }

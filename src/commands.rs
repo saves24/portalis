@@ -7,6 +7,7 @@ use crate::util;
 use crate::BACKUP_RETENTION_DAYS;
 use anyhow::Result;
 
+pub(crate) mod entries;
 pub(crate) mod install;
 use std::path::{Path, PathBuf};
 
@@ -73,11 +74,25 @@ pub(crate) fn linked_store_names(paths: &Paths) -> Result<std::collections::Hash
         .into_iter()
         .filter_entry(skip_tree)
     {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                let denied = error
+                    .io_error()
+                    .map(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+                    .unwrap_or(false);
+                if denied {
+                    continue;
+                }
+                return Err(error.into());
+            }
+        };
         if !entry.file_type().is_symlink() {
             continue;
         }
-        let target = std::fs::read_link(entry.path())?;
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
         let target = if target.is_absolute() {
             target
         } else {
@@ -127,6 +142,7 @@ pub(crate) fn stale_build_logs(paths: &Paths, db: &db::Db) -> Result<Vec<PathBuf
         .collect();
     entries.sort_by_key(|(_, modified)| *modified);
     let mut stale = Vec::new();
+    let logs_per_package = build_logs_per_package(paths);
     for package in &known {
         let prefix = format!("{package}-");
         let mut matching: Vec<_> = entries
@@ -139,8 +155,8 @@ pub(crate) fn stale_build_logs(paths: &Paths, db: &db::Db) -> Result<Vec<PathBuf
             })
             .map(|(path, _)| path.clone())
             .collect();
-        if matching.len() > util::BUILD_LOGS_PER_PACKAGE {
-            let excess = matching.len() - util::BUILD_LOGS_PER_PACKAGE;
+        if matching.len() > logs_per_package {
+            let excess = matching.len() - logs_per_package;
             stale.extend(matching.drain(..excess));
         }
     }
@@ -173,10 +189,11 @@ pub(crate) fn stale_orphan_logs(paths: &Paths, db: &db::Db) -> Result<Vec<PathBu
 pub(crate) fn housekeeping(paths: &Paths, db: &db::Db) {
     if let Ok(dirs) = stale_build_dirs(paths) {
         let now = std::time::SystemTime::now();
+        let age = stale_build_age(paths);
         for dir in dirs {
             let oldest = std::fs::metadata(&dir)
                 .and_then(|meta| meta.modified())
-                .map(|modified| now.duration_since(modified).unwrap_or_default() >= STALE_BUILD_AGE)
+                .map(|modified| now.duration_since(modified).unwrap_or_default() >= age)
                 .unwrap_or(false);
             if oldest {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -210,16 +227,34 @@ pub(crate) fn stale_build_dirs(paths: &Paths) -> Result<Vec<PathBuf>> {
 }
 
 /// True when a build directory is older than the retention age.
-fn build_dir_is_stale(dir: &std::path::Path) -> bool {
+fn build_dir_is_stale(dir: &std::path::Path, age: std::time::Duration) -> bool {
     std::fs::metadata(dir)
         .and_then(|meta| meta.modified())
         .map(|modified| {
             std::time::SystemTime::now()
                 .duration_since(modified)
                 .unwrap_or_default()
-                >= STALE_BUILD_AGE
+                >= age
         })
         .unwrap_or(false)
+}
+
+fn config_value(paths: &Paths, key: &str) -> Option<String> {
+    util::load_conf(&paths.config_file()).ok()?.get(key)
+}
+
+pub(crate) fn stale_build_age(paths: &Paths) -> std::time::Duration {
+    config_value(paths, "maintenance.stale_build_age_seconds")
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(STALE_BUILD_AGE)
+}
+
+fn build_logs_per_package(paths: &Paths) -> usize {
+    config_value(paths, "maintenance.build_logs_per_package")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(util::BUILD_LOGS_PER_PACKAGE)
 }
 
 pub(crate) fn backup_retention_days(paths: &Paths) -> u64 {
@@ -404,10 +439,11 @@ pub(crate) fn clean_cmd(
         files.extend(stale_orphan_logs(paths, db)?);
     }
     if store || all {
+        let age = stale_build_age(paths);
         dirs.extend(
             stale_build_dirs(paths)?
                 .into_iter()
-                .filter(|dir| build_dir_is_stale(dir)),
+                .filter(|dir| build_dir_is_stale(dir, age)),
         );
         dirs.extend(unused_stores(paths, db)?);
     }

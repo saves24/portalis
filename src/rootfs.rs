@@ -18,23 +18,21 @@ pub fn embedded() -> bool {
     meta::EMBEDDED
 }
 
-/// Digest of the embedded rootfs image, when one is present.
-pub fn image_digest() -> Option<&'static str> {
-    if meta::EMBEDDED {
-        Some(meta::SHA256)
-    } else {
-        None
-    }
-}
-
 fn cache_root(paths: &Paths) -> Result<PathBuf> {
     let conf = crate::util::load_conf(&paths.config_file())?;
     let mode = conf
         .get("rootfs.cache")
         .unwrap_or_else(|| "runtime".to_string());
+    let host = Paths::new();
+    let alcoves = host.state_dir().join("alcoves");
+    let storage = if paths.target_root().starts_with(&alcoves) {
+        &host
+    } else {
+        paths
+    };
     match mode.as_str() {
-        "runtime" | "tmpfs" => Ok(paths.target_root().join("run/portalis/rootfs")),
-        "persistent" => Ok(paths.state_dir().join("rootfs")),
+        "runtime" | "tmpfs" => Ok(storage.target_root().join("run/portalis/rootfs")),
+        "persistent" => Ok(storage.state_dir().join("rootfs")),
         other => bail!("rootfs.cache must be runtime or persistent, found {other}"),
     }
 }
@@ -77,10 +75,7 @@ pub fn prepare(paths: &Paths) -> Result<Option<PathBuf>> {
     let temporary = tempfile::Builder::new()
         .prefix("rootfs-")
         .tempdir_in(parent)?;
-    let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(meta::IMAGE))
-        .context("opening the embedded rootfs image")?;
-    crate::tar::extract_without_times(&mut decoder, temporary.path())
-        .context("unpacking the embedded rootfs")?;
+    extract(temporary.path())?;
     fs::write(temporary.path().join(".complete"), b"")
         .context("writing the rootfs completion marker")?;
     if persistent {
@@ -103,6 +98,39 @@ pub fn prepare(paths: &Paths) -> Result<Option<PathBuf>> {
         crate::util::sync_dir(parent)?;
     }
     Ok(Some(root))
+}
+
+/// Unpacks the embedded image into an empty directory.
+pub fn unpack_to(directory: &Path) -> Result<()> {
+    verify_image()?;
+    extract(directory)
+}
+
+fn verify_image() -> Result<()> {
+    if !embedded() {
+        bail!("this build carries no rootfs image");
+    }
+    let digest = Sha256::digest(meta::IMAGE);
+    let actual = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if actual != meta::SHA256 {
+        bail!(
+            "the embedded rootfs image does not match its recorded hash: expected {}, got {}",
+            meta::SHA256,
+            actual
+        );
+    }
+    Ok(())
+}
+
+fn extract(directory: &Path) -> Result<()> {
+    let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(meta::IMAGE))
+        .context("opening the embedded rootfs image")?;
+    crate::tar::extract_without_times(&mut decoder, directory)
+        .context("unpacking the embedded rootfs")
+        .map(|_| ())
 }
 
 fn sync_filesystem(path: &Path) -> Result<()> {
