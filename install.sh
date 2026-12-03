@@ -54,6 +54,11 @@ RELEASE_KEY='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAr1yGK4KJ3YlKFV+SVtKKvCeNbd8t2jPODwIgGC7fAQc=
 -----END PUBLIC KEY-----'
 
+# Tools the installer itself uses.
+for tool in tar sha256sum; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
+done
+
 # Report unpackers that are not installed.
 missing=
 for tool in gzip xz zstd bzip2; do
@@ -171,13 +176,46 @@ install -d "$LIBDIR" "$BINDIR" "$UNITDIR" \
 chmod 750 /etc/portalis /var/db/portalis
 chmod 751 /var/lib/portalis
 
-# Install beside the target, then move it into place.
-install -m755 "$binary" "$LIBDIR/.portalis.new"
-mv -f "$LIBDIR/.portalis.new" "$LIBDIR/portalis"
-ln -sf "$LIBDIR/portalis" "$BINDIR/$CMD"
-
-"$LIBDIR/portalis" --version >/dev/null 2>&1 \
-    || die "the installed binary does not run on this machine"
+# Install beside the target, verify the candidate, then replace the old binary.
+# The previous binary stays available until the new one has been verified.
+old="$LIBDIR/.portalis.previous.$$"
+had_old=0
+restore_old() {
+    rm -f "$LIBDIR/portalis" "$LIBDIR/.portalis.new"
+    if [ "$had_old" -eq 1 ] && [ -f "$old" ]; then
+        mv -f "$old" "$LIBDIR/portalis"
+    fi
+}
+if [ -e "$LIBDIR/portalis" ]; then
+    cp -p "$LIBDIR/portalis" "$old" \
+        || die "cannot preserve the installed binary; upgrade aborted"
+    had_old=1
+fi
+install -m755 "$binary" "$LIBDIR/.portalis.new" \
+    || { restore_old; die "cannot stage the new binary; upgrade aborted"; }
+if ! "$LIBDIR/.portalis.new" --version >/dev/null 2>&1; then
+    restore_old
+    die "the new binary does not run on this machine; the installed binary was kept"
+fi
+if [ "$had_old" -eq 1 ]; then
+    mv -f "$LIBDIR/portalis" "$old.installed" \
+        || { restore_old; die "cannot move the old binary aside; upgrade aborted"; }
+    rm -f "$old" || die "cannot remove the previous binary; upgrade aborted"
+    old="$old.installed"
+fi
+if ! mv -f "$LIBDIR/.portalis.new" "$LIBDIR/portalis"; then
+    restore_old
+    die "cannot install the new binary; the installed binary was restored"
+fi
+if ! ln -sf "$LIBDIR/portalis" "$BINDIR/$CMD"; then
+    restore_old
+    die "cannot create $BINDIR/$CMD; the installed binary was restored"
+fi
+if ! "$LIBDIR/portalis" --version >/dev/null 2>&1; then
+    restore_old
+    die "the installed binary does not run on this machine; the previous binary was restored"
+fi
+rm -f "$old"
 
 cat > "$UNITDIR/$UNIT" <<EOF
 [Unit]
@@ -200,7 +238,7 @@ EOF
 
 # Enable the unit only for the system unit directory.
 if ! command -v bwrap >/dev/null 2>&1; then
-    echo "note: bubblewrap is not installed; alcove entries fall back to Landlock" >&2
+    echo "note: bubblewrap is not installed; container entries require bubblewrap" >&2
 fi
 
 if command -v systemctl >/dev/null 2>&1; then

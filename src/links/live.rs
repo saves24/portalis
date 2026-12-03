@@ -407,6 +407,9 @@ pub(crate) fn resolved_live_target(root: &Path, absolute: &str) -> Result<PathBu
 
 /// Resolves symlinked components of a live path without creating anything.
 pub(crate) fn resolved_live_path(root: &Path, absolute: &str) -> Result<PathBuf> {
+    if absolute.split('/').any(|part| part == "..") {
+        bail!("live path contains a parent component: {absolute}");
+    }
     fn normalize(path: &Path) -> PathBuf {
         let mut out = PathBuf::new();
         for part in path.components() {

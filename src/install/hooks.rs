@@ -175,7 +175,7 @@ pub(super) fn run_hooks(hooks: &crate::recipe::Hooks, target_root: &Path) -> Vec
     for dir in &hooks.icon_cache {
         if !is_icon_theme_dir(dir) {
             warnings.push(format!(
-                "skipped gtk-update-icon-cache {dir}: not a theme directory under /usr/share"
+                "skipped gtk-update-icon-cache {dir}: not a theme directory under /usr/share or /usr/local/share/icons"
             ));
             continue;
         }

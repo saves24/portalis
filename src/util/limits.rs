@@ -9,12 +9,14 @@ pub struct Limits {
     pub address_space: u64,
     pub file_size: u64,
     pub open_files: u64,
+    pub processes: u64,
 }
 
 static LIMIT_CPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LIMIT_AS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LIMIT_FSIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LIMIT_NOFILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIMIT_NPROC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn set_limits(limits: Limits) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -22,13 +24,17 @@ pub fn set_limits(limits: Limits) {
     LIMIT_AS.store(limits.address_space, Relaxed);
     LIMIT_FSIZE.store(limits.file_size, Relaxed);
     LIMIT_NOFILE.store(limits.open_files, Relaxed);
+    LIMIT_NPROC.store(limits.processes, Relaxed);
 }
 
 /// Divisor applied to host limits.
 const LIMIT_DIVISOR: u64 = 2;
 
-/// Floor for the open-file ceiling.
-const MIN_OPEN_FILES: u64 = 64;
+/// Lower bound for the open-file ceiling when the hard limit permits it.
+const MIN_OPEN_FILES: u64 = 4096;
+
+/// Floor for the process-count ceiling.
+const MIN_PROCESSES: u64 = 32;
 
 /// The ceilings a build gets when the configuration says nothing: half of what
 /// this machine offers.
@@ -46,9 +52,28 @@ pub fn default_limits(work: &Path) -> Limits {
         limits.file_size = free / LIMIT_DIVISOR;
     }
     if let Ok(hard) = open_file_hard_limit() {
-        limits.open_files = hard.max(MIN_OPEN_FILES) / LIMIT_DIVISOR;
+        let half = hard / LIMIT_DIVISOR;
+        limits.open_files = half.max(MIN_OPEN_FILES).min(hard);
     }
+    limits.processes = default_process_limit();
     limits
+}
+
+/// A per-uid process ceiling. A finite inherited hard limit is halved; an
+/// unlimited host gets a multiple of the available parallelism.
+fn default_process_limit() -> u64 {
+    // Safety: getrlimit writes into the provided structure.
+    let mut current: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut current) } == 0
+        && current.rlim_max != libc::RLIM_INFINITY
+        && current.rlim_max > 0
+    {
+        return (current.rlim_max as u64 / LIMIT_DIVISOR).max(MIN_PROCESSES);
+    }
+    let parallelism = std::thread::available_parallelism()
+        .map(|count| count.get() as u64)
+        .unwrap_or(1);
+    parallelism.saturating_mul(8).max(MIN_PROCESSES)
 }
 
 fn mem_total_bytes() -> Option<u64> {
@@ -60,6 +85,21 @@ fn mem_total_bytes() -> Option<u64> {
         }
     }
     None
+}
+
+/// A build stops before the workspace filesystem is exhausted.
+pub(crate) const MIN_FREE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Returns an error when the filesystem holding `path` has too little free space.
+pub(crate) fn ensure_free_space(path: &Path) -> Result<()> {
+    if free_bytes(path).is_some_and(|free| free < MIN_FREE_BYTES) {
+        anyhow::bail!(
+            "the build stopped because {} has less than {} MiB free",
+            path.display(),
+            MIN_FREE_BYTES / (1024 * 1024)
+        );
+    }
+    Ok(())
 }
 
 fn free_bytes(path: &Path) -> Option<u64> {
@@ -96,6 +136,7 @@ pub(crate) fn apply_limits() -> std::io::Result<()> {
             (libc::RLIMIT_AS, LIMIT_AS.load(Relaxed)),
             (libc::RLIMIT_FSIZE, LIMIT_FSIZE.load(Relaxed)),
             (libc::RLIMIT_NOFILE, LIMIT_NOFILE.load(Relaxed)),
+            (libc::RLIMIT_NPROC, LIMIT_NPROC.load(Relaxed)),
         ];
         for (resource, value) in pairs {
             if value == 0 {

@@ -166,6 +166,7 @@ impl Db {
         let tx =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
         for sql in [
+            "ALTER TABLE packages ADD COLUMN signature TEXT",
             "ALTER TABLE packages ADD COLUMN rpath TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE packages ADD COLUMN state TEXT NOT NULL DEFAULT 'active'",
             "ALTER TABLE packages ADD COLUMN hooks TEXT NOT NULL DEFAULT '{}'",

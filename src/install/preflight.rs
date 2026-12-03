@@ -56,7 +56,8 @@ fn check_dependencies(recipe: &Recipe, db: &Db) -> Result<()> {
 
 /// No live parent directory another account can replace.
 fn check_writable_parents(outcome: &crate::build::BuildOutcome, target_root: &Path) -> Result<()> {
-    if crate::util::root_env_flag("PORTALIS_ALLOW_WRITABLE_PARENT") {
+    if crate::util::root_env_flag("PORTALIS_ALLOW_WRITABLE_PARENT") || target_root != Path::new("/")
+    {
         return Ok(());
     }
     let mut shared: Vec<String> = Vec::new();
@@ -102,6 +103,16 @@ fn check_live_conflicts(
         if !crate::policy::allow_protected_paths() && crate::policy::is_protected_path(&protected) {
             bail!(
                 "refusing to install {}: it resolves to protected path {}",
+                file.path,
+                resolved.display()
+            );
+        }
+        if crate::policy::allow_protected_for_prebuilt_active()
+            && !crate::util::root_env_flag("PORTALIS_ALLOW_PROTECTED_PATHS")
+            && crate::policy::prebuilt_forbidden_path(&protected)
+        {
+            bail!(
+                "refusing to install {}: prebuilt packages may not replace manager path {}",
                 file.path,
                 resolved.display()
             );

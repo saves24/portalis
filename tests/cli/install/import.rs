@@ -548,7 +548,7 @@ fn a_rejected_local_import_leaves_no_temporary_directory() {
 }
 
 #[test]
-fn an_import_with_a_privileged_file_needs_the_flag() {
+fn an_import_with_a_privileged_file_is_refused_without_a_flag() {
     if !require_root() {
         return;
     }
@@ -560,14 +560,62 @@ fn an_import_with_a_privileged_file_needs_the_flag() {
         &[("usr/bin/helper", b"binary\n".as_slice(), 0o4755)],
     );
     let out = sb.run(&["install", archive.to_str().unwrap()]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         !out.status.success(),
-        "an import carrying a privileged bit was accepted without PORTALIS_KEEP_PRIVILEGED"
+        "an import carrying a privileged bit was accepted:\n{text}"
     );
-    let text = String::from_utf8_lossy(&out.stderr);
     assert!(
-        text.contains("PORTALIS_KEEP_PRIVILEGED"),
-        "the refusal does not say how to proceed: {text}"
+        text.contains("privileged files"),
+        "the refusal did not explain the privileged file:\n{text}"
+    );
+    assert!(
+        !sb.root.join("usr/bin/helper").exists(),
+        "the refused import left a privileged file behind"
+    );
+}
+
+#[test]
+fn a_config_set_declaration_can_carry_a_privileged_file() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = raw_deb_with_control(
+        &sb,
+        "privileged_1.0_amd64.deb",
+        b"Package: privileged\nVersion: 1.0\nArchitecture: amd64\nMaintainer: test\nDescription: test\n",
+        &[("usr/bin/helper", b"binary\n".as_slice(), 0o4755)],
+    );
+    let declaration = sb.run(&["config", "set", archive.to_str().unwrap()]);
+    assert!(
+        declaration.status.success(),
+        "config set failed:\n{}{}",
+        String::from_utf8_lossy(&declaration.stdout),
+        String::from_utf8_lossy(&declaration.stderr)
+    );
+    let out = sb.run(&["install", archive.to_str().unwrap()]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "declared import failed:\n{text}");
+    use std::os::unix::fs::PermissionsExt;
+    let installed = sb.root.join("usr/bin/helper");
+    let mode = fs::metadata(&installed)
+        .expect("installed helper")
+        .permissions()
+        .mode();
+    assert_eq!(
+        mode & 0o7777,
+        0o4755,
+        "the declared mode was not kept: {mode:o}"
     );
 }
 

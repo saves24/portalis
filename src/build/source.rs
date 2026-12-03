@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use crate::archive::{unpack_archive, validate_source_symlinks};
 use crate::recipe::Recipe;
-use crate::stage::{chown_tree, single_directory};
 use crate::util;
+use crate::util::sandbox::BUILD_ROOT;
 
 use super::LocalFlags;
 
@@ -23,18 +23,18 @@ pub(super) fn unpack_source(
     let unpack = work.join("src");
     fs::create_dir_all(&unpack).context("creating the unpack directory")?;
     if let Some((uid, gid)) = creds {
-        chown_tree(work, uid, gid).context("chowning the build directory")?;
+        util::chown_tree(work, uid, gid).context("chowning the build directory")?;
     }
 
-    unpack_archive(source, &unpack, work, creds, log)?;
+    unpack_archive(source, &unpack, creds, log)?;
     validate_source_symlinks(&unpack).context("validating archive symlinks")?;
     if let Some((uid, gid)) = creds {
-        chown_tree(&unpack, uid, gid).context("chowning the unpacked source")?;
+        util::chown_tree(&unpack, uid, gid).context("chowning the unpacked source")?;
         writeln!(log, "build user {}:{}", uid, gid)?;
     }
 
     let srcdir = match recipe.source.dir.as_str() {
-        "" => single_directory(&unpack).context("finding the archive top-level directory")?,
+        "" => util::single_directory(&unpack).context("finding the archive top-level directory")?,
         dir => unpack.join(dir),
     };
     if !srcdir.is_dir() {
@@ -98,7 +98,6 @@ pub(crate) fn recipe_hash(
         hasher.update(crate::host_abi::fingerprint()?.as_bytes());
         hasher.update(b"\0");
         // Constant marker for builds without an image.
-        hasher.update(b"rootfs\0none\0");
         hasher.update(b"view\0");
         for (host, inside) in crate::util::sandbox::read_only_view() {
             hasher.update(host.as_bytes());
@@ -130,7 +129,7 @@ pub(crate) fn recipe_hash(
         .collect())
 }
 
-/// Compiler mappings: the workspace to /build and the target root to /.
+/// Compiler mappings: the workspace to the sandbox build root.
 pub(super) fn flag_mappings(work: &Path) -> Vec<(String, String)> {
-    vec![(work.to_string_lossy().to_string(), "/build".to_string())]
+    vec![(work.to_string_lossy().to_string(), BUILD_ROOT.to_string())]
 }

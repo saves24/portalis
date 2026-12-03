@@ -1,15 +1,17 @@
 #[macro_use]
 mod json;
-mod alcove;
 mod archive;
 mod build;
 mod check;
 mod cli;
 mod clock;
 mod commands;
+mod config;
+mod container;
 mod db;
 mod db_edges;
 mod derive;
+mod distro;
 mod elf;
 mod error;
 mod host_abi;
@@ -22,7 +24,6 @@ mod proc;
 mod query;
 mod recipe;
 mod resolve;
-mod rootfs;
 mod scrub;
 mod sign;
 mod stage;
@@ -31,7 +32,7 @@ mod tar;
 mod util;
 mod verify;
 
-use crate::cli::{Cli, Commands};
+use crate::cli::{Cli, Commands, PermissionAction};
 use crate::commands::clean_cmd;
 use crate::commands::install::{install_dispatch, remove_dispatch, RemoveOptions};
 use crate::query::{query_cmd, QueryArgs};
@@ -71,10 +72,27 @@ fn check_listing(cli: &Cli) -> Result<()> {
     if cli.command.is_some() && listing {
         bail!(
             "the listing flags (--show, --file, --history, --orphans, --verify, --check, --logs) \
-             describe the package list; they do not combine with a command"
+             cannot be combined with a command"
         );
     }
     Ok(())
+}
+
+fn query_requested(cli: &Cli) -> bool {
+    cli.show.is_some()
+        || cli.file.is_some()
+        || cli.history
+        || cli.orphans
+        || cli.verify
+        || cli.check
+        || cli.logs.is_some()
+        || matches!(
+            &cli.command,
+            Some(Commands::Ls { .. })
+                | Some(Commands::Doctor)
+                | Some(Commands::Switch { .. })
+                | Some(Commands::Which { .. })
+        )
 }
 
 fn open_database(paths: &Paths, reading: bool) -> Result<db::Db> {
@@ -106,38 +124,13 @@ fn open_database(paths: &Paths, reading: bool) -> Result<db::Db> {
 }
 
 fn recover_before_write(db: &mut db::Db, paths: &Paths, discard: bool) -> Result<()> {
-    if discard {
-        install::discard_recovery(paths)?;
-    }
-    // The activation record is read with the database open. A state that
-    // cannot be repaired stops every write command.
-    match install::recover_interrupted(paths, db) {
-        Ok(0) => {}
-        Ok(restored) => say!("recovered {restored} path(s) from an activation that did not finish"),
-        Err(error) => {
-            return Err(crate::error::Coded::new(
-                crate::error::Code::RecoveryBlocked,
-                format!(
-                    "an interrupted activation could not be repaired; no write command runs until it is.\n{error:#}"
-                ),
-            )
-            .into())
-        }
-    }
-    install::recover_operations(db, paths).map_err(|error| {
-        anyhow::Error::from(crate::error::Coded::new(
-            crate::error::Code::RecoveryBlocked,
-            format!(
-                "an interrupted operation could not be repaired; no write command runs until it is.\n{error:#}"
-            ),
-        ))
-    })?;
+    install::recover_before_write(paths, db, discard)?;
     Ok(())
 }
 
 fn run_query(args: QueryArgs, paths: &Paths, db: &mut db::Db) -> Result<()> {
     if util::env_flag("PORTALIS_APPLY_PENDING") {
-        let _ = install::activate_pending(db, paths)?;
+        install::activate_pending(db, paths)?;
         return Ok(());
     }
     query_cmd(paths, db, args)
@@ -145,38 +138,47 @@ fn run_query(args: QueryArgs, paths: &Paths, db: &mut db::Db) -> Result<()> {
 
 fn dispatch(command: Commands, paths: &Paths, db: &mut db::Db) -> Result<()> {
     match command {
-        Commands::Install {
-            target,
-            archive,
-            work,
-        } => {
-            install_dispatch(target, archive, work, paths, db)?;
+        Commands::Install { target, container } => {
+            install_dispatch(target, container, paths, db)?;
         }
         Commands::Remove {
             name,
-            package,
             purge,
             pending_only,
             force,
-            work,
-            alcove,
+            container,
         } => {
             remove_dispatch(
                 name,
-                package,
-                work,
-                alcove,
                 &RemoveOptions {
                     purge,
                     pending_only,
                     force,
+                    container,
                 },
                 paths,
                 db,
             )?;
         }
-        Commands::LandlockExec { .. } => {
-            bail!("the internal alcove command cannot run through dispatch")
+        Commands::Ls { container } => {
+            if container {
+                crate::container::list::list(paths)?;
+            } else {
+                query_cmd(
+                    paths,
+                    db,
+                    QueryArgs {
+                        show: None,
+                        file: None,
+                        history: false,
+                        orphans: false,
+                        verify: false,
+                        check: false,
+                        logs: None,
+                        tail: None,
+                    },
+                )?;
+            }
         }
         Commands::Rollback { id } => {
             install::ensure_index(db, paths)?;
@@ -187,47 +189,192 @@ fn dispatch(command: Commands, paths: &Paths, db: &mut db::Db) -> Result<()> {
             store,
             backups,
             yes,
+            container: _,
         } => {
             clean_cmd(paths, db, logs, store, backups, yes)?;
+        }
+        Commands::Doctor => {
+            crate::commands::doctor(paths)?;
+        }
+        Commands::Config { .. } => {
+            bail!("config commands run before the package database is opened")
+        }
+        Commands::Switch { .. }
+        | Commands::Which {
+            container: true, ..
+        }
+        | Commands::Permissions { .. } => {
+            bail!("container selection commands run before the package database is opened")
+        }
+        Commands::Which {
+            container: false,
+            query,
+        } => {
+            crate::query::which_host(paths, db, &query)?;
         }
     }
     Ok(())
 }
 
+fn permission_request(action: &PermissionAction) -> crate::container::permissions::Request<'_> {
+    use crate::container::permissions::Request;
+    match action {
+        PermissionAction::List { all, selectors } => Request::List {
+            all: *all,
+            selectors,
+        },
+        PermissionAction::Category {
+            category,
+            state,
+            selectors,
+        } => Request::Category {
+            category,
+            state,
+            selectors,
+        },
+        PermissionAction::Allow {
+            permission,
+            selectors,
+        } => Request::Allow {
+            permission,
+            selectors,
+        },
+        PermissionAction::Deny {
+            permission,
+            selectors,
+        } => Request::Deny {
+            permission,
+            selectors,
+        },
+        PermissionAction::Reset { selectors } => Request::Reset { selectors },
+        PermissionAction::Path {
+            mode,
+            path,
+            selectors,
+        } => Request::Path {
+            mode,
+            path,
+            selectors,
+        },
+        PermissionAction::Unpath { path, selectors } => Request::Unpath { path, selectors },
+        PermissionAction::HostPath { path, selectors } => Request::HostPath { path, selectors },
+        PermissionAction::UnhostPath { path, selectors } => Request::UnhostPath { path, selectors },
+        PermissionAction::Device {
+            mode,
+            path,
+            selectors,
+        } => Request::Device {
+            mode,
+            path,
+            selectors,
+        },
+        PermissionAction::Undevice { path, selectors } => Request::Undevice { path, selectors },
+    }
+}
+
+fn dispatch_container_command(command: Option<&Commands>, paths: &Paths) -> Result<bool> {
+    match command {
+        Some(Commands::Switch {
+            container,
+            selector,
+        }) => {
+            if !container {
+                bail!("switch requires --container");
+            }
+            let _lock = util::lock_state(&paths.state_dir())?;
+            crate::container::remove::recover_pending(paths)?;
+            let selector = crate::container::switch::switch(paths, selector)?;
+            say!("container {selector}");
+            Ok(true)
+        }
+        Some(Commands::Which {
+            container: true,
+            query,
+        }) => {
+            for line in crate::container::switch::which(paths, query)? {
+                say!("{line}");
+            }
+            Ok(true)
+        }
+        Some(Commands::Permissions { action }) => {
+            let read_only = matches!(action, PermissionAction::List { .. });
+            let _lock = if read_only {
+                None
+            } else {
+                Some(util::lock_state(&paths.state_dir())?)
+            };
+            if !read_only {
+                crate::container::remove::recover_pending(paths)?;
+            }
+            crate::container::permissions::manage(paths, permission_request(action))?;
+            Ok(true)
+        }
+        Some(Commands::Ls { container: true }) => {
+            crate::container::list::list(paths)?;
+            Ok(true)
+        }
+        Some(Commands::Clean {
+            logs,
+            store,
+            backups,
+            yes,
+            container: true,
+        }) => {
+            if *logs || *store || *backups {
+                bail!("--container does not combine with --logs, --store or --backups");
+            }
+            paths.ensure_layout()?;
+            let _lock = util::lock_state(&paths.state_dir())?;
+            crate::container::remove::recover_pending(paths)?;
+            crate::container::clean::clean(paths, *yes)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     util::set_quiet(cli.quiet);
+    util::report_security_overrides();
     json::enable(util::env_flag("PORTALIS_JSON"));
-    if let Some(Commands::LandlockExec {
-        root,
-        package,
-        target,
-        args,
-    }) = &cli.command
-    {
-        return crate::alcove::landlock::exec(root, package, target, args);
-    }
     check_listing(&cli)?;
-    if let Some(name) = cli.alcove.as_deref() {
-        match &cli.command {
-            None | Some(Commands::Rollback { .. }) => {}
-            Some(_) => bail!(
-                "--alcove applies to the package list and rollback; name the alcove in install and remove instead"
-            ),
-        }
-        if !crate::alcove::exists(name)? {
-            bail!("alcove {name} does not exist");
-        }
+    if util::env_flag("PORTALIS_APPLY_PENDING") && query_requested(&cli) {
+        bail!(
+            "PORTALIS_APPLY_PENDING cannot be combined with query flags or commands; \
+             run the query without that variable"
+        );
     }
-    let paths = match cli.alcove.as_deref() {
-        Some(name) => {
-            let host = Paths::new();
-            Paths::at(crate::alcove::path(name)?).with_config_root(host.root)
-        }
-        None => Paths::new(),
-    };
+    if cli.discard_recovery && query_requested(&cli) {
+        bail!("--discard-recovery cannot be combined with query flags or commands");
+    }
+    if let Some(Commands::Config { action }) = &cli.command {
+        return crate::config::run(action);
+    }
+    if cli.discard_recovery && matches!(&cli.command, Some(Commands::Clean { .. })) {
+        bail!("--discard-recovery cannot be combined with clean");
+    }
+    let paths = Paths::new();
+    paths.validate()?;
+    if dispatch_container_command(cli.command.as_ref(), &paths)? {
+        return Ok(());
+    }
+    if matches!(&cli.command, Some(Commands::Doctor)) {
+        return crate::commands::doctor(&paths);
+    }
     let clean_preview = matches!(&cli.command, Some(Commands::Clean { yes: false, .. }));
-    let reading = (cli.command.is_none() || clean_preview)
+    if cli.discard_recovery && clean_preview {
+        bail!("--discard-recovery cannot be combined with a clean preview");
+    }
+    let list_command = matches!(&cli.command, Some(Commands::Ls { .. }));
+    let which_command = matches!(
+        &cli.command,
+        Some(Commands::Which {
+            container: false,
+            ..
+        })
+    );
+    let reading = (cli.command.is_none() || clean_preview || list_command || which_command)
         && !util::env_flag("PORTALIS_APPLY_PENDING")
         && !cli.discard_recovery;
     if reading && !paths.db_file().exists() {
@@ -241,6 +388,15 @@ fn run() -> Result<()> {
         if let Some(name) = cli.logs.as_deref() {
             return query::print_logs(&paths, name, cli.tail);
         }
+        let plain_list =
+            cli.show.is_none() && cli.file.is_none() && !cli.history && !cli.orphans && !cli.verify;
+        if which_command {
+            bail!("there is no package database yet; install something first");
+        }
+        if list_command || (cli.command.is_none() && plain_list) {
+            say!("no package database yet");
+            return Ok(());
+        }
     }
     if !reading {
         paths.ensure_layout()?;
@@ -251,6 +407,9 @@ fn run() -> Result<()> {
     } else {
         Some(util::lock_state(&paths.state_dir())?)
     };
+    if !reading {
+        crate::container::remove::recover_pending(&paths)?;
+    }
     let mut db = open_database(&paths, reading)?;
     if !reading {
         recover_before_write(&mut db, &paths, cli.discard_recovery)?;

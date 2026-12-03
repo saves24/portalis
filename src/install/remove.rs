@@ -3,9 +3,7 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{
-    generations_to_keep, protected_generations, relink_after_failed_remove, warn_missing_backup,
-};
+use super::{prune_after_write, relink_after_failed_remove, warn_missing_backup};
 use crate::db::Db;
 use crate::links::{live_path, remove_live_directory, repair_links};
 use crate::paths::Paths;
@@ -17,7 +15,7 @@ fn still_in_generations(paths: &Paths, db: &Db, store: &Path) -> bool {
     let Some(name) = store.file_name().map(|n| n.to_string_lossy().to_string()) else {
         return true;
     };
-    match crate::commands::referenced_stores(paths, db) {
+    match crate::install::referenced_stores(paths, db) {
         Ok((used, unreadable)) => unreadable > 0 || used.contains(&name),
         Err(_) => true,
     }
@@ -29,7 +27,7 @@ fn preflight(
     paths: &Paths,
     purge: bool,
     force: bool,
-) -> Result<Option<(bool, crate::db::PackageRow)>> {
+) -> Result<Option<crate::db::PackageRow>> {
     let had_pending = db.pending_packages()?.iter().any(|p| p.name == name);
     let pkg = match db.package(name)? {
         Some(row) => row,
@@ -82,7 +80,7 @@ fn preflight(
             );
         }
     }
-    Ok(Some((had_pending, pkg)))
+    Ok(Some(pkg))
 }
 
 fn refuse_busy(
@@ -179,8 +177,36 @@ fn unlink_files(
                     kept += 1;
                 }
             },
-            Ok(_) => kept += 1,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                if adopted.contains_key(path) {
+                    bail!(
+                        "refusing to remove {path}: the live path is not this package's link, \
+                         but its adopted backup is still pending"
+                    );
+                }
+                kept += 1;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(backup) = adopted.get(path) {
+                    let backup = Path::new(backup);
+                    if !backup.exists() {
+                        bail!(
+                            "refusing to remove {path}: its adopted backup {} is missing",
+                            backup.display()
+                        );
+                    }
+                    if let Some(journal) = record.as_mut() {
+                        journal.record(&super::journal::Entry {
+                            path: path.clone(),
+                            previous: super::journal::Previous::Restored {
+                                backup: backup.display().to_string(),
+                            },
+                        })?;
+                    }
+                    crate::links::restore_backup(target_root, path, backup)?;
+                    restored += 1;
+                }
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("reading {}", live.display()));
             }
@@ -327,74 +353,80 @@ fn record_removal(db: &Db, paths: &Paths, name: &str) {
     if let Err(error) = db.snapshot(&format!("remove {name}")) {
         eprintln!("warning: {name} was removed, but its generation record failed: {error:#}");
     }
-    let keep = generations_to_keep(paths);
-    match protected_generations(paths) {
-        Ok(protected) => {
-            if let Err(error) = db.prune_generations(keep, &protected) {
-                eprintln!("warning: old generations were not pruned: {error:#}");
-            }
-        }
-        Err(error) => eprintln!(
-            "warning: the last-good generation was not readable, so old generations were not pruned: {error:#}"
-        ),
-    }
+    prune_after_write(db, paths);
 }
 
 pub fn remove(name: &str, db: &Db, paths: &Paths, purge: bool, force: bool) -> Result<()> {
-    let Some((_had_pending, pkg)) = preflight(name, db, paths, purge, force)? else {
+    let Some(pkg) = preflight(name, db, paths, purge, force)? else {
         return Ok(());
     };
     let target_root = paths.target_root();
     let files = db.files_of(name)?;
     let directories = manifest_directories(db, name)?;
     refuse_busy(name, &files, paths, force)?;
-    // The staged copy is removed with the package row.
     let adopted: std::collections::HashMap<String, String> =
         db.adopted_of(name)?.into_iter().collect();
     let target_digest = removal_digest(db, name)?;
-    let marker = super::OperationMarker::start(paths, &format!("remove of {name}"))?;
     let mut record = Some(super::operations::OperationJournal::begin(
         paths,
         &format!("remove of {name} {}", pkg.store_path),
+        std::slice::from_ref(&pkg.store_path),
     )?);
     if let Some(journal) = record.as_mut() {
         journal.target(&target_digest)?;
     }
-    let (removed, kept, restored) =
-        match unlink_files(&target_root, &files, &adopted, &mut record, force) {
-            Ok(counts) => counts,
-            Err(error) => {
-                // Repairs links from the database after a failed unlink.
-                if let Err(repair) = repair_links(db, paths) {
-                    if let Some(journal) = record.take() {
-                        journal.keep();
-                    }
-                    marker.keep();
-                    return Err(error.context(format!(
-                        "removing {name} failed and the links could not be reconciled: {repair:#}"
-                    )));
+    let (removed, kept, restored) = match unlink_files(
+        &target_root,
+        &files,
+        &adopted,
+        &mut record,
+        force,
+    ) {
+        Ok(counts) => counts,
+        Err(error) => {
+            // Repairs links from the database after a failed unlink.
+            if let Err(repair) = repair_links(db, paths) {
+                if let Some(journal) = record.take() {
+                    journal.keep();
                 }
-                return Err(error);
+                return Err(error.context(format!(
+                    "removing {name} failed and the links could not be reconciled: {repair:#}"
+                )));
             }
-        };
+            if let Some(journal) = record.take() {
+                if let Err(commit) = journal.commit() {
+                    return Err(error.context(format!(
+                            "removing {name} was reconciled, but its operation record was not closed: {commit:#}"
+                        )));
+                }
+            }
+            return Err(error);
+        }
+    };
     if let Err(error) = db.delete_package(name) {
         let (relinked, skipped) = relink_after_failed_remove(&target_root, &files);
         if skipped > 0 {
             if let Some(journal) = record.take() {
                 journal.keep();
             }
-            marker.keep();
+            return Err(error.context(format!(
+                "removing {name} failed while updating the database; {relinked} link(s) recreated, \
+                 {skipped} left as they were"
+            )));
+        }
+        if let Some(journal) = record.take() {
+            if let Err(commit) = journal.commit() {
+                return Err(error.context(format!(
+                    "removing {name} was reconciled, but its operation record was not closed: {commit:#}"
+                )));
+            }
         }
         return Err(error.context(format!(
-            "removing {name} failed while updating the database; {relinked} link(s) recreated, \
-             {skipped} left as they were"
+            "removing {name} failed while updating the database; {relinked} link(s) recreated"
         )));
     }
     if let Some(journal) = record.take() {
-        if let Err(error) = journal.commit() {
-            marker.keep();
-            return Err(error);
-        }
+        journal.commit()?;
     }
     if let Err(error) = remove_etc_link(paths, name) {
         eprintln!("warning: the etc link for {name} was not removed: {error:#}");
@@ -416,7 +448,6 @@ pub fn remove(name: &str, db: &Db, paths: &Paths, purge: bool, force: bool) -> R
     if let Err(error) = db.clear_index() {
         eprintln!("warning: the derived index could not be invalidated: {error:#}");
     }
-    marker.finish();
     crate::json::done(serde_json::json!({
         "package": name,
         "unlinked": removed,

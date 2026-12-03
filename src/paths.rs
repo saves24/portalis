@@ -9,10 +9,12 @@ pub const DEFAULT_BUILD_SYSTEM: &str = "autotools";
 /// Absolute location of the configuration directory, for callers that have no
 /// `Paths` (the build sandbox masks it).
 pub const ETC_DIR: &str = "/etc/portalis";
-/// Store directory relative to a filesystem root.
-pub const STORE_DIR: &str = "usr/portalis/packages";
 /// Store directory on the live system.
 pub const STORE_PATH: &str = "/usr/portalis/packages";
+/// The operation marker file name in the state directory.
+pub const OPERATION_MARKER: &str = "operation";
+/// The activation marker file name in the state directory.
+pub const ACTIVATING_MARKER: &str = "activating";
 /// The systemd unit that applies deferred activations.
 pub const SHUTDOWN_UNIT: &str = "portalis.service";
 
@@ -116,8 +118,25 @@ impl Paths {
         if self.root == Path::new("/") {
             p.to_path_buf()
         } else {
-            self.root.join(p.to_string_lossy().trim_start_matches('/'))
+            let relative = p.strip_prefix(Path::new("/")).unwrap_or(p);
+            self.root.join(relative)
         }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.root.is_absolute() {
+            bail!("PORTALIS_ROOT must be an absolute path");
+        }
+        if !self.config_root.is_absolute() {
+            bail!("the Portalis configuration root must be an absolute path");
+        }
+        if self.root.to_str().is_none() {
+            bail!("PORTALIS_ROOT must be a UTF-8 path");
+        }
+        if self.config_root.to_str().is_none() {
+            bail!("the Portalis configuration root must be a UTF-8 path");
+        }
+        Ok(())
     }
 
     fn under(&self, p: &str) -> PathBuf {
@@ -162,6 +181,10 @@ impl Paths {
         self.state_dir().join("last-good.json")
     }
 
+    pub fn backup_root(&self) -> PathBuf {
+        self.state_dir().join("backup")
+    }
+
     pub fn db_dir(&self) -> PathBuf {
         self.under("/var/db/portalis")
     }
@@ -192,6 +215,10 @@ impl Paths {
     }
 
     pub fn ensure_layout(&self) -> Result<()> {
+        if std::env::var_os("PORTALIS_ROOT").is_some() && !crate::util::is_root() {
+            bail!("PORTALIS_ROOT is only available to root for write commands");
+        }
+        self.validate()?;
         for dir in [
             self.etc(),
             self.recipes(),
@@ -205,9 +232,12 @@ impl Paths {
         ] {
             ensure_directory(&dir)?;
         }
-        // recipe and ledger directories 0750; the state directory 0751
+        // Recipe and trusted-key directories 0750; the ledger directory 0750;
+        // the state directory 0751.
         for (dir, mode) in [
             (self.etc(), 0o750),
+            (self.recipes(), 0o750),
+            (self.trusted_keys(), 0o750),
             (self.db_dir(), 0o750),
             (self.state_dir(), 0o751),
         ] {
@@ -241,17 +271,6 @@ pub(crate) fn location_id(path: &Path) -> Option<(u64, u64, std::ffi::OsString)>
     let name = path.file_name()?.to_os_string();
     let meta = std::fs::metadata(parent).ok()?;
     Some((meta.dev(), meta.ino(), name))
-}
-
-impl Paths {
-    /// True when this path set is an alcove.
-    pub(crate) fn is_alcove(&self) -> bool {
-        self.root
-            .parent()
-            .and_then(|parent| parent.file_name())
-            .map(|name| name == "alcoves")
-            .unwrap_or(false)
-    }
 }
 
 #[cfg(test)]

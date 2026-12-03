@@ -112,6 +112,21 @@ fn a_negative_base256_number_is_refused() {
 }
 
 #[test]
+fn alpine_checksum_pax_metadata_is_ignored() {
+    let body = pax_record(
+        "APK-TOOLS.checksum.SHA1",
+        "c3a3a9808ad3ab4a3336836833f83288b672ccbf",
+    );
+    let data = archive(&[
+        ("pax", body.len() as u64, 'x', "", body.as_bytes()),
+        ("usr/bin/app", 2, '0', "", b"hi"),
+    ]);
+    let found = members(&mut data.as_slice()).expect("pax checksum key is metadata");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, "usr/bin/app");
+}
+
+#[test]
 fn a_global_header_with_only_a_comment_is_skipped() {
     // git archive writes exactly this: one global record holding the commit
     let body = pax_record("comment", "c3a3a9808ad3ab4a3336836833f83288b672ccbf");

@@ -35,8 +35,15 @@ const LINK_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS sonames (
                  PRIMARY KEY (pkg, soname, bits)
              );";
 
-/// path, sha256, link target, mode, kind
-type PendingFile = (String, String, String, u32, String);
+/// One staged file: path, sha256, link target, mode, kind.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingFile {
+    pub path: String,
+    pub sha256: String,
+    pub link_target: String,
+    pub mode: u32,
+    pub kind: String,
+}
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 mod generations;
@@ -129,12 +136,18 @@ const REQUIRED_TABLES: [&str; 11] = [
     "needs",
 ];
 
-const REQUIRED_COLUMNS: [(&str, &str); 7] = [
+const REQUIRED_COLUMNS: [(&str, &str); 13] = [
     ("packages", "rpath"),
+    ("packages", "state"),
     ("packages", "hooks"),
+    ("packages", "signature"),
     ("files", "mode"),
     ("pending_packages", "manifest"),
+    ("pending_packages", "rpath"),
+    ("pending_packages", "hooks"),
+    ("pending_packages", "force"),
     ("pending_files", "kind"),
+    ("pending_files", "mode"),
     ("sonames", "bits"),
     ("needs", "bits"),
 ];

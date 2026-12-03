@@ -18,17 +18,31 @@ fn parallel_jobs(recipe: &Recipe) -> usize {
         .unwrap_or_else(util::jobs)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_autotools(
-    recipe: &Recipe,
-    srcdir: &Path,
-    stage_s: &str,
-    prefix_s: &str,
-    envs: &[(&str, String)],
-    creds: Option<(u32, u32)>,
-    policy: &util::SandboxPolicy,
-    log: &mut fs::File,
-) -> Result<()> {
+/// One build-step dispatch: recipe, source, staging and sandbox inputs.
+pub(crate) struct BuildStep<'a> {
+    pub(crate) recipe: &'a Recipe,
+    pub(crate) srcdir: &'a Path,
+    pub(crate) stage_s: String,
+    pub(crate) prefix_s: String,
+    pub(crate) envs: &'a [(&'a str, String)],
+    pub(crate) rpath_entries: &'a [String],
+    pub(crate) creds: Option<(u32, u32)>,
+    pub(crate) policy: &'a util::SandboxPolicy,
+    pub(crate) log: &'a mut fs::File,
+}
+
+fn run_autotools(step: BuildStep<'_>) -> Result<()> {
+    let BuildStep {
+        recipe,
+        srcdir,
+        stage_s,
+        prefix_s,
+        envs,
+        creds,
+        policy,
+        log,
+        ..
+    } = step;
     let mut args = vec![format!("--prefix={prefix_s}")];
     args.extend(recipe.build.args.iter().cloned());
     util::run_logged_as("./configure", &args, srcdir, log, envs, creds, Some(policy))?;
@@ -52,18 +66,18 @@ fn run_autotools(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_meson(
-    recipe: &Recipe,
-    srcdir: &Path,
-    stage_s: &str,
-    prefix_s: &str,
-    envs: &[(&str, String)],
-    rpath_entries: &[String],
-    creds: Option<(u32, u32)>,
-    policy: &util::SandboxPolicy,
-    log: &mut fs::File,
-) -> Result<()> {
+fn run_meson(step: BuildStep<'_>) -> Result<()> {
+    let BuildStep {
+        recipe,
+        srcdir,
+        stage_s,
+        prefix_s,
+        envs,
+        rpath_entries,
+        creds,
+        policy,
+        log,
+    } = step;
     let build_dir = srcdir.join("build-portalis");
     let mut setup = vec![
         "setup".to_string(),
@@ -116,17 +130,18 @@ fn run_meson(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_cargo(
-    recipe: &Recipe,
-    srcdir: &Path,
-    stage_s: &str,
-    prefix_s: &str,
-    envs: &[(&str, String)],
-    creds: Option<(u32, u32)>,
-    policy: &util::SandboxPolicy,
-    log: &mut fs::File,
-) -> Result<()> {
+fn run_cargo(step: BuildStep<'_>) -> Result<()> {
+    let BuildStep {
+        recipe,
+        srcdir,
+        stage_s,
+        prefix_s,
+        envs,
+        creds,
+        policy,
+        log,
+        ..
+    } = step;
     // checked before the build step runs
     if !cargo_declares_a_binary(srcdir) {
         anyhow::bail!(
@@ -156,54 +171,23 @@ fn run_cargo(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_build_steps(
-    recipe: &Recipe,
-    srcdir: &Path,
-    stage: &Path,
-    prefix: &str,
-    envs: &[(&str, String)],
-    rpath_entries: &[String],
-    creds: Option<(u32, u32)>,
-    sandbox_policy: &util::SandboxPolicy,
-    log: &mut fs::File,
-) -> Result<()> {
-    util::set_jobs(parallel_jobs(recipe));
-    let prefix_s = prefix.to_string();
-    let stage_s = stage.to_string_lossy().to_string();
-    match recipe.build.system.as_str() {
-        "autotools" => run_autotools(
-            recipe,
-            srcdir,
-            &stage_s,
-            &prefix_s,
-            envs,
-            creds,
-            sandbox_policy,
-            log,
-        ),
-        "meson" => run_meson(
-            recipe,
-            srcdir,
-            &stage_s,
-            &prefix_s,
-            envs,
-            rpath_entries,
-            creds,
-            sandbox_policy,
-            log,
-        ),
-        "cargo" => run_cargo(
-            recipe,
-            srcdir,
-            &stage_s,
-            &prefix_s,
-            envs,
-            creds,
-            sandbox_policy,
-            log,
-        ),
+pub(crate) fn run_build_steps(step: BuildStep<'_>) -> Result<()> {
+    util::set_jobs(parallel_jobs(step.recipe));
+    let system = step.recipe.build.system.clone();
+    match system.as_str() {
+        "autotools" => run_autotools(step),
+        "meson" => run_meson(step),
+        "cargo" => run_cargo(step),
         "custom" => {
+            let BuildStep {
+                recipe,
+                srcdir,
+                envs,
+                creds,
+                policy,
+                log,
+                ..
+            } = step;
             for command in &recipe.build.args {
                 util::run_logged_as(
                     "sh",
@@ -212,7 +196,7 @@ pub(crate) fn run_build_steps(
                     log,
                     envs,
                     creds,
-                    Some(sandbox_policy),
+                    Some(policy),
                 )?;
             }
             Ok(())

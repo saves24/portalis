@@ -3,6 +3,24 @@ use anyhow::Result;
 
 use super::*;
 
+fn package_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PackageRow> {
+    Ok(PackageRow {
+        name: row.get(0)?,
+        version: row.get(1)?,
+        store_path: row.get(2)?,
+        recipe_sha256: row.get(3)?,
+        manifest_digest: row.get(4)?,
+        installed_at: row.get(5)?,
+        build_log: row.get(6)?,
+        signature: row.get(7)?,
+        rpath: json_column(row, 8)?,
+        state: PackageState::parse(&row.get::<_, String>(9)?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, error.into())
+        })?,
+        hooks: json_column(row, 10)?,
+    })
+}
+
 impl Db {
     /// Packages with activated file records but no package row. A crash or a
     /// hand edit can leave these behind, and no other check looks at them.
@@ -127,25 +145,11 @@ impl Db {
         )?;
         let mut rows = stmt.query(params![name])?;
         if let Some(row) = rows.next()? {
-            Ok(Some(PackageRow {
-                name: row.get(0)?,
-                version: row.get(1)?,
-                store_path: row.get(2)?,
-                recipe_sha256: row.get(3)?,
-                manifest_digest: row.get(4)?,
-                installed_at: row.get(5)?,
-                build_log: row.get(6)?,
-                signature: row.get(7)?,
-                rpath: json_column(row, 8)?,
-                state: PackageState::parse(&row.get::<_, String>(9)?).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        9,
-                        rusqlite::types::Type::Text,
-                        error.into(),
-                    )
-                })?,
-                hooks: json_column(row, 10)?,
-            }))
+            let package = package_from_row(row)?;
+            if rows.next()?.is_some() {
+                anyhow::bail!("the database holds more than one package named {name}");
+            }
+            Ok(Some(package))
         } else {
             Ok(None)
         }
@@ -156,27 +160,7 @@ impl Db {
             "SELECT name, version, store_path, recipe_sha256, manifest_digest, installed_at, build_log, signature, rpath, state, hooks
              FROM packages ORDER BY name",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(PackageRow {
-                name: row.get(0)?,
-                version: row.get(1)?,
-                store_path: row.get(2)?,
-                recipe_sha256: row.get(3)?,
-                manifest_digest: row.get(4)?,
-                installed_at: row.get(5)?,
-                build_log: row.get(6)?,
-                signature: row.get(7)?,
-                rpath: json_column(row, 8)?,
-                state: PackageState::parse(&row.get::<_, String>(9)?).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        9,
-                        rusqlite::types::Type::Text,
-                        error.into(),
-                    )
-                })?,
-                hooks: json_column(row, 10)?,
-            })
-        })?;
+        let rows = stmt.query_map([], package_from_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -339,13 +323,13 @@ impl Db {
             "SELECT path, sha256, link_target, mode, kind FROM pending_files WHERE pkg = ?1 ORDER BY path",
         )?;
         let rows = stmt.query_map(params![pkg], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
+            Ok(PendingFile {
+                path: row.get(0)?,
+                sha256: row.get(1)?,
+                link_target: row.get(2)?,
+                mode: row.get(3)?,
+                kind: row.get(4)?,
+            })
         })?;
         let mut out = Vec::new();
         for row in rows {
@@ -408,7 +392,13 @@ impl Db {
             .prepare("SELECT pkg, sha256 FROM files WHERE path = ?1")?;
         let mut rows = stmt.query(params![path])?;
         if let Some(row) = rows.next()? {
-            Ok(Some((row.get(0)?, row.get(1)?)))
+            let owner = (row.get(0)?, row.get(1)?);
+            if rows.next()?.is_some() {
+                anyhow::bail!(
+                    "the database records {path} as owned by more than one package; run `moirse --verify` and repair the duplicate record"
+                );
+            }
+            Ok(Some(owner))
         } else {
             Ok(None)
         }

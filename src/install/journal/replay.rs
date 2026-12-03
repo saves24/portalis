@@ -1,5 +1,7 @@
 //! Replaying and undoing activation and operation records.
-use super::{drop_journal, Entry, Previous, COMMIT, PREFIX};
+use super::{
+    drop_journal, Entry, Previous, COMMIT, JOURNAL, OPERATION, PREFIX, START, STORE, TARGET,
+};
 use crate::links::{live_path, remove_in_live};
 use crate::paths::Paths;
 use anyhow::{bail, Context, Result};
@@ -68,9 +70,18 @@ pub(super) fn replay_file(
     {
         let text = fs::read_to_string(journal)
             .with_context(|| format!("reading {}", journal.display()))?;
-        // a record whose store the database holds is dropped, not replayed
+        // A record whose store the database holds is only committed when the
+        // database state actually moved past the digest written before the
+        // first live-tree change.  Reinstalling into the same store leaves the
+        // old package row visible after a partial activation.
         let installed = landed(db, &text)?;
-        if committed(&text, installed) {
+        let start = start_digest(&text);
+        let database_changed = match (db, start) {
+            (Some(db), Some(start)) => db.state_digest()? != start,
+            _ => false,
+        };
+        let reached_database = installed && (start.is_none() || database_changed);
+        if committed(&text, reached_database) {
             drop_journal(journal);
             return Ok(0);
         }
@@ -80,10 +91,10 @@ pub(super) fn replay_file(
                 return Ok(0);
             }
         }
-        let store = if db.is_some() {
+        let stores = if db.is_some() {
             header_store(&text)
         } else {
-            None
+            Vec::new()
         };
         let mut failed = false;
         let mut damaged = false;
@@ -94,7 +105,12 @@ pub(super) fn replay_file(
             .collect();
         // the last record was cut by the crash: it never reached the tree
         if torn_tail {
-            lines.pop();
+            let last_is_complete = lines
+                .last()
+                .is_some_and(|line| serde_json::from_str::<Entry>(line).is_ok());
+            if !last_is_complete {
+                lines.pop();
+            }
         }
         if reverse {
             lines.reverse();
@@ -112,7 +128,9 @@ pub(super) fn replay_file(
                     continue;
                 }
             };
-            if crate::policy::is_protected_path(&plan.path) {
+            if !crate::policy::allow_protected_paths()
+                && crate::policy::is_protected_path(&plan.path)
+            {
                 damaged = true;
                 eprintln!(
                     "warning: {} names a protected path; the record is kept",
@@ -120,7 +138,7 @@ pub(super) fn replay_file(
                 );
                 continue;
             }
-            match undo(&plan, target_root, reverse, store.as_deref(), journal) {
+            match undo(&plan, target_root, reverse, &stores, journal) {
                 Ok(count) => restored += count,
                 Err(error) => {
                     failed = true;
@@ -175,32 +193,53 @@ pub(super) struct Header<'a> {
     pub(super) store: &'a str,
 }
 
-/// The database digest an activation recorded before it changed the tree.
-fn start_digest(text: &str) -> Option<&str> {
-    text.lines()
-        .find_map(|line| line.trim().strip_prefix("# start "))
-}
-
 /// The database digest an operation journal records, if it has one.
 fn target_digest(text: &str) -> Option<&str> {
     text.lines()
-        .find_map(|line| line.trim().strip_prefix("# target "))
+        .find_map(|line| line.trim().strip_prefix(TARGET))
+}
+
+/// The database digest written before an activation made its first move.
+fn start_digest(text: &str) -> Option<&str> {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix(START))
 }
 
 /// Answers whether the package and the store a journal header names.
 pub(super) fn header_of(text: &str) -> Option<Header<'_>> {
     let line = text
         .lines()
-        .find(|line| line.trim_start().starts_with('#'))?;
+        .find(|line| line.trim_start().starts_with('#'))?
+        .trim_start();
+    if let Some(rest) = line.strip_prefix(JOURNAL) {
+        if let Some(rest) = rest.strip_prefix("activation ") {
+            let mut parts = rest.splitn(3, ' ');
+            let package = parts.next()?;
+            parts.next()?;
+            let store = parts.next()?.trim();
+            if store.is_empty() {
+                return None;
+            }
+            return Some(Header { package, store });
+        }
+        if rest.starts_with("operation ") {
+            return None;
+        }
+        // A legacy activation for a package named `journal` falls through to the
+        // old header parser below.
+    }
+    // Legacy activation records begin with `# <package> <version> <store>`.
+    if line.starts_with(OPERATION) {
+        return None;
+    }
     // the store is the rest of the line: a store path may hold spaces
-    let mut parts = line
-        .trim_start()
-        .trim_start_matches('#')
-        .trim()
-        .splitn(3, ' ');
+    let mut parts = line.trim_start_matches('#').trim().splitn(3, ' ');
     let package = parts.next()?;
     parts.next()?;
     let store = parts.next()?.trim();
+    if store.is_empty() {
+        return None;
+    }
     Some(Header { package, store })
 }
 
@@ -209,12 +248,6 @@ pub(super) fn landed(db: Option<&crate::db::Db>, text: &str) -> Result<bool> {
     let (Some(db), Some(header)) = (db, header_of(text)) else {
         return Ok(false);
     };
-    if let Some(start) = start_digest(text) {
-        if db.state_digest()? == start {
-            return Ok(false);
-        }
-        return Ok(true);
-    }
     Ok(db
         .package(header.package)?
         .map(|row| row.store_path == header.store)
@@ -225,7 +258,7 @@ fn undo(
     plan: &Entry,
     target_root: &Path,
     recreate: bool,
-    store: Option<&str>,
+    stores: &[String],
     journal: &Path,
 ) -> Result<usize> {
     let live = live_path(target_root, &plan.path);
@@ -235,49 +268,116 @@ fn undo(
     );
     match &plan.previous {
         Previous::Displaced { backup } => {
-            undo_displaced(target_root, plan, backup, &live, store, journal)
+            undo_displaced(target_root, plan, backup, &live, stores, journal)
         }
-        Previous::Restored { backup } => undo_restored(plan, backup, &live, journal),
-        Previous::Symlink { target } => {
-            undo_symlink(target_root, plan, target, &live, installed, recreate, store)
+        Previous::Restored { backup } => {
+            undo_restored(target_root, plan, backup, &live, journal, recreate)
         }
-        Previous::Missing => undo_missing(target_root, plan, installed, store),
+        Previous::Symlink { target } => undo_symlink(
+            target_root,
+            plan,
+            target,
+            &live,
+            installed,
+            recreate,
+            stores,
+        ),
+        Previous::Missing => undo_missing(target_root, plan, installed, stores),
     }
 }
 
-/// The store directory a journal header names, when it names one.
-fn header_store(text: &str) -> Option<String> {
-    let line = text.lines().next()?;
-    let store = line.split_whitespace().last()?;
-    if store.starts_with('/') {
-        Some(store.to_string())
-    } else {
-        None
+/// The store directories a journal header names.
+fn header_store(text: &str) -> Vec<String> {
+    let mut stores = Vec::new();
+    let header = header_of(text);
+    if let Some(header) = header {
+        if header.store.starts_with('/') {
+            stores.push(header.store.to_string());
+        }
     }
+    for line in text.lines() {
+        let line = line.trim_start();
+        if let Some(store) = line.strip_prefix(STORE) {
+            let store = store.trim();
+            if store.starts_with('/') {
+                stores.push(store.to_string());
+            }
+        }
+    }
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.starts_with('#') {
+            for token in line.split_whitespace() {
+                if token.starts_with('/') {
+                    let store = token.trim_end_matches(',').to_string();
+                    if !stores.contains(&store) {
+                        stores.push(store);
+                    }
+                }
+            }
+        }
+    }
+    stores
 }
 
-/// True when `live` is missing or still points into `store`.
-fn still_ours(target_root: &Path, live: &Path, store: Option<&str>) -> bool {
-    let Some(store) = store else {
+/// True when `live` is missing or still points into a recorded store.
+fn still_ours(target_root: &Path, live: &Path, stores: &[String]) -> bool {
+    if stores.is_empty() {
         return true;
-    };
+    }
     match fs::symlink_metadata(live) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(live) {
-            Ok(target) => {
-                let text = target.to_string_lossy().to_string();
-                let relative = target
-                    .strip_prefix(target_root)
-                    .map(|rest| format!("/{}", rest.display()))
-                    .unwrap_or(text.clone());
-                Path::new(&relative).starts_with(Path::new(store))
-                    || Path::new(&text).starts_with(Path::new(store))
-            }
+            Ok(target) => target_under_stores(target_root, live, &target, stores),
             Err(_) => false,
         },
         Ok(_) => false,
         Err(_) => false,
     }
+}
+
+/// True when a link target names a recorded store, resolving relative targets
+/// against the link itself.
+fn target_under_stores(target_root: &Path, live: &Path, target: &Path, stores: &[String]) -> bool {
+    if target.is_relative() {
+        let Some(parent) = live.parent() else {
+            return false;
+        };
+        let Some(resolved) = resolve_link_target(parent, target) else {
+            return false;
+        };
+        return stores
+            .iter()
+            .any(|store| resolved.starts_with(Path::new(store)));
+    }
+    let text = target.to_string_lossy().to_string();
+    let relative = target
+        .strip_prefix(target_root)
+        .map(|rest| format!("/{}", rest.display()))
+        .unwrap_or(text.clone());
+    stores.iter().any(|store| {
+        target.starts_with(Path::new(store))
+            || Path::new(&relative).starts_with(Path::new(store))
+            || Path::new(&text).starts_with(Path::new(store))
+    })
+}
+
+/// Resolves `.` and `..` in a relative link target without following links.
+fn resolve_link_target(base: &Path, target: &Path) -> Option<std::path::PathBuf> {
+    let mut resolved = base.to_path_buf();
+    for component in target.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => resolved.push(name),
+            std::path::Component::ParentDir => {
+                if !resolved.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(resolved)
 }
 
 /// Resolves a backup path a journal records, refusing one outside the backup area.
@@ -306,7 +406,7 @@ fn undo_displaced(
     plan: &Entry,
     backup: &str,
     live: &Path,
-    store: Option<&str>,
+    stores: &[String],
     journal: &Path,
 ) -> Result<usize> {
     let backup = checked_backup(journal, backup)?;
@@ -330,7 +430,7 @@ fn undo_displaced(
             .into())
         };
     }
-    if !still_ours(target_root, live, store) {
+    if !still_ours(target_root, live, stores) {
         eprintln!(
             "warning: {} no longer points into the recorded store; it was left in place",
             plan.path
@@ -356,7 +456,14 @@ fn undo_displaced(
 }
 
 /// Puts a restored original back into the backup area.
-fn undo_restored(plan: &Entry, backup: &str, live: &Path, journal: &Path) -> Result<usize> {
+fn undo_restored(
+    target_root: &Path,
+    plan: &Entry,
+    backup: &str,
+    live: &Path,
+    journal: &Path,
+    recreate: bool,
+) -> Result<usize> {
     let backup = checked_backup(journal, backup)?;
     let backup = backup.as_path();
     let meta = match fs::symlink_metadata(live) {
@@ -366,38 +473,70 @@ fn undo_restored(plan: &Entry, backup: &str, live: &Path, journal: &Path) -> Res
             return Err(error).with_context(|| format!("reading {}", live.display()));
         }
     };
-    if !meta.file_type().is_file() && !meta.file_type().is_dir() {
-        return Err(crate::error::Coded::new(
-            crate::error::Code::RecoveryBlocked,
-            format!(
-                "{} is not the file this record restored; the record is kept",
-                plan.path
-            ),
-        )
-        .into());
+    if meta.file_type().is_symlink() {
+        // The restore did not replace the package link; the preceding record
+        // still describes the link to put back.
+        return Ok(0);
+    }
+    if meta.is_file() {
+        if !backup.exists() {
+            if let Some(parent) = backup.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            crate::install::links::move_file(live, backup)
+                .with_context(|| format!("putting {} back to {}", plan.path, backup.display()))?;
+            if let Some(parent) = live.parent() {
+                let _ = crate::util::sync_dir(parent);
+            }
+            if let Some(parent) = backup.parent() {
+                let _ = crate::util::sync_dir(parent);
+            }
+            return Ok(1);
+        }
+        // A byte-identical copy is removed when a later record can recreate the link.
+        let backup_meta = fs::symlink_metadata(backup)
+            .with_context(|| format!("reading backup {}", backup.display()))?;
+        if backup_meta.file_type().is_file()
+            && crate::util::sha256_file(live)? == crate::util::sha256_file(backup)?
+            && recreate
+        {
+            remove_in_live(target_root, &plan.path)
+                .with_context(|| format!("removing {}", live.display()))?;
+            return Ok(1);
+        }
+        return Ok(0);
+    }
+    if meta.is_dir() {
+        if !backup.exists() {
+            if let Some(parent) = backup.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            crate::install::links::move_file(live, backup)
+                .with_context(|| format!("putting {} back to {}", plan.path, backup.display()))?;
+            if let Some(parent) = live.parent() {
+                let _ = crate::util::sync_dir(parent);
+            }
+            if let Some(parent) = backup.parent() {
+                let _ = crate::util::sync_dir(parent);
+            }
+            return Ok(1);
+        }
+        return Ok(0);
     }
     if backup.exists() {
-        return Err(crate::error::Coded::new(
-            crate::error::Code::RecoveryBlocked,
-            format!(
-                "{} already has a backup; the record is kept",
-                backup.display()
-            ),
-        )
-        .into());
+        // The restored entry is still in the backup area; the live entry is left alone.
+        return Ok(0);
     }
-    if let Some(parent) = backup.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    fs::rename(live, backup)
-        .with_context(|| format!("putting {} back to {}", plan.path, backup.display()))?;
-    if let Some(parent) = live.parent() {
-        let _ = crate::util::sync_dir(parent);
-    }
-    if let Some(parent) = backup.parent() {
-        let _ = crate::util::sync_dir(parent);
-    }
-    Ok(1)
+    Err(crate::error::Coded::new(
+        crate::error::Code::RecoveryBlocked,
+        format!(
+            "{} is not the file this record restored; the record is kept",
+            plan.path
+        ),
+    )
+    .into())
 }
 
 /// Points the path back at the link target the record names.
@@ -408,7 +547,7 @@ fn undo_symlink(
     live: &Path,
     installed: bool,
     recreate: bool,
-    store: Option<&str>,
+    stores: &[String],
 ) -> Result<usize> {
     // the path held a link before, and it goes back pointing where it did
     if !installed {
@@ -418,7 +557,7 @@ fn undo_symlink(
         }
         return Ok(0);
     }
-    if !still_ours(target_root, live, store) {
+    if !still_ours(target_root, live, stores) {
         eprintln!(
             "warning: {} was changed after the interruption; it was left in place",
             plan.path
@@ -436,13 +575,13 @@ fn undo_missing(
     target_root: &Path,
     plan: &Entry,
     installed: bool,
-    store: Option<&str>,
+    stores: &[String],
 ) -> Result<usize> {
     if !installed {
         return Ok(0);
     }
     let live = live_path(target_root, &plan.path);
-    if !still_ours(target_root, &live, store) {
+    if !still_ours(target_root, &live, stores) {
         eprintln!(
             "warning: {} was created after the interruption; it was left in place",
             plan.path
@@ -451,4 +590,156 @@ fn undo_missing(
     }
     remove_in_live(target_root, &plan.path).with_context(|| format!("clearing {}", plan.path))?;
     Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Copy)]
+    enum LiveKind {
+        File(&'static [u8]),
+        Symlink,
+    }
+
+    struct RestoredCase {
+        _dir: tempfile::TempDir,
+        target_root: PathBuf,
+        backup: PathBuf,
+        live: PathBuf,
+        entry: Entry,
+        journal: PathBuf,
+    }
+
+    fn restored_case(live_kind: LiveKind) -> RestoredCase {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        let backup = state.join("backup/usr/bin/tool");
+        std::fs::create_dir_all(backup.parent().expect("backup parent")).expect("backup dir");
+        std::fs::write(&backup, b"original").expect("backup");
+        let target_root = dir.path().join("root");
+        let live = target_root.join("usr/bin/tool");
+        std::fs::create_dir_all(live.parent().expect("live parent")).expect("live dir");
+        match live_kind {
+            LiveKind::File(content) => std::fs::write(&live, content).expect("live"),
+            LiveKind::Symlink => std::os::unix::fs::symlink("/store/tool", &live).expect("link"),
+        }
+        let journal = state.join("activation-journal-test");
+        let entry = Entry {
+            path: "/usr/bin/tool".to_string(),
+            previous: Previous::Restored {
+                backup: backup.display().to_string(),
+            },
+        };
+        RestoredCase {
+            _dir: dir,
+            target_root,
+            backup,
+            live,
+            entry,
+            journal,
+        }
+    }
+
+    #[test]
+    fn a_relative_link_into_the_store_is_ours() {
+        let live = Path::new("/tmp/root/usr/lib/libfoo.so.1");
+        let target = Path::new("../../usr/portalis/packages/foo-1/lib/libfoo.so.1");
+        assert!(target_under_stores(
+            Path::new("/tmp/root"),
+            live,
+            target,
+            &["/tmp/root/usr/portalis/packages/foo-1".to_string()],
+        ));
+    }
+
+    #[test]
+    fn a_relative_link_outside_the_store_is_not_ours() {
+        let live = Path::new("/tmp/root/usr/lib/libfoo.so.1");
+        let target = Path::new("../../etc/passwd");
+        assert!(!target_under_stores(
+            Path::new("/tmp/root"),
+            live,
+            target,
+            &["/tmp/root/usr/portalis/packages/foo-1".to_string()],
+        ));
+    }
+
+    #[test]
+    fn an_absolute_link_into_the_store_is_ours() {
+        assert!(target_under_stores(
+            Path::new("/"),
+            Path::new("/usr/lib/libfoo.so.1"),
+            Path::new("/usr/portalis/packages/foo-1/lib/libfoo.so.1"),
+            &["/usr/portalis/packages/foo-1".to_string()],
+        ));
+    }
+
+    #[test]
+    fn a_relative_target_cannot_escape_above_the_root() {
+        assert!(!target_under_stores(
+            Path::new("/tmp/root"),
+            Path::new("/tmp/root/usr/lib/libfoo.so.1"),
+            Path::new("../../../../../../etc/passwd"),
+            &["/tmp/root/usr/portalis/packages/foo-1".to_string()],
+        ));
+    }
+
+    #[test]
+    fn a_restored_file_with_a_live_backup_is_reconciled() {
+        let case = restored_case(LiveKind::File(b"original"));
+        assert_eq!(
+            undo_restored(
+                &case.target_root,
+                &case.entry,
+                &case.backup.display().to_string(),
+                &case.live,
+                &case.journal,
+                true,
+            )
+            .expect("undo"),
+            1
+        );
+        assert!(!case.live.exists(), "the live copy was not removed");
+        assert!(case.backup.exists(), "the backup was removed");
+    }
+
+    #[test]
+    fn a_restored_file_before_the_copy_is_left_alone() {
+        let case = restored_case(LiveKind::Symlink);
+        assert_eq!(
+            undo_restored(
+                &case.target_root,
+                &case.entry,
+                &case.backup.display().to_string(),
+                &case.live,
+                &case.journal,
+                true,
+            )
+            .expect("undo"),
+            0
+        );
+        assert!(case.live.is_symlink(), "the package link was changed");
+        assert!(case.backup.exists(), "the backup was removed");
+    }
+
+    #[test]
+    fn a_restored_file_is_left_alone_when_live_data_differs() {
+        let case = restored_case(LiveKind::File(b"user edit"));
+        assert_eq!(
+            undo_restored(
+                &case.target_root,
+                &case.entry,
+                &case.backup.display().to_string(),
+                &case.live,
+                &case.journal,
+                true,
+            )
+            .expect("undo"),
+            0
+        );
+        assert_eq!(std::fs::read(&case.live).expect("live"), b"user edit");
+        assert_eq!(std::fs::read(&case.backup).expect("backup"), b"original");
+    }
 }

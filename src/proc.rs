@@ -190,17 +190,17 @@ fn processes_using_in(proc_root: &Path, store: &Path) -> Result<Vec<(u32, String
 }
 
 /// True for boot artifacts, which no user process maps.
+pub(crate) fn is_boot_path(path: &str) -> bool {
+    under(path, "/boot") || under(path, "/lib/modules") || under(path, "/usr/lib/modules")
+}
+
 pub(crate) fn is_critical_path(path: &str, in_use: &std::collections::HashSet<String>) -> bool {
     let canonical = fs::canonicalize(path)
         .ok()
         .map(|resolved| resolved.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string());
-    under(path, "/boot")
-        || under(path, "/lib/modules")
-        || under(path, "/usr/lib/modules")
-        || under(&canonical, "/boot")
-        || under(&canonical, "/lib/modules")
-        || under(&canonical, "/usr/lib/modules")
+    is_boot_path(path)
+        || is_boot_path(&canonical)
         || in_use.contains(path)
         || in_use.contains(&canonical)
 }

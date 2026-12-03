@@ -1,5 +1,34 @@
 use super::*;
 
+#[test]
+fn discard_recovery_is_not_run_before_a_query() {
+    if !require_root() {
+        return;
+    }
+    let sb = Sandbox::new();
+    let journal = sb
+        .root
+        .join("var/lib/portalis/activation-journal-kept.jsonl");
+    fs::create_dir_all(journal.parent().expect("state dir")).expect("state dir");
+    fs::write(&journal, "{}\n").expect("journal");
+
+    let out = sb.run(&["--verify", "--discard-recovery"]);
+    assert!(
+        !out.status.success(),
+        "--discard-recovery ran before a query"
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("cannot be combined"),
+        "the refusal did not explain the flag combination:\n{text}"
+    );
+    assert!(journal.exists(), "the query deleted the recovery record");
+}
+
 /// A remove that died between unlinking and the ledger write is repaired by the
 /// next command that writes.
 #[test]

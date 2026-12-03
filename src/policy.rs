@@ -11,9 +11,13 @@ mod walk;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use targets::{allow_protected_paths, is_protected_path};
+pub(crate) use targets::is_protected_link_target;
+pub(crate) use targets::{
+    allow_protected_for_prebuilt, allow_protected_for_prebuilt_active, allow_protected_links,
+    allow_protected_paths, is_protected_path, prebuilt_forbidden_path,
+};
 
-use targets::{is_protected_link_target, validate_sensitive_path};
+use targets::validate_sensitive_path;
 use trust::check_store_boundary;
 use walk::{
     absolute_target, finish_target_validation, normalise, resolve_target_root,
@@ -160,7 +164,7 @@ fn validate_link(path: &str, target: &str, target_root: &Path, store_path: &Path
     if target == "/" {
         bail!("manifest link points at the live root: {path}");
     }
-    if !allow_protected_paths()
+    if !allow_protected_links()
         && is_protected_path(&target)
         && !store_path
             .parent()
@@ -169,7 +173,7 @@ fn validate_link(path: &str, target: &str, target_root: &Path, store_path: &Path
     {
         bail!("manifest link points at a host-sensitive path: {path} -> {target}");
     }
-    if !allow_protected_paths() && is_protected_link_target(&target, Some(store_path), target_root)
+    if !allow_protected_links() && is_protected_link_target(&target, Some(store_path), target_root)
     {
         bail!("manifest link points at a protected host path: {path} -> {target}");
     }

@@ -1,10 +1,10 @@
 #[cfg(test)]
 use crate::archive::collect_files;
 use crate::paths::Paths;
-use crate::recipe::{BuildManifest, Recipe};
+use crate::recipe::Recipe;
+pub use crate::stage::BuildOutcome;
 use crate::stage::{
-    build_user, chown_tree, identify, install_binary, seal, unpack_user, Identified, Plan,
-    SealInputs,
+    build_user, identify, install_binary, seal, unpack_user, Identified, Plan, SealInputs,
 };
 use crate::steps::run_build_steps;
 use crate::util;
@@ -28,13 +28,6 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use validate::{validate_read, validate_writable};
-
-/// What a finished build produced: the store, its manifest and the log.
-pub struct BuildOutcome {
-    pub store_path: PathBuf,
-    pub manifest: BuildManifest,
-    pub log_path: PathBuf,
-}
 
 /// Stops what a build left running when the build returns.
 struct BuildDescendants;
@@ -65,7 +58,7 @@ fn apply_patches(
         let path = dir.join(&patch.file);
         fs::write(&path, &patch.content)?;
         if let Some((uid, gid)) = fs_creds {
-            if let Err(error) = chown_tree(&dir, uid, gid) {
+            if let Err(error) = util::chown_tree(&dir, uid, gid) {
                 eprintln!(
                     "warning: cannot hand {} to the build user: {error}",
                     dir.display()
@@ -151,11 +144,12 @@ fn prepare_build(
     work: &Path,
     source: &mut fs::File,
     log: &mut fs::File,
+    paths: &Paths,
 ) -> Result<PreparedBuild> {
     validate_writable(recipe)?;
     validate_read(recipe)?;
     let deps = dependency_mounts(recipe, dep_stores)?;
-    let sandbox_policy = sandbox_policy(recipe, work, &deps);
+    let sandbox_policy = sandbox_policy(recipe, work, &deps, &paths.store());
     let creds = build_user();
     // Unpacking and patching write the source tree with the lower privileges.
     let fs_creds = unpack_user();
@@ -179,17 +173,17 @@ fn execute_build(
     rpath: &[String],
     log: &mut fs::File,
 ) -> Result<()> {
-    run_build_steps(
+    run_build_steps(crate::steps::BuildStep {
         recipe,
-        &prepared.srcdir,
-        &prepared.stage,
-        &recipe.install.prefix,
+        srcdir: &prepared.srcdir,
+        stage_s: prepared.stage.to_string_lossy().to_string(),
+        prefix_s: recipe.install.prefix.clone(),
         envs,
-        rpath,
-        prepared.creds,
-        &prepared.sandbox_policy,
+        rpath_entries: rpath,
+        creds: prepared.creds,
+        policy: &prepared.sandbox_policy,
         log,
-    )?;
+    })?;
     if fs::symlink_metadata(&prepared.stage)?
         .file_type()
         .is_symlink()
@@ -198,6 +192,17 @@ fn execute_build(
     }
     if let Some((uid, _gid)) = build_user() {
         util::stop_build_descendants(uid)?;
+        // Hand the workspace root back to root before packaging; the build
+        // account must not replace the stage directory.
+        if let Some(work) = prepared.stage.parent() {
+            util::chown_dir(work, 0, 0)?;
+        }
+    }
+    if fs::symlink_metadata(&prepared.stage)?
+        .file_type()
+        .is_symlink()
+    {
+        bail!("build stage became a symlink; refusing to package it");
     }
     Ok(())
 }
@@ -229,53 +234,50 @@ fn open_workspace(paths: &Paths, log_path: &Path, log: &mut std::fs::File) -> Re
 }
 
 /// The inputs of one prebuilt package import.
-struct BinaryJob<'a> {
-    recipe: &'a Recipe,
-    source: &'a mut std::fs::File,
-    source_sha: &'a str,
-    recipe_sha: &'a str,
-    source_path: &'a Path,
-    paths: &'a Paths,
-    log_path: &'a Path,
-    work: &'a Path,
-    scrub_paths: bool,
-    scrub_map: &'a [(String, String)],
-    local: Option<&'a LocalFlags>,
-    allow_path_leak: bool,
-    log: &'a mut std::fs::File,
+pub(crate) struct BinaryJob<'a> {
+    pub(crate) recipe: &'a Recipe,
+    pub(crate) source: &'a mut std::fs::File,
+    pub(crate) source_sha: &'a str,
+    pub(crate) recipe_sha: &'a str,
+    pub(crate) source_path: &'a Path,
+    pub(crate) paths: &'a Paths,
+    pub(crate) log_path: &'a Path,
+    pub(crate) work: &'a Path,
+    pub(crate) scrub_paths: bool,
+    pub(crate) scrub_map: &'a [(String, String)],
+    pub(crate) local: Option<&'a LocalFlags>,
+    pub(crate) allow_path_leak: bool,
+    pub(crate) log: &'a mut std::fs::File,
 }
 
 fn build_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
-    install_binary(
-        job.recipe,
-        job.source_path,
-        job.source,
-        job.source_sha,
-        job.recipe_sha,
-        job.paths,
-        job.log_path,
-        job.work,
-        job.scrub_paths,
-        job.scrub_map,
-        job.local,
-        job.allow_path_leak,
-        job.log,
-    )
+    install_binary(job)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build(
-    recipe: &Recipe,
-    recipe_path: &Path,
-    paths: &Paths,
-    source_path: &Path,
-    dep_stores: &[PathBuf],
-    local: Option<&LocalFlags>,
-    allow_path_leak: bool,
-    db: &crate::db::Db,
-) -> Result<BuildOutcome> {
+pub(crate) struct BuildRequest<'a> {
+    pub(crate) recipe: &'a Recipe,
+    pub(crate) recipe_path: &'a Path,
+    pub(crate) paths: &'a Paths,
+    pub(crate) source_path: &'a Path,
+    pub(crate) dep_stores: &'a [PathBuf],
+    pub(crate) local: Option<&'a LocalFlags>,
+    pub(crate) allow_path_leak: bool,
+    pub(crate) db: &'a crate::db::Db,
+}
+
+pub(crate) fn build(request: BuildRequest<'_>) -> Result<BuildOutcome> {
+    let BuildRequest {
+        recipe,
+        recipe_path,
+        paths,
+        source_path,
+        dep_stores,
+        local,
+        allow_path_leak,
+        db,
+    } = request;
     // build descendants are stopped before the workspace is removed
-    crate::stage::check_setgid_groups(paths, &recipe.install.setgid)?;
+    util::check_setgid_groups(paths, &recipe.install.setgid)?;
     let plan = match identify(
         recipe,
         recipe_path,
@@ -323,6 +325,7 @@ pub fn build(
         workspace.dir.path(),
         &mut source,
         &mut log,
+        paths,
     )?;
     let mut envs = base_envs(
         recipe,

@@ -10,8 +10,8 @@ use super::LocalFlags;
 use crate::paths::Paths;
 use crate::recipe::Recipe;
 use crate::scrub::{scrub_mappings, scrub_paths_enabled, scrub_stage_allowing, LogScrub};
-use crate::stage::chown_tree;
 use crate::util;
+use crate::util::sandbox::DEPS_ROOT;
 
 fn merge_env<'a>(envs: &mut Vec<(&'a str, String)>, key: &'a str, value: String) {
     merge_env_with(envs, key, value, " ");
@@ -35,6 +35,9 @@ pub(super) fn dependency_mounts(
 ) -> Result<Vec<(String, PathBuf)>> {
     if recipe.package.depends.len() != dep_stores.len() {
         bail!("one or more build dependencies are not installed");
+    }
+    if let Some(store) = dep_stores.iter().find(|store| !store.exists()) {
+        bail!("build dependency store is missing: {}", store.display());
     }
     Ok(recipe
         .package
@@ -124,13 +127,13 @@ pub(super) fn base_envs<'a>(
         if !include_flags.is_empty() {
             merge_env(&mut envs, "CPPFLAGS", include_flags.join(" "));
             merge_env(&mut envs, "CFLAGS", include_flags.join(" "));
+            merge_env(&mut envs, "CXXFLAGS", include_flags.join(" "));
         }
         if !link_flags.is_empty() {
             merge_env(&mut envs, "LDFLAGS", link_flags.join(" "));
         }
         if !pkg_config.is_empty() {
             merge_env_with(&mut envs, "PKG_CONFIG_PATH", pkg_config.join(":"), ":");
-            merge_env_with(&mut envs, "PKG_CONFIG_LIBDIR", pkg_config.join(":"), ":");
         }
         if !library_path.is_empty() {
             merge_env_with(&mut envs, "LIBRARY_PATH", library_path.join(":"), ":");
@@ -147,7 +150,7 @@ pub(super) fn base_envs<'a>(
 fn dep_visible(name: &str, dep: &Path, path: &Path) -> String {
     if util::sandbox_enabled() {
         let relative = path.strip_prefix(dep).unwrap_or(path);
-        format!("/deps/{name}/{}", relative.to_string_lossy())
+        format!("{DEPS_ROOT}/{name}/{}", relative.to_string_lossy())
     } else {
         path.to_string_lossy().to_string()
     }
@@ -265,6 +268,7 @@ pub(super) fn sandbox_policy(
     recipe: &Recipe,
     work: &Path,
     deps: &[(String, PathBuf)],
+    store: &Path,
 ) -> util::SandboxPolicy {
     let mut writable = recipe.build.writable.clone();
     writable.push(work.to_string_lossy().to_string());
@@ -274,6 +278,7 @@ pub(super) fn sandbox_policy(
         read: recipe.build.read.clone(),
         deps: deps.to_vec(),
         workspace: Some(work.to_path_buf()),
+        store: Some(store.to_path_buf()),
     }
 }
 
@@ -290,12 +295,12 @@ pub(super) fn log_limits(paths: &Paths, work: &Path, log: &mut fs::File) -> Resu
 /// Hands the unpacked tree and the stage to the build account.
 pub(super) fn prepare_stage(work: &Path, creds: Option<(u32, u32)>) -> Result<PathBuf> {
     if let Some((uid, gid)) = creds {
-        chown_tree(&work.join("src"), uid, gid).context("chowning the unpacked tree")?;
+        util::chown_tree(&work.join("src"), uid, gid).context("chowning the unpacked tree")?;
     }
     let stage = work.join("stage");
     fs::create_dir_all(&stage)?;
     if let Some((uid, gid)) = creds {
-        chown_tree(&stage, uid, gid)?;
+        util::chown_tree(&stage, uid, gid)?;
     }
     Ok(stage)
 }

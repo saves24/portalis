@@ -14,8 +14,8 @@ pub(super) fn warn_missing_backup(path: &str, backup: &Path) {
     );
 }
 
-/// Moves a file, falling back to copy-and-remove when the two paths sit on
-/// different filesystems (the state directory is often its own mount).
+/// Moves a file; when `rename` fails, copies or links it to the destination and
+/// removes the source.
 pub(super) fn move_file(from: &Path, to: &Path) -> Result<()> {
     let sync_parents = || -> Result<()> {
         let from_parent = from
@@ -112,12 +112,10 @@ pub(super) fn relink_after_failed_remove(
             skipped += 1;
             continue;
         }
-        if let Some(parent) = live.parent() {
-            if let Err(error) = fs::create_dir_all(parent) {
-                eprintln!("warning: cannot recreate {}: {error}", parent.display());
-                skipped += 1;
-                continue;
-            }
+        if let Err(error) = crate::links::ensure_live_dir(target_root, path) {
+            eprintln!("warning: cannot recreate {}: {error}", path);
+            skipped += 1;
+            continue;
         }
         match crate::policy::validate_link_target(target_root, path, link_target, None)
             .and_then(|()| safe_symlink(target_root, path, link_target))

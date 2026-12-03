@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 
 mod extract;
 mod parse;
-pub use extract::{extract, extract_without_times};
+pub use extract::extract;
 
 pub(crate) use parse::max_unpacked_bytes;
 use parse::{
@@ -132,6 +132,9 @@ impl<R: Read> Cursor<R> {
                                 .and_then(|part| part.parse::<i64>().ok())
                         }
                         "uid" | "gid" | "uname" | "gname" | "atime" | "ctime" | "charset" => {}
+                        // Alpine marks each payload entry with this checksum in
+                        // a pax extended header; it is metadata, not payload.
+                        "APK-TOOLS.checksum.SHA1" | "APK-TOOLS.checksum.SHA256" => {}
                         other => bail!("archive uses the unsupported pax key {other}"),
                     }
                 }

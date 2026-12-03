@@ -25,12 +25,11 @@ fn package_problems(
     db: &Db,
     paths: &Paths,
     pkg: &crate::db::PackageRow,
-    legacy: bool,
     target_root: &Path,
 ) -> Result<usize> {
     let preserve = preserved_paths(paths, pkg);
     let mut problems = store_content_problems(pkg)?;
-    problems += manifest_problems(db, paths, pkg, legacy)?;
+    problems += manifest_problems(db, paths, pkg)?;
     let signed = signed_from_db(db, pkg)?;
     problems += file_problems(db, pkg, target_root, signed.as_ref(), &preserve)?;
     problems += directory_problems(db, pkg, target_root)?;
@@ -77,7 +76,7 @@ pub(crate) fn verify(db: &Db, paths: &Paths) -> Result<()> {
         );
     }
     for pkg in &packages {
-        problems += package_problems(db, paths, pkg, legacy, &target_root)?;
+        problems += package_problems(db, paths, pkg, &target_root)?;
         for (path, backup) in db.adopted_of(&pkg.name)? {
             if !Path::new(&backup).exists() {
                 say!("ADOPTED  {} has no backup at {backup}", path);
@@ -95,31 +94,37 @@ pub(crate) fn verify(db: &Db, paths: &Paths) -> Result<()> {
             problems += 1;
             continue;
         }
-        for (path, sha, target, _mode, kind) in db.pending_of(&pending.name)? {
-            if kind == "symlink" {
+        for entry in db.pending_of(&pending.name)? {
+            if entry.kind == "symlink" {
                 continue;
             }
-            let target = Path::new(&target);
+            let target = Path::new(&entry.link_target);
             if !target.exists() {
                 say!(
-                    "STAGED   {} records {path}, but {} is missing",
+                    "STAGED   {} records {}, but {} is missing",
                     pending.name,
+                    entry.path,
                     target.display()
                 );
                 problems += 1;
                 continue;
             }
-            match util_sha(target, &sha) {
+            match util_sha(target, &entry.sha256) {
                 Ok(true) => {}
                 Ok(false) => {
                     say!(
-                        "STAGED   {} records a changed file for {path}",
-                        pending.name
+                        "STAGED   {} records a changed file for {}",
+                        pending.name,
+                        entry.path
                     );
                     problems += 1;
                 }
                 Err(error) => {
-                    say!("STAGED   {} could not read {path}: {error}", pending.name);
+                    say!(
+                        "STAGED   {} could not read {}: {error}",
+                        pending.name,
+                        entry.path
+                    );
                     problems += 1;
                 }
             }
@@ -128,7 +133,14 @@ pub(crate) fn verify(db: &Db, paths: &Paths) -> Result<()> {
     problems += runpath_problems(db, &store, &host_dirs)?;
     problems += unrecorded_links(db, paths, &target_root)?;
     if problems == 0 {
-        say!("verified {} packages: clean", db.packages()?.len());
+        if crate::util::env_flag("PORTALIS_ALLOW_UNVERIFIED") {
+            say!(
+                "verified {} packages: clean (unverified checks skipped)",
+                db.packages()?.len()
+            );
+        } else {
+            say!("verified {} packages: clean", db.packages()?.len());
+        }
         return Ok(());
     }
     anyhow::bail!("{problems} problems found")

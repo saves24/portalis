@@ -11,10 +11,23 @@ use super::sandbox::{
 };
 use super::trusted_program;
 use crate::util::limits::build_timeout_seconds;
-use crate::util::sandbox::{build_confinement, network_left_open, sandbox_enabled, SandboxPolicy};
+use crate::util::sandbox::{
+    build_confinement, network_left_open, sandbox_enabled, SandboxPolicy, BUILD_ROOT,
+};
 
 /// The search path a build step gets.
 pub(crate) const BUILD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The command, environment and output log shared by the sandbox runner.
+struct CommandSpec<'a> {
+    program: &'a str,
+    args: &'a [String],
+    cwd: &'a Path,
+    log: &'a mut std::fs::File,
+    extra_env: &'a [(&'a str, String)],
+    credentials: Option<(u32, u32)>,
+    landlocked: bool,
+}
 
 /// Runs a program without the build sandbox.
 pub fn run_unprivileged(
@@ -27,12 +40,15 @@ pub fn run_unprivileged(
     writable: &[&Path],
 ) -> Result<()> {
     run_logged_with(
-        program,
-        args,
-        cwd,
-        log,
-        extra_env,
-        credentials,
+        CommandSpec {
+            program,
+            args,
+            cwd,
+            log,
+            extra_env,
+            credentials,
+            landlocked: false,
+        },
         None,
         false,
         Some(writable),
@@ -50,38 +66,36 @@ pub fn run_logged_as(
     policy: Option<&SandboxPolicy>,
 ) -> Result<()> {
     run_logged_with(
-        program,
-        args,
-        cwd,
-        log,
-        extra_env,
-        credentials,
+        CommandSpec {
+            program,
+            args,
+            cwd,
+            log,
+            extra_env,
+            credentials,
+            landlocked: false,
+        },
         policy,
         true,
         None,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_logged_with(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    log: &mut std::fs::File,
-    extra_env: &[(&str, String)],
-    credentials: Option<(u32, u32)>,
+    mut spec: CommandSpec<'_>,
     policy: Option<&SandboxPolicy>,
     sandbox_required: bool,
     confine_writes: Option<&[&Path]>,
 ) -> Result<()> {
-    let program = resolve_program(program);
+    let program = resolve_program(spec.program);
     let mut sandbox: Vec<String> = Vec::new();
     let network_allowed = policy.map(|p| p.network).unwrap_or(false);
     let sandboxed = sandbox_required && sandbox_enabled();
     let effective_uid = if sandboxed {
-        credentials.filter(|(uid, gid)| sandbox_can_drop_uid(*uid, *gid))
+        spec.credentials
+            .filter(|(uid, gid)| sandbox_can_drop_uid(*uid, *gid))
     } else {
-        credentials
+        spec.credentials
     };
     if policy.is_some() && network_left_open(network_allowed, build_confinement()) {
         bail!(
@@ -89,17 +103,25 @@ fn run_logged_with(
             build_confinement()
         );
     }
-    let landlock = landlock_ruleset(sandbox_required, policy, confine_writes, &program, cwd, log)?;
+    let landlock = landlock_ruleset(
+        sandbox_required,
+        policy,
+        confine_writes,
+        &program,
+        spec.cwd,
+        spec.log,
+    )?;
     if landlock.is_some() {
         writeln!(
-            log,
+            spec.log,
             "sandbox  {}: writes limited to the workspace (no bubblewrap)",
             crate::landlock::describe()?
         )?;
-        writeln!(log, "reads    limited (landlock)")?;
+        writeln!(spec.log, "reads    limited (landlock)")?;
+        spec.landlocked = true;
     }
     if sandboxed {
-        sandbox = sandbox_arguments(policy, cwd, effective_uid, log)?;
+        sandbox = sandbox_arguments(policy, spec.cwd, effective_uid, spec.log)?;
     }
     let workspace = policy
         .and_then(|policy| policy.workspace.as_deref())
@@ -109,30 +131,22 @@ fn run_logged_with(
         Some(workspace) => rewrite_workspace(text, workspace),
         None => text.to_string(),
     };
-    let args: Vec<String> = args.iter().map(|arg| virtualize(arg)).collect();
-    let extra_env: Vec<(&str, String)> = extra_env
+    let args: Vec<String> = spec.args.iter().map(|arg| virtualize(arg)).collect();
+    let extra_env: Vec<(&str, String)> = spec
+        .extra_env
         .iter()
         .map(|(key, value)| (*key, virtualize(value)))
         .collect();
     writeln!(
-        log,
+        spec.log,
         "\n$ {}{} {}",
         if sandbox.is_empty() { "" } else { "[sandbox] " },
         program,
         args.join(" ")
     )?;
-    let mut cmd = prepare_command(
-        &program,
-        &args,
-        cwd,
-        &sandbox,
-        log,
-        &extra_env,
-        credentials,
-        landlock.is_some(),
-    )?;
-    if sandboxed && credentials.is_some() && effective_uid.is_none() {
-        let (uid, _) = credentials.unwrap_or((0, 0));
+    let mut cmd = prepare_command(&mut spec, &sandbox, &args, &extra_env, &program)?;
+    if sandboxed && spec.credentials.is_some() && effective_uid.is_none() {
+        let (uid, _) = spec.credentials.unwrap_or((0, 0));
         bail!("refusing to run a build as namespace root: bwrap cannot start as uid {uid}");
     }
     let landlock_fd = landlock.as_ref().map(|ruleset| ruleset.raw_fd());
@@ -154,8 +168,9 @@ fn run_logged_with(
         }
     }
     crate::util::require_single_threaded()?;
+    crate::util::limits::ensure_free_space(spec.cwd)?;
     let child = cmd.spawn().with_context(|| format!("running {program}"))?;
-    wait_for_child(child, &program, &args, log)
+    wait_for_child(child, &program, &args, spec.cwd, spec.log)
 }
 
 /// Resolves a bare program name against the search path the child receives.
@@ -173,16 +188,12 @@ fn resolve_program(program: &str) -> String {
 }
 
 /// Builds the command with its environment and the landlock tmpdir.
-#[allow(clippy::too_many_arguments)]
 fn prepare_command(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
+    spec: &mut CommandSpec<'_>,
     sandbox: &[String],
-    log: &mut std::fs::File,
+    args: &[String],
     extra_env: &[(&str, String)],
-    credentials: Option<(u32, u32)>,
-    landlocked: bool,
+    program: &str,
 ) -> Result<Command> {
     let mut cmd = if sandbox.is_empty() {
         Command::new(program)
@@ -195,22 +206,22 @@ fn prepare_command(
         command
     };
     cmd.args(args)
-        .current_dir(cwd)
+        .current_dir(spec.cwd)
         .env_clear()
         .env("PATH", BUILD_PATH)
-        .env("HOME", cwd)
+        .env("HOME", spec.cwd)
         .env("LANG", "C")
         .env("LC_ALL", "C")
         .env("MAKEFLAGS", format!("-j{}", jobs()))
         .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log.try_clone()?));
+        .stdout(Stdio::from(spec.log.try_clone()?))
+        .stderr(Stdio::from(spec.log.try_clone()?));
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    if sandbox.is_empty() && landlocked {
-        let tmp = cwd.join(".tmp");
-        prepare_workspace_dir(&tmp, credentials)?;
+    if sandbox.is_empty() && spec.landlocked {
+        let tmp = spec.cwd.join(".tmp");
+        prepare_workspace_dir(&tmp, spec.credentials)?;
         cmd.env("TMPDIR", &tmp).env("TMP", &tmp).env("TEMP", &tmp);
     }
     Ok(cmd)
@@ -221,14 +232,22 @@ fn wait_for_child(
     mut child: std::process::Child,
     program: &str,
     args: &[String],
+    cwd: &Path,
     log: &mut std::fs::File,
 ) -> Result<()> {
     let timeout = build_timeout_seconds();
     let started = std::time::Instant::now();
     loop {
-        if let Some(status) = child.try_wait()? {
+        if let Err(error) = crate::util::limits::ensure_free_space(cwd) {
+            let _ = stop_tree(&mut child);
+            writeln!(log, "{error}")?;
+            return Err(error);
+        }
+        if matches!(child_state(&child), ChildState::Exited | ChildState::Gone) {
+            // Stop the group before reaping the leader; its pid must not be
+            // reused by another process.
+            let status = stop_tree(&mut child)?;
             if !status.success() {
-                stop_tree(&mut child);
                 bail!(
                     "command failed ({}): {} {}",
                     status,
@@ -239,7 +258,7 @@ fn wait_for_child(
             return Ok(());
         }
         if started.elapsed().as_secs() > timeout {
-            stop_tree(&mut child);
+            let _ = stop_tree(&mut child);
             writeln!(
                 log,
                 "timed out after {timeout}s: {program} {}",
@@ -288,28 +307,70 @@ where
     })
 }
 
-/// Asks the process group to stop, then kills whatever is still there. The group
-/// id is the child's pid, which `pre_exec` sets before exec.
-fn stop_tree(child: &mut std::process::Child) {
+/// State of a direct child, read without reaping it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildState {
+    Running,
+    Exited,
+    Gone,
+}
+
+fn child_state(child: &std::process::Child) -> ChildState {
+    let stat = match std::fs::read_to_string(format!("/proc/{}/stat", child.id())) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ChildState::Gone,
+        Err(_) => return ChildState::Running,
+    };
+    let Some(after) = stat.rfind(") ").map(|end| &stat[end + 2..]) else {
+        return ChildState::Running;
+    };
+    match after.chars().next() {
+        Some('Z') | Some('X') => ChildState::Exited,
+        _ => ChildState::Running,
+    }
+}
+
+/// Stops the child's process group and then reaps the leader.
+///
+/// The leader remains un-reaped until the final group signal.
+fn stop_tree(child: &mut std::process::Child) -> Result<std::process::ExitStatus> {
     let pid = child.id() as i32;
-    // Safety: the group id is the child's pid, set up before exec.
-    unsafe {
-        libc::kill(-pid, libc::SIGTERM);
-    }
-    let grace = std::time::Instant::now();
-    while grace.elapsed().as_secs() < 10 {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            break;
+    match child_state(child) {
+        ChildState::Gone => {
+            return child
+                .wait()
+                .context("the child was already reaped before cleanup");
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        ChildState::Exited => {}
+        ChildState::Running => {
+            // Safety: the group id is the child's pid, set up before exec.
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
+            let grace = std::time::Instant::now();
+            while grace.elapsed().as_secs() < 10 {
+                match child_state(child) {
+                    ChildState::Exited => break,
+                    ChildState::Running => {}
+                    ChildState::Gone => {
+                        return child
+                            .wait()
+                            .context("the child was already reaped before cleanup");
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
     }
-    // Safety: the group outlives its leader, so this runs even when the leader
-    // exited on the TERM above: what is left in the group is stopped here.
+    // The leader is a zombie here. Killing the group before reaping it makes
+    // pid reuse impossible; if the group is already empty this is ESRCH.
+    // Safety: the group id is the child's pid, set up before exec.
     unsafe {
         libc::kill(-pid, libc::SIGKILL);
     }
+    // The leader may not have joined its process group yet.
     let _ = child.kill();
-    let _ = child.wait();
+    child.wait().context("reaping a stopped child")
 }
 
 /// Runs a program as an unprivileged user and captures its output, for steps
@@ -370,14 +431,11 @@ pub fn capture_unprivileged(
     let timeout = build_timeout_seconds();
     let started = std::time::Instant::now();
     let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .with_context(|| format!("waiting for {program}"))?
-        {
-            break status;
+        if matches!(child_state(&child), ChildState::Exited | ChildState::Gone) {
+            break stop_tree(&mut child)?;
         }
         if started.elapsed().as_secs() > timeout {
-            stop_tree(&mut child);
+            let _ = stop_tree(&mut child);
             bail!("{program} did not finish within {timeout}s");
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -426,7 +484,7 @@ fn rewrite_workspace(text: &str, workspace: &str) -> String {
         rewritten.push_str(&text[cursor..end]);
         if at_left_boundary(bytes, start) && at_right_boundary(bytes, end) {
             rewritten.truncate(rewritten.len() - workspace.len());
-            rewritten.push_str("/build");
+            rewritten.push_str(BUILD_ROOT);
         }
         cursor = end;
     }

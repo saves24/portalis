@@ -2,10 +2,15 @@
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 
+use crate::util::sandbox::BUILD_ROOT;
+
 /// Walks a finished tree and refuses a symlink whose target leaves it. An
 /// absolute target is refused unless `allow_absolute` is set.
 pub(crate) fn validate_tree_links(root: &Path, allow_absolute: bool) -> Result<()> {
-    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .follow_root_links(false)
+    {
         let entry = entry?;
         if !entry.file_type().is_symlink() {
             continue;
@@ -39,16 +44,20 @@ fn parts_of(path: &Path) -> Result<Vec<Part>> {
     Ok(parts)
 }
 
-/// Rewrites an absolute symlink target into the relative equivalent when the
-/// target belongs to this tree. A target in the live root keeps its absolute
-/// form. A target in neither place is refused.
+/// Rewrites an absolute symlink target into the relative equivalent when it
+/// resolves inside this tree. A target outside the tree is kept as written and
+/// policy validation decides whether it is allowed.
 #[cfg(test)]
 pub(crate) fn close_absolute_links(root: &Path) -> Result<()> {
     close_absolute_links_at(root, Path::new("/"))
 }
 
 pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result<()> {
-    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+    let stage_root = format!("{BUILD_ROOT}/stage");
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .follow_root_links(false)
+    {
         let entry = entry?;
         if !entry.file_type().is_symlink() {
             continue;
@@ -60,7 +69,7 @@ pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result
         }
         let rest = if let Ok(relative) = target.strip_prefix(root) {
             relative.to_path_buf()
-        } else if let Ok(relative) = target.strip_prefix("/build/stage") {
+        } else if let Ok(relative) = target.strip_prefix(stage_root.as_str()) {
             relative.to_path_buf()
         } else {
             match target.strip_prefix("/") {

@@ -4,20 +4,140 @@ use crate::db::Db;
 use crate::elf::{record_needs, record_sonames};
 use crate::paths::Paths;
 use crate::proc::live_paths_in_use;
-use anyhow::{bail, Context, Result};
-use std::fs;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use anyhow::{bail, Result};
+use std::path::{Path, PathBuf};
+
+/// Store names referenced by symlinks anywhere below the live root.
+pub(crate) fn linked_store_names(paths: &Paths) -> Result<std::collections::HashSet<String>> {
+    fn lexical(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::RootDir => out.push("/"),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::Normal(name) => out.push(name),
+                std::path::Component::Prefix(_) => {}
+            }
+        }
+        out
+    }
+
+    fn skip_tree(entry: &walkdir::DirEntry) -> bool {
+        if entry.depth() != 1 {
+            return true;
+        }
+        !matches!(
+            entry.file_name().to_str(),
+            Some("proc") | Some("sys") | Some("dev")
+        )
+    }
+
+    let root = paths.target_root();
+    let store = paths.store();
+    let store = std::fs::canonicalize(&store).unwrap_or(store);
+    let mut names = std::collections::HashSet::new();
+    for entry in walkdir::WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(skip_tree)
+    {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                let denied = error
+                    .io_error()
+                    .map(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+                    .unwrap_or(false);
+                if denied {
+                    continue;
+                }
+                return Err(error.into());
+            }
+        };
+        if !entry.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let target = if target.is_absolute() {
+            target
+        } else {
+            entry.path().parent().unwrap_or(Path::new("")).join(target)
+        };
+        let target = std::fs::canonicalize(&target).unwrap_or_else(|_| lexical(&target));
+        let Ok(rest) = target.strip_prefix(&store) else {
+            continue;
+        };
+        let Some(name) = rest.components().next() else {
+            continue;
+        };
+        let name = name.as_os_str();
+        if !name.is_empty() {
+            names.insert(name.to_string_lossy().to_string());
+        }
+    }
+    Ok(names)
+}
+
+pub(crate) fn store_name_under(store_root: &Path, entry: &str) -> Option<String> {
+    let rest = Path::new(entry).strip_prefix(store_root).ok()?;
+    rest.components()
+        .next()
+        .map(|component| component.as_os_str().to_string_lossy().to_string())
+}
+
+fn push_store_name(used: &mut std::collections::HashSet<String>, store_path: &str) {
+    if let Some(name) = Path::new(store_path).file_name() {
+        used.insert(name.to_string_lossy().to_string());
+    }
+}
+
+fn push_runpath_stores(
+    used: &mut std::collections::HashSet<String>,
+    store_root: &Path,
+    rpath: &[String],
+) {
+    for entry in rpath {
+        if let Some(name) = store_name_under(store_root, entry) {
+            used.insert(name);
+        }
+    }
+}
+
+/// Store directories that something still refers to, plus unreadable manifests.
+pub(crate) fn referenced_stores(
+    paths: &Paths,
+    db: &Db,
+) -> Result<(std::collections::HashSet<String>, usize)> {
+    let mut used = std::collections::HashSet::new();
+    let store_root = paths.store();
+    for package in db.packages()?.into_iter().chain(db.pending_packages()?) {
+        push_store_name(&mut used, &package.store_path);
+        push_runpath_stores(&mut used, &store_root, &package.rpath);
+    }
+    used.extend(linked_store_names(paths)?);
+    let (generations, unreadable) = db.generation_entries()?;
+    for (store_path, rpath) in generations {
+        push_store_name(&mut used, &store_path);
+        push_runpath_stores(&mut used, &store_root, &rpath);
+    }
+    Ok((used, unreadable))
+}
 
 mod activate;
 mod generations;
 mod hooks;
 mod journal;
 mod links;
+mod marker;
 mod operations;
 mod plan;
 mod preflight;
+mod recovery;
 mod remove;
 mod rollback;
 
@@ -25,156 +145,21 @@ mod rollback;
 mod tests;
 
 pub use activate::{activate_pending, activate_pending_named};
-pub use operations::recover_operations;
-pub(crate) use operations::OperationMarker;
+pub(crate) use marker::ActivationMarker;
 pub use plan::{install, InstallOptions};
+pub(crate) use recovery::recover_before_write;
+
+/// Ledger kinds a staged entry may carry.
+pub(crate) const KIND_CONFIG: &str = "config";
+pub(crate) const KIND_SYMLINK: &str = "symlink";
 pub use remove::remove;
 pub use rollback::rollback;
 
-use generations::{generations_to_keep, protected_generations};
-use links::{move_file, relink_after_failed_remove, warn_missing_backup};
-
-/// Undoes activations a crash left half-applied; write commands call this.
-pub fn recover_interrupted(paths: &Paths, db: &crate::db::Db) -> Result<usize> {
-    clear_stale_build_dirs(paths);
-    journal::replay(paths, &paths.target_root(), Some(db))
-}
-
-/// Removes build workspaces left by a command that was killed.
-/// The state lock is held.
-fn clear_stale_build_dirs(paths: &Paths) {
-    let Ok(entries) = fs::read_dir(paths.state_dir()) else {
-        return;
-    };
-    let mut stale: Vec<PathBuf> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.starts_with("build-") && entry.path().is_dir() {
-            stale.push(entry.path());
-        }
-    }
-    kill_builders_in(&stale);
-    for dir in stale {
-        let _ = fs::remove_dir_all(dir);
-    }
-}
-
-/// Kills processes whose working directory or executable sits in a workspace
-/// that the next command is about to remove.
-fn kill_builders_in(workspaces: &[PathBuf]) {
-    if workspaces.is_empty() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|text| text.parse::<i32>().ok()) else {
-            continue;
-        };
-        if pid == std::process::id() as i32 {
-            continue;
-        }
-        let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok();
-        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok();
-        let inside = cwd.iter().chain(exe.iter()).any(|path| {
-            workspaces
-                .iter()
-                .any(|workspace| path.starts_with(workspace))
-        });
-        if inside {
-            // Safety: the pid names a process working inside a workspace owned
-            // by this manager, and the call only sends a signal.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-        }
-    }
-}
+use generations::prune_after_write;
+use links::{relink_after_failed_remove, warn_missing_backup};
 
 /// What stood at a live path before this attempt replaced it.
 pub(crate) use journal::Previous;
-
-/// Records that an activation is in progress, and clears that record when it
-/// ends, including when it ends by returning early.
-struct ActivationMarker {
-    path: Option<PathBuf>,
-}
-
-impl ActivationMarker {
-    fn start(paths: &Paths, name: &str, version: &str) -> Result<Self> {
-        let path = paths.state_dir().join("activating");
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        file.write_all(format!("{name} {version}\n").as_bytes())?;
-        file.sync_all()?;
-        crate::util::sync_dir(&paths.state_dir())?;
-        Ok(Self { path: Some(path) })
-    }
-
-    /// Drops the record once the activation has committed.
-    fn finish(mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-impl Drop for ActivationMarker {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-/// Drops the activation records and the operation marker that a write command
-/// refuses to run past, naming each one it removes.
-pub fn discard_recovery(paths: &Paths) -> Result<usize> {
-    let mut dropped = 0usize;
-    let dir = paths.state_dir();
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries {
-            let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            let journal = (name.starts_with("activation-journal-")
-                || name.starts_with("operation-journal-"))
-                && name.ends_with(".jsonl")
-                || (name.starts_with("rollback-adopted-") && name.ends_with(".json"));
-            if !journal {
-                continue;
-            }
-            if fs::remove_file(entry.path()).is_ok() {
-                say!("dropped  {}", entry.path().display());
-                dropped += 1;
-            }
-        }
-    }
-    for name in ["operation", "activating"] {
-        let marker = dir.join(name);
-        if fs::remove_file(&marker).is_ok() {
-            say!("dropped  {}", marker.display());
-            dropped += 1;
-        }
-    }
-    if dropped == 0 {
-        say!("nothing  to discard");
-    } else {
-        say!("note     the paths the dropped records named are no longer rolled back;");
-        say!("         reinstall the affected packages if the tree looks wrong");
-    }
-    Ok(dropped)
-}
 
 /// Rebuilds the derived edge tables that the query views read.
 pub fn reindex(db: &Db, paths: &Paths) -> Result<()> {
@@ -218,7 +203,7 @@ fn sync_depends_locked(db: &Db, paths: &Paths) -> Result<()> {
         };
         match recipe {
             Some(recipe) => db.set_depends(&pkg.name, &recipe.package.depends)?,
-            // A package with no recipe and no recorded edges keeps nothing.
+            // Keeps recorded edges when the recipe is unreadable but present.
             None if path.exists() || stale.contains(&pkg.name) => kept.push(pkg.name.clone()),
             None => {}
         }
@@ -251,13 +236,12 @@ pub fn drop_staged(name: &str, db: &Db) -> Result<()> {
     Ok(())
 }
 
-/// True when no replaced file is mapped or executed.
+/// True when activation must be deferred.
 pub fn activation_blocked(paths: &Paths, files: &[crate::recipe::ManifestFile]) -> Result<bool> {
-    if files.iter().any(|file| {
-        file.path.starts_with("/boot/")
-            || file.path.starts_with("/lib/modules/")
-            || file.path.starts_with("/usr/lib/modules/")
-    }) {
+    if files
+        .iter()
+        .any(|file| crate::proc::is_boot_path(&file.path))
+    {
         return Ok(true);
     }
     let in_use = match live_paths_in_use(paths) {

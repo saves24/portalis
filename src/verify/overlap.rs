@@ -247,12 +247,11 @@ pub(crate) fn overlap_report(
     Ok(())
 }
 
-/// Checks that the manifest on record is the one this package was signed with.
 /// Problems no package-level check covers: an activation that never finished,
 /// and records whose owner is gone.
 pub(super) fn leftover_problems(db: &Db, paths: &Paths) -> Result<Vec<String>> {
     let mut found = Vec::new();
-    let marker = paths.state_dir().join("activating");
+    let marker = paths.state_dir().join(crate::paths::ACTIVATING_MARKER);
     match fs::read_to_string(&marker) {
         Ok(staged) => found.push(format!(
             "INCOMPLETE {} never finished activating; reinstall it",

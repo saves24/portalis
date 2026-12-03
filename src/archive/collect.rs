@@ -39,10 +39,26 @@ pub(crate) fn collect_files(root: &Path) -> Result<Vec<ManifestFile>> {
     let mut files = Vec::new();
     let mut hashes: std::collections::HashMap<(u64, u64), String> =
         std::collections::HashMap::new();
-    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .follow_root_links(false)
+    {
         let entry = entry?;
         let rel = entry.path().strip_prefix(root)?.to_path_buf();
         let base = entry.file_name().to_string_lossy().to_string();
+        // Rejects non-regular entries before the path filters.
+        let kind = entry.file_type();
+        if !kind.is_file() && !kind.is_dir() && !kind.is_symlink() {
+            bail!(
+                "unsupported file type in build tree: {} (only regular files, directories and symlinks are packaged)",
+                entry.path().display()
+            );
+        }
+        // A crashed store writer can leave its private marker temporary
+        // behind; it is bookkeeping, not package content.
+        if rel.components().count() == 1 && base.starts_with(".portalis-marker-") {
+            continue;
+        }
         // Skips archive metadata names at the tree root.
         if rel.components().count() == 1
             && matches!(
@@ -52,8 +68,8 @@ pub(crate) fn collect_files(root: &Path) -> Result<Vec<ManifestFile>> {
         {
             continue;
         }
-        // the marker belongs to the store: a package that ships this name, as a
-        // file or as a link, is refused
+        // The marker belongs to the store. A valid marker file is accepted and
+        // skipped; a link or malformed marker is refused.
         if base == STORE_MARKER {
             let ours = std::fs::symlink_metadata(entry.path())
                 .map(|meta| meta.file_type().is_file() && meta.len() <= 64 * 1024)
@@ -124,11 +140,6 @@ pub(crate) fn collect_files(root: &Path) -> Result<Vec<ManifestFile>> {
                 mode,
                 link: None,
             });
-        } else {
-            bail!(
-                "unsupported file type in build tree: {} (only regular files, directories and symlinks are packaged)",
-                entry.path().display()
-            );
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -138,7 +149,10 @@ pub(crate) fn collect_files(root: &Path) -> Result<Vec<ManifestFile>> {
 /// Records every directory below `root` with its permission bits.
 pub(crate) fn collect_dirs(root: &Path) -> Result<Vec<ManifestDir>> {
     let mut dirs = Vec::new();
-    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .follow_root_links(false)
+    {
         let entry = entry?;
         if !entry.file_type().is_dir() {
             continue;

@@ -432,3 +432,95 @@ fn a_retargeted_store_symlink_fails_verification() {
         "the report did not name the store content:\n{text}"
     );
 }
+
+#[test]
+fn doctor_reports_without_changing_the_sandbox() {
+    if !require_root() {
+        return;
+    }
+    let sb = Sandbox::new();
+    let out = sb.run(&["doctor"]);
+    assert!(
+        out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("Portalis Doctor"),
+        "unexpected output:\n{text}"
+    );
+    assert!(
+        text.contains("Result:"),
+        "doctor printed no summary:\n{text}"
+    );
+}
+
+#[test]
+fn a_fresh_check_does_not_require_a_recipe_directory() {
+    if !require_root() {
+        return;
+    }
+    let sb = Sandbox::new();
+    fs::remove_dir_all(sb.root.join("etc/portalis/packages")).expect("remove recipe directory");
+    let out = sb.ok(&["--check"]);
+    assert!(
+        out.contains("0 recipe(s) valid, 0 invalid"),
+        "a fresh check did not report an empty recipe set:\n{out}"
+    );
+}
+
+#[test]
+fn doctor_reports_a_relative_store_symlink_as_clean() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = fixture(
+        &sb,
+        "relative-link",
+        "1.0",
+        "/usr",
+        "mkdir -p $DESTDIR$PREFIX/lib && cp payload.txt $DESTDIR$PREFIX/lib/real && ln -s real $DESTDIR$PREFIX/lib/alias",
+    );
+    sb.ok(&["install", archive.to_str().unwrap()]);
+    let out = sb.run(&["doctor"]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "doctor failed on a relative link:\n{text}"
+    );
+    assert!(
+        text.contains("live links") && text.contains("clean"),
+        "doctor did not report the relative link as clean:\n{text}"
+    );
+}
+
+#[test]
+fn doctor_fails_on_an_unknown_configuration_key() {
+    if !require_root() {
+        return;
+    }
+    let sb = Sandbox::new();
+    fs::write(
+        sb.root.join("etc/portalis/config.port"),
+        "unknown.key = 1\n",
+    )
+    .expect("config");
+    let out = sb.run(&["doctor"]);
+    assert!(!out.status.success(), "doctor accepted an unknown key");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("unknown configuration key"),
+        "doctor did not name the invalid key:\n{text}"
+    );
+}

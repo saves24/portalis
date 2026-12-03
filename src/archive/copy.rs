@@ -13,7 +13,10 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     let mut hardlinks: std::collections::HashMap<(u64, u64), std::path::PathBuf> =
         std::collections::HashMap::new();
     ensure_dir_nofollow(to)?;
-    for entry in walkdir::WalkDir::new(from).follow_links(false) {
+    for entry in walkdir::WalkDir::new(from)
+        .follow_links(false)
+        .follow_root_links(false)
+    {
         let entry = entry?;
         let rel = entry.path().strip_prefix(from)?;
         let target = to.join(rel);
@@ -42,6 +45,12 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
             std::os::unix::fs::lchown(&target, Some(source.uid()), Some(source.gid()))
                 .with_context(|| format!("setting the owner of {}", target.display()))?;
         } else {
+            if !entry.file_type().is_file() {
+                bail!(
+                    "unsupported file type in archive: {} (only regular files, directories and symlinks are copied)",
+                    entry.path().display()
+                );
+            }
             let meta = entry.metadata()?;
             let key = (meta.dev(), meta.ino());
             if let Some(existing) = hardlinks.get(&key) {
@@ -106,6 +115,11 @@ fn ensure_dir_nofollow(path: &Path) -> Result<()> {
 fn copy_file_nofollow(source: &Path, target: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+    let source_meta =
+        fs::symlink_metadata(source).with_context(|| format!("reading {}", source.display()))?;
+    if !source_meta.file_type().is_file() {
+        bail!("refusing to copy non-regular file {}", source.display());
+    }
     if let Some(parent) = target.parent() {
         ensure_dir_nofollow(parent)?;
     }
@@ -123,14 +137,12 @@ fn copy_file_nofollow(source: &Path, target: &Path) -> Result<()> {
     let sequence = COPY_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temporary =
         target.with_file_name(format!(".portalis-copy-{}-{sequence}", std::process::id()));
-    let mut input =
-        fs::File::open(source).with_context(|| format!("opening {}", source.display()))?;
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .with_context(|| format!("creating {}", temporary.display()))?;
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(source)
+        .with_context(|| format!("opening {}", source.display()))?;
+    let mut output = super::create_private(&temporary)?;
     let result = (|| -> Result<()> {
         std::io::copy(&mut input, &mut output)?;
         output.sync_all()?;

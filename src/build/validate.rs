@@ -46,7 +46,7 @@ pub(super) fn validate_read(recipe: &Recipe) -> Result<()> {
     for path in &recipe.build.read {
         let probe = Path::new(path);
         if !probe.exists() {
-            continue;
+            bail!("build.read path does not exist: {path}");
         }
         let canonical = fs::canonicalize(probe)?;
         if canonical != probe {

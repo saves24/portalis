@@ -2,6 +2,9 @@
 
 use crate::db::Db;
 use anyhow::Result;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -43,7 +46,7 @@ pub(crate) struct ElfInfo {
 }
 
 /// A binary above this size is not read.
-const ELF_READ_LIMIT: u64 = 64 * 1024 * 1024;
+const ELF_READ_LIMIT: u64 = 512 * 1024 * 1024;
 
 pub(crate) fn elf_info(path: &Path) -> Option<ElfInfo> {
     // A file above the size ceiling is left unread and answers "unknown".
@@ -51,12 +54,52 @@ pub(crate) fn elf_info(path: &Path) -> Option<ElfInfo> {
     if !metadata.file_type().is_file() {
         return None;
     }
-    let size = metadata.len();
-    if size > ELF_READ_LIMIT {
+    let file = std::fs::File::open(path).ok()?;
+    let file_metadata = file.metadata().ok()?;
+    if !file_metadata.file_type().is_file() {
         return None;
     }
-    let data = std::fs::read(path).ok()?;
-    let elf = goblin::elf::Elf::parse(&data).ok()?;
+    let size = file_metadata.len();
+    if size == 0 || size > ELF_READ_LIMIT || size > usize::MAX as u64 {
+        return None;
+    }
+    if !root_owned_without_group_write(&file_metadata) {
+        let mut data = Vec::new();
+        let mut reader = &file;
+        reader.read_to_end(&mut data).ok()?;
+        return parse_elf(&data);
+    }
+    // Read-only private mapping; unmapped before return.
+    // Safety: the mapping is read-only, private, and unmapped before return.
+    let data = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size as usize,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if data == libc::MAP_FAILED {
+        return None;
+    }
+    // Safety: data is the live mapping created above, with exactly size bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
+    let info = parse_elf(bytes);
+    // Safety: the mapping was created above and is no longer referenced.
+    unsafe {
+        libc::munmap(data, size as usize);
+    }
+    info
+}
+
+fn root_owned_without_group_write(metadata: &std::fs::Metadata) -> bool {
+    metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+}
+
+fn parse_elf(bytes: &[u8]) -> Option<ElfInfo> {
+    let elf = goblin::elf::Elf::parse(bytes).ok()?;
     let needed = elf.libraries.iter().map(|name| name.to_string()).collect();
     let mut runpath = None;
     let mut soname = None;
@@ -163,7 +206,9 @@ pub(crate) fn host_library_dirs() -> Vec<PathBuf> {
 
 pub(crate) fn runpath_is_isolated(store: &Path, entry: &str, host_dirs: &[PathBuf]) -> bool {
     if entry.starts_with('$') {
-        return !entry.split('/').any(|part| part == "..");
+        // Accepts only `$ORIGIN` without parent components.
+        return (entry == "$ORIGIN" || entry.starts_with("$ORIGIN/"))
+            && !entry.split('/').any(|part| part == "..");
     }
     let entry = Path::new(entry);
     if !entry.is_absolute()
@@ -176,10 +221,16 @@ pub(crate) fn runpath_is_isolated(store: &Path, entry: &str, host_dirs: &[PathBu
     if entry.starts_with(store) {
         return true;
     }
+    // Rejects host library directories and shared writable directories.
     if host_dirs.is_empty() {
         return false;
     }
-    !host_dirs.iter().any(|dir| entry.starts_with(dir))
+    if host_dirs.iter().any(|dir| entry.starts_with(dir)) {
+        return false;
+    }
+    !["/tmp", "/var/tmp", "/dev/shm", "/run"]
+        .iter()
+        .any(|dir| entry.starts_with(dir))
 }
 
 pub(crate) fn store_path_for(store: &Path, absolute: &str) -> PathBuf {

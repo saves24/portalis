@@ -1,8 +1,10 @@
 //! Feeding the stream through a decompressor, with a deadline and a size
 //! ceiling; and copying bounded ranges out of it.
 use anyhow::{bail, Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
+
+use crate::util::create_private;
 
 /// Reads a stream to its end, refusing more than `limit` bytes.
 pub(super) fn drain_tail(stream: &mut impl std::io::Read, limit: u64) -> std::io::Result<u64> {
@@ -30,7 +32,7 @@ pub(super) fn drain_tail(stream: &mut impl std::io::Read, limit: u64) -> std::io
 }
 
 /// Detects the compression of an archive by its first bytes.
-pub(super) fn decompressor(magic: &[u8]) -> Option<&'static str> {
+pub(crate) fn decompressor(magic: &[u8]) -> Option<&'static str> {
     if magic.starts_with(&[0x1f, 0x8b]) {
         return Some("gzip");
     }
@@ -40,23 +42,14 @@ pub(super) fn decompressor(magic: &[u8]) -> Option<&'static str> {
     if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         return Some("zstd");
     }
-    if magic.starts_with(b"BZh") {
+    if magic.starts_with(b"BZh")
+        && magic
+            .get(3)
+            .is_some_and(|level| matches!(*level, b'1'..=b'9'))
+    {
         return Some("bzip2");
     }
     None
-}
-
-/// Reads one member out of a possibly compressed archive.
-pub(crate) fn read_member(
-    source: &mut std::fs::File,
-    want: &str,
-    creds: Option<(u32, u32)>,
-) -> Result<Option<Vec<u8>>> {
-    through_decompressor(source, creds, |reader| {
-        // `&mut dyn Read` is itself a reader, which is what the tar reader wants
-        let mut reader = reader;
-        crate::tar::read_member(&mut reader, want)
-    })
 }
 
 /// Starts the decompressor as `creds`, with the build ceilings in place.
@@ -236,40 +229,6 @@ fn free_bytes(path: &Path) -> Option<u64> {
         return None;
     }
     Some(stat.f_bavail as u64 * stat.f_frsize as u64)
-}
-
-/// Creates a directory under the temporary directory that only this user can
-/// enter.
-pub(crate) fn private_dir() -> Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt as _;
-
-    let base = std::env::temp_dir();
-    for attempt in 0..64u32 {
-        let path = base.join(format!("portalis-{}-{attempt}", std::process::id()));
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        match builder.create(&path) {
-            Ok(()) => return Ok(path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("creating {}", path.display()));
-            }
-        }
-    }
-    bail!("no free temporary directory name under {}", base.display())
-}
-
-/// Creates a file that did not exist before, readable and writable by its owner
-/// only.
-pub(crate) fn create_private(path: &Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))
 }
 
 /// Copies `stream` into `out`, refusing more than `limit` bytes or a run longer

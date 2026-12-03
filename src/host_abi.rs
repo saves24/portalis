@@ -36,6 +36,16 @@ pub fn fingerprint() -> Result<String> {
         ("cc", "cc", &["--version"][..]),
         ("cxx", "c++", &["--version"][..]),
         ("rustc", "rustc", &["--version"][..]),
+        ("cargo", "cargo", &["--version"][..]),
+        ("make", "make", &["--version"][..]),
+        ("ld", "ld", &["--version"][..]),
+        ("ar", "ar", &["--version"][..]),
+        ("pkg-config", "pkg-config", &["--version"][..]),
+        ("autoconf", "autoconf", &["--version"][..]),
+        ("automake", "automake", &["--version"][..]),
+        ("meson", "meson", &["--version"][..]),
+        ("ninja", "ninja", &["--version"][..]),
+        ("cmake", "cmake", &["--version"][..]),
     ] {
         hasher.update(name.as_bytes());
         hasher.update(b"\0");

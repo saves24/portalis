@@ -3,6 +3,7 @@
 use anyhow::{bail, Result};
 use std::io::Read;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use super::parse::{max_unpacked_bytes, MAX_MEMBERS, MAX_PATH_COMPONENTS};
@@ -15,12 +16,11 @@ pub fn extract<R: Read>(reader: &mut R, root: &Path) -> Result<usize> {
     extract_with_times(reader, root, true)
 }
 
-pub fn extract_without_times<R: Read>(reader: &mut R, root: &Path) -> Result<usize> {
-    extract_with_times(reader, root, false)
-}
-
 fn extract_with_times<R: Read>(reader: &mut R, root: &Path, preserve_times: bool) -> Result<usize> {
-    let root_file = std::fs::File::open(root)?;
+    let root_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)?;
     let root_fd = root_file.as_raw_fd();
     let mut cursor = Cursor::new(reader);
     let mut created = 0usize;

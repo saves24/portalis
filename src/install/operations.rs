@@ -1,204 +1,113 @@
-//! The marker a command that rewrites the live tree leaves behind, and the
+//! The record a command that rewrites the live tree leaves behind, and the
 //! repair a later write command runs from it.
 use anyhow::{Context, Result};
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
 
 use crate::db::Db;
 use crate::paths::Paths;
 
-/// Marks a command that rewrites the live tree, for the repair a later write
-/// command runs.
-pub(crate) struct OperationMarker {
-    path: Option<PathBuf>,
-    keep: bool,
-}
-
-impl OperationMarker {
-    pub(crate) fn start(paths: &Paths, label: &str) -> Result<Self> {
-        let path = paths.state_dir().join("operation");
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)?;
-        file.write_all(format!("{label}\n").as_bytes())?;
-        file.sync_all()?;
-        crate::util::sync_dir(&paths.state_dir())?;
-        Ok(Self {
-            path: Some(path),
-            keep: false,
-        })
-    }
-
-    /// Removes the marker: the tree and the records are in step.
-    pub(crate) fn finish(mut self) {
-        self.clear();
-    }
-
-    /// Leaves the marker for the next write command to repair from.
-    pub(crate) fn keep(mut self) {
-        self.keep = true;
-    }
-
-    fn clear(&mut self) {
-        if let Some(path) = self.path.take() {
-            if fs::remove_file(&path).is_ok() {
-                if let Some(dir) = path.parent() {
-                    let _ = crate::util::sync_dir(dir);
-                }
-            }
-        }
-    }
-}
-
-impl Drop for OperationMarker {
-    fn drop(&mut self) {
-        let _ = &self.keep;
-    }
-}
+use super::journal::{operation_label, Entry, JournalFile, OPERATION_PREFIX, STORE, TARGET};
 
 /// The moves a command that rewrites the tree is about to make, written before
 /// they happen. A crash leaves it behind for the next write command.
 pub(super) struct OperationJournal {
-    file: fs::File,
-    path: PathBuf,
-    left: bool,
+    file: JournalFile,
 }
 
 impl OperationJournal {
-    pub(super) fn begin(paths: &Paths, label: &str) -> Result<Self> {
+    pub(super) fn begin(paths: &Paths, label: &str, stores: &[String]) -> Result<Self> {
         let name: String = label
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
         let path = paths
             .state_dir()
-            .join(format!("operation-journal-{name}.jsonl"));
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)?;
-        file.write_all(format!("# operation {label}\n").as_bytes())?;
-        file.sync_all()?;
-        crate::util::sync_dir(&paths.state_dir())?;
-        Ok(Self {
-            file,
-            path,
-            left: false,
-        })
+            .join(format!("{OPERATION_PREFIX}{name}.jsonl"));
+        let lines: Vec<String> = stores
+            .iter()
+            .map(|store| format!("{STORE}{store}"))
+            .collect();
+        let file = JournalFile::create(path, &format!("operation {label}"), &lines)?;
+        Ok(Self { file })
     }
 
     /// Records the database state a rollback is moving to, before the tree is
     /// rewritten.
     pub(super) fn target(&mut self, digest: &str) -> Result<()> {
-        writeln!(self.file, "# target {digest}")?;
-        self.file.sync_all()?;
-        Ok(())
+        self.file.write_line(&format!("{TARGET}{digest}"))?;
+        self.file.sync()
     }
 
     /// Records one path and what it held, then makes the record durable.
-    pub(super) fn record(&mut self, entry: &super::journal::Entry) -> Result<()> {
-        serde_json::to_writer(&mut self.file, entry)?;
-        self.file.write_all(b"\n")?;
-        self.file.sync_all()?;
-        Ok(())
+    pub(super) fn record(&mut self, entry: &Entry) -> Result<()> {
+        self.file.write_entry(entry)?;
+        self.file.sync()
     }
 
     /// Marks the operation as finished; the record goes.
     pub(super) fn commit(mut self) -> Result<()> {
-        if let Err(error) = self.file.write_all(b"commit\n") {
-            self.left = true;
-            return Err(error.into());
-        }
-        if let Err(error) = self.file.sync_all() {
-            self.left = true;
-            return Err(error.into());
-        }
-        match fs::remove_file(&self.path) {
-            Ok(()) => {
-                if let Some(dir) = self.path.parent() {
-                    let _ = crate::util::sync_dir(dir);
-                }
-            }
-            Err(error) => eprintln!(
+        self.file.commit()?;
+        if let Err(error) = self.file.remove() {
+            eprintln!(
                 "warning: the committed operation record {} was kept: {error}",
-                self.path.display()
-            ),
+                self.file.path().display()
+            );
         }
         Ok(())
     }
 
     /// Leaves the record for the next write command to replay.
-    pub(super) fn keep(mut self) {
-        self.left = true;
-    }
-}
-
-impl Drop for OperationJournal {
-    fn drop(&mut self) {
-        let _ = &self.left;
-    }
+    pub(super) fn keep(self) {}
 }
 
 /// Rebuilds the live links after a command that rewrites the tree was killed.
-pub fn recover_operations(db: &Db, paths: &Paths) -> Result<bool> {
-    let marker = paths.state_dir().join("operation");
-    if let Ok(meta) = fs::symlink_metadata(&marker) {
-        use std::os::unix::fs::MetadataExt;
-        if !meta.file_type().is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-            anyhow::bail!(
-                "operation marker is not a root-owned regular file: {}",
-                marker.display()
-            );
+pub(super) fn recover_operations(db: &Db, paths: &Paths) -> Result<bool> {
+    let state = paths.state_dir();
+    let legacy_marker = state.join(crate::paths::OPERATION_MARKER);
+    let legacy_exists = legacy_marker.exists();
+    let entries = match fs::read_dir(&state) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false);
         }
-    }
-    let label = match fs::read_to_string(&marker) {
-        Ok(label) => label,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(error).with_context(|| format!("reading {}", marker.display()));
-        }
+        Err(error) => return Err(error).with_context(|| format!("reading {}", state.display())),
     };
-    let label = label.trim().to_string();
-    match fs::read_dir(paths.state_dir()) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry =
-                    entry.with_context(|| format!("reading {}", paths.state_dir().display()))?;
-                let name = entry.file_name().to_string_lossy().to_string();
-                if !name.starts_with("operation-journal-") || !name.ends_with(".jsonl") {
-                    continue;
-                }
-                crate::install::journal::replay_record(
-                    &entry.path(),
-                    &paths.target_root(),
-                    Some(db),
-                )?;
-            }
+    let mut journals = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading {}", state.display()))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(OPERATION_PREFIX) || !name.ends_with(".jsonl") {
+            continue;
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("reading {}", paths.state_dir().display()));
-        }
+        let text = fs::read_to_string(entry.path())
+            .with_context(|| format!("reading {}", entry.path().display()))?;
+        journals.push((entry.path(), operation_label(&text).to_string()));
+    }
+    if journals.is_empty() && !legacy_exists {
+        return Ok(false);
+    }
+    let label = journals
+        .first()
+        .map(|(_, label)| label.clone())
+        .or_else(|| {
+            fs::read_to_string(&legacy_marker)
+                .ok()
+                .map(|text| text.trim().to_string())
+        })
+        .unwrap_or_else(|| "operation".to_string());
+    for (journal, _) in &journals {
+        crate::install::journal::replay_record(journal, &paths.target_root(), Some(db))?;
     }
     super::rollback::recover_adopted(db, paths)?;
     crate::links::repair_links(db, paths)?;
-    if let Err(error) = fs::remove_file(&marker) {
+    if let Err(error) = fs::remove_file(&legacy_marker) {
         if error.kind() != std::io::ErrorKind::NotFound {
             eprintln!(
                 "warning: the operation marker {} was not removed: {error}",
-                marker.display()
+                legacy_marker.display()
             );
         }
-    } else if let Some(dir) = marker.parent() {
+    } else if let Some(dir) = legacy_marker.parent() {
         let _ = crate::util::sync_dir(dir);
     }
     say!("repaired  the tree after an interrupted {label}");

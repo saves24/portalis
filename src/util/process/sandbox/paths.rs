@@ -3,6 +3,7 @@ use anyhow::{bail, Result};
 use std::io::Write;
 use std::path::Path;
 
+use super::super::BUILD_PATH;
 use crate::util::sandbox::{read_only_view, sandbox_enabled, SandboxPolicy};
 
 /// True when every directory from `/` to `path` is readable and executable by
@@ -38,6 +39,12 @@ fn host_read_paths() -> Vec<std::path::PathBuf> {
         "/dev/full",
         "/dev/tty",
         "/dev/fd",
+        "/proc/self",
+        "/proc/self/exe",
+        "/proc/self/fd",
+        "/proc/cpuinfo",
+        "/proc/meminfo",
+        "/proc/version",
     ] {
         if std::path::Path::new(path).exists() {
             paths.push(std::path::PathBuf::from(path));
@@ -51,9 +58,7 @@ fn toolchain_paths(program: &str) -> Vec<std::path::PathBuf> {
     if program.contains('/') {
         candidates.push(std::path::PathBuf::from(program));
     } else {
-        let search = std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-            .unwrap_or_default();
+        let search: Vec<_> = std::env::split_paths(&BUILD_PATH).collect();
         for directory in search {
             let candidate = directory.join(program);
             if candidate.exists() {
@@ -160,10 +165,16 @@ pub(crate) fn landlock_ruleset(
             _ => vec![cwd.to_path_buf()],
         };
         let readable = readable_paths(policy, cwd, program);
+        let allow_network = policy.map(|p| p.network).unwrap_or(false);
+        if !allow_network && crate::landlock::abi_version().unwrap_or(0) < 4 {
+            bail!(
+                "refusing an offline build: this kernel's Landlock ABI is older than 4 and cannot restrict network sockets"
+            );
+        }
         return Ok(Some(crate::landlock::Ruleset::for_build(
             &writable,
             &readable,
-            policy.map(|p| p.network).unwrap_or(false),
+            allow_network,
         )?));
     }
     if let Some(roots) = confine_writes {

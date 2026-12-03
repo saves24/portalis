@@ -8,7 +8,7 @@ use crate::recipe::Recipe;
 use crate::verify::{dependencies_resolve, is_preserved, report_dependency_health};
 use anyhow::{bail, Result};
 
-use super::generations::{generations_to_keep, protected_generations, write_anchor};
+use super::generations::{prune_after_write, write_anchor};
 
 pub struct InstallOptions {
     pub force: bool,
@@ -82,11 +82,11 @@ fn stage_manifest(
                 &recipe.package.name,
                 file,
                 &target.to_string_lossy(),
-                "config",
+                super::KIND_CONFIG,
             )?;
             configs += 1;
         } else if let Some(rel) = &file.link {
-            db.stage_file(&recipe.package.name, file, rel, "symlink")?;
+            db.stage_file(&recipe.package.name, file, rel, super::KIND_SYMLINK)?;
             links += 1;
         } else {
             db.stage_file(
@@ -117,7 +117,7 @@ pub fn install(
         "stage {} {}",
         recipe.package.name, recipe.package.version
     ))?;
-    write_anchor(paths, pre_id, &recipe.package.name, &outcome.manifest.files)?;
+    write_anchor(paths, pre_id)?;
     db.begin()?;
     let staged = (|| -> Result<(usize, usize)> {
         db.stage_package(
@@ -160,13 +160,5 @@ pub fn install(
 
 /// Trims the generation history and reports what was dropped.
 fn prune_generations(db: &Db, paths: &Paths) {
-    let keep = generations_to_keep(paths);
-    let protected = protected_generations(paths).unwrap_or_default();
-    match db.prune_generations(keep, &protected) {
-        Ok(removed) if removed > 0 => {
-            say!("pruned   {removed} old generation(s), keeping {keep}");
-        }
-        Ok(_) => {}
-        Err(error) => eprintln!("warning: old generations were not pruned: {error:#}"),
-    }
+    prune_after_write(db, paths);
 }

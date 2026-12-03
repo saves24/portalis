@@ -7,7 +7,6 @@ use clap::{Parser, Subcommand};
 #[command(
     name = crate::COMMAND_NAME,
     version,
-    long_version = crate::rootfs::LONG_VERSION,
     about = "Portalis package manager (offline, hash-locked)"
 )]
 pub(crate) struct Cli {
@@ -41,44 +40,26 @@ pub(crate) struct Cli {
     /// Drop the record that blocks write commands, after printing what it names
     #[arg(long)]
     pub(crate) discard_recovery: bool,
-    /// Select a named alcove for the package list and rollback
-    #[arg(long, value_name = "NAME")]
-    pub(crate) alcove: Option<String>,
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
-    /// Internal: run an alcove entry under Landlock when bwrap is unavailable
-    #[command(name = "__landlock-exec", hide = true)]
-    LandlockExec {
-        root: String,
-        package: String,
-        target: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
     /// Build and apply a package from an archive
     Install {
-        /// Archive path, an alcove name (with NAME), or "alcove" to create one
-        #[arg(value_name = "TARGET")]
+        /// Archive path
+        #[arg(value_name = "ARCHIVE")]
         target: String,
-        /// Alcove name when TARGET is "alcove"
-        #[arg(value_name = "NAME")]
-        archive: Option<String>,
-        /// Install an archive into the default alcove
+        /// Install an archive into an application container
         #[arg(long)]
-        work: bool,
+        container: bool,
     },
     /// Unlink a package, optionally deleting its store directory
     Remove {
-        /// Package name, or an alcove name when PACKAGE is given
-        #[arg(value_name = "NAME", required_unless_present = "alcove")]
-        name: Option<String>,
-        /// Package to remove from the alcove named by NAME
-        #[arg(value_name = "PACKAGE")]
-        package: Option<String>,
+        /// Package name
+        #[arg(value_name = "NAME")]
+        name: String,
         #[arg(long)]
         purge: bool,
         /// Drop a staged copy only; the installed version stays
@@ -87,12 +68,15 @@ pub(crate) enum Commands {
         /// Remove even when a file is in use, the store is busy, or another package depends on it
         #[arg(long)]
         force: bool,
-        /// Remove from the default alcove
+        /// Remove an application container
         #[arg(long)]
-        work: bool,
-        /// Remove the alcove itself, with its packages and entry points
-        #[arg(long, value_name = "ALCOVE")]
-        alcove: Option<String>,
+        container: bool,
+    },
+    /// List host packages, or application containers with --container
+    Ls {
+        /// List application containers
+        #[arg(long)]
+        container: bool,
     },
     /// Restore the package set recorded in a generation
     Rollback { id: i64 },
@@ -106,6 +90,129 @@ pub(crate) enum Commands {
         backups: bool,
         #[arg(long)]
         yes: bool,
+        /// Remove inactive application containers
+        #[arg(long)]
+        container: bool,
+    },
+    /// Point a bare command at a container selected by <software>@<id>
+    Switch {
+        #[arg(long)]
+        container: bool,
+        #[arg(value_name = "SELECTOR")]
+        selector: String,
+    },
+    /// Show host or container software for a name or selector
+    Which {
+        /// Query application containers
+        #[arg(long)]
+        container: bool,
+        #[arg(value_name = "SOFTWARE|SELECTOR")]
+        query: String,
+    },
+    /// Inspect or change application-container permissions
+    Permissions {
+        #[command(subcommand)]
+        action: PermissionAction,
+    },
+    /// Report database, store, link and sandbox health without changing anything
+    Doctor,
+    /// Generate package-local declarations from an archive or directory
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ConfigAction {
+    /// Generate declarations for one archive or every archive in a directory
+    Set {
+        #[arg(value_name = "ARCHIVE|DIRECTORY")]
+        path: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum PermissionAction {
+    /// List permissions for selectors, or every container with --all
+    List {
+        #[arg(long)]
+        all: bool,
+        #[arg(value_name = "SELECTOR")]
+        selectors: Vec<String>,
+    },
+    /// Enable or disable every leaf in a category
+    Category {
+        category: String,
+        #[arg(value_name = "on|off")]
+        state: String,
+        #[arg(value_name = "SELECTOR")]
+        selectors: Vec<String>,
+    },
+    /// Enable one leaf permission
+    Allow {
+        permission: String,
+        #[arg(value_name = "SELECTOR")]
+        selectors: Vec<String>,
+    },
+    /// Disable one leaf permission
+    Deny {
+        permission: String,
+        #[arg(value_name = "SELECTOR")]
+        selectors: Vec<String>,
+    },
+    /// Set every permission back to the default: denied
+    Reset {
+        #[arg(value_name = "SELECTOR")]
+        selectors: Vec<String>,
+    },
+    /// Grant read-only or read-write access to an existing path
+    Path {
+        #[arg(value_name = "read|rw")]
+        mode: String,
+        #[arg(value_name = "PATH")]
+        path: String,
+        #[arg(value_name = "SELECTOR")]
+        selectors: Vec<String>,
+    },
+    /// Remove a custom path grant
+    Unpath {
+        #[arg(value_name = "PATH")]
+        path: String,
+        #[arg(value_name = "SELECTOR")]
+        selectors: Vec<String>,
+    },
+    /// Expose an existing host path read-only below /host
+    #[command(name = "hostpath")]
+    HostPath {
+        #[arg(value_name = "PATH")]
+        path: String,
+        #[arg(value_name = "SELECTOR")]
+        selectors: Vec<String>,
+    },
+    /// Remove a host path view
+    #[command(name = "unhostpath")]
+    UnhostPath {
+        #[arg(value_name = "PATH")]
+        path: String,
+        #[arg(value_name = "SELECTOR")]
+        selectors: Vec<String>,
+    },
+    /// Grant one device node from /dev
+    Device {
+        #[arg(value_name = "rw")]
+        mode: String,
+        #[arg(value_name = "DEVICE")]
+        path: String,
+        #[arg(value_name = "SELECTOR")]
+        selectors: Vec<String>,
+    },
+    /// Remove one device-node grant
+    Undevice {
+        #[arg(value_name = "DEVICE")]
+        path: String,
+        #[arg(value_name = "SELECTOR")]
+        selectors: Vec<String>,
     },
 }
 

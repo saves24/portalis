@@ -6,6 +6,16 @@ pub use manifest::{BuildManifest, ManifestDir, ManifestFile};
 pub(crate) use types::{default_jobs, known_key, usable_group_name};
 pub use types::{Build, Check, FilesPolicy, Hooks, Install, PackageInfo, Patch, Recipe, Source};
 
+/// Characters a package name may carry through the filesystem and launcher.
+pub(crate) fn valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +93,26 @@ mod tests {
             .expect_err("a relative preserve path was accepted");
         assert!(
             format!("{error:#}").contains("files.preserve entries must be absolute"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn an_optional_path_must_be_relative() {
+        let text = format!(
+            "{BASE}\nfiles.optional = /opt/app/libshim.so\n",
+            BASE = BASE
+                .replace("{name}", "x")
+                .replace("{file}", "f.tar")
+                .replace("{sha}", &"a".repeat(64))
+                .replace("{prefix}", "/usr")
+        );
+        let error = Recipe::parse(&text)
+            .expect("recipe parses")
+            .validate()
+            .expect_err("an absolute optional path was accepted");
+        assert!(
+            format!("{error:#}").contains("files.optional entries must be relative"),
             "unexpected error: {error:#}"
         );
     }

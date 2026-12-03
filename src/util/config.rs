@@ -168,7 +168,7 @@ const CONFIG_KEYS: [&str; 12] = [
     "build.limit_file_mb",
     "build.limit_cpu_seconds",
     "build.limit_open_files",
-    "rootfs.cache",
+    "build.limit_processes",
 ];
 
 /// Reads a settings file; a missing file yields empty settings.

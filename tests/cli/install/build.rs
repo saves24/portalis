@@ -115,6 +115,44 @@ fn installs_a_package_into_the_sandbox() {
 }
 
 #[test]
+fn a_source_archive_becomes_an_application_container() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = fixture(
+        &sb,
+        "appsrc",
+        "1.0",
+        "/usr",
+        "mkdir -p $DESTDIR$PREFIX/bin && cp payload.txt $DESTDIR$PREFIX/bin/appsrc && chmod 755 $DESTDIR$PREFIX/bin/appsrc",
+    );
+
+    let out = sb.ok(&["install", "--container", archive.to_str().unwrap()]);
+    assert!(
+        out.contains("container "),
+        "the container was not published:\n{out}"
+    );
+    assert!(
+        sb.root.join("usr/local/bin/appsrc").exists(),
+        "the container entry was not written"
+    );
+    assert!(
+        fs::read_dir(sb.root.join("var/lib/portalis/containers"))
+            .expect("containers")
+            .next()
+            .is_some(),
+        "the container root was not retained"
+    );
+    let listed = sb.ok(&["ls", "--container"]);
+    assert!(
+        listed.contains("appsrc"),
+        "ls --container did not list it:\n{listed}"
+    );
+}
+
+#[test]
 fn unpacking_is_limited_without_a_credential_switch() {
     if !require_root() {
         return;

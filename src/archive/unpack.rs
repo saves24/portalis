@@ -11,12 +11,11 @@ use super::stream::{decompressor, drain_tail};
 /// Bytes allowed after the end-of-archive marker.
 const MAX_TAIL_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Unpacks `source` into `dest` by starting this binary again with the builder's
+/// Unpacks `source` into `dest` in a child process running with the builder's
 /// credentials.
 pub(crate) fn unpack_archive(
     source: &mut std::fs::File,
     dest: &Path,
-    _cwd: &Path,
     creds: Option<(u32, u32)>,
     log: &mut std::fs::File,
 ) -> Result<()> {

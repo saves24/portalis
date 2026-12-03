@@ -2,6 +2,7 @@
 
 use crate::paths::Paths;
 use crate::util;
+use crate::util::sandbox::BUILD_ROOT;
 use anyhow::{bail, Result};
 use std::fs;
 use std::io::{Read, Write};
@@ -19,7 +20,7 @@ pub(crate) fn scrub_paths_enabled(paths: &Paths) -> bool {
 
 pub(crate) fn scrub_mappings(work: &Path, paths: &Paths) -> Vec<(String, String)> {
     let work = work.to_string_lossy().to_string();
-    let mut mappings = vec![(work.clone(), "/build".to_string())];
+    let mut mappings = vec![(work.clone(), BUILD_ROOT.to_string())];
     if paths.root != Path::new("/") {
         let root = paths.root.to_string_lossy().to_string();
         if !root.is_empty() && !root.starts_with(&work) {
@@ -274,17 +275,11 @@ fn scrub_one_file(
 
 /// True when a file names any mapped path, read in chunks.
 fn stream_mentions_any(path: &Path, mappings: &[(String, String)]) -> std::io::Result<bool> {
-    let mut needles: Vec<Vec<u8>> = Vec::new();
-    for (from, _) in mappings {
-        if from.is_empty() {
-            continue;
-        }
-        let mut needle = from.as_bytes().to_vec();
-        if !needle.ends_with(b"/") {
-            needle.push(b'/');
-        }
-        needles.push(needle);
-    }
+    let needles: Vec<Vec<u8>> = mappings
+        .iter()
+        .filter(|(from, _)| !from.is_empty())
+        .map(|(from, _)| from.as_bytes().to_vec())
+        .collect();
     if needles.is_empty() {
         return Ok(false);
     }
@@ -301,7 +296,7 @@ fn stream_mentions_any(path: &Path, mappings: &[(String, String)]) -> std::io::R
         }
         let mut window = std::mem::take(&mut tail);
         window.extend_from_slice(&chunk[..read]);
-        if needles.iter().any(|needle| contains_path(&window, needle)) {
+        if needles.iter().any(|needle| mentions_bytes(&window, needle)) {
             return Ok(true);
         }
         // Carry the last needle-length bytes into the next read.
@@ -315,7 +310,13 @@ fn mentions_path(data: &[u8], path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
-    let base = path.as_bytes();
+    mentions_bytes(data, path.as_bytes())
+}
+
+fn mentions_bytes(data: &[u8], base: &[u8]) -> bool {
+    if base.is_empty() {
+        return false;
+    }
     let mut at = 0;
     while let Some(found) = data[at..]
         .windows(base.len())
@@ -361,7 +362,6 @@ fn is_name_byte(byte: u8) -> bool {
 
 pub(crate) fn scrub_file(path: &Path, mappings: &[(String, String)]) -> std::io::Result<()> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     if mappings.is_empty() {
         return Ok(());
     }
@@ -384,11 +384,8 @@ pub(crate) fn scrub_file(path: &Path, mappings: &[(String, String)]) -> std::io:
         std::process::id(),
         LOG_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    let mut output = crate::util::create_private(&temporary)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
     let longest = mappings
         .iter()
         .map(|(from, _)| from.len())
@@ -438,10 +435,6 @@ pub(crate) fn scrub_file(path: &Path, mappings: &[(String, String)]) -> std::io:
 static LOG_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) const MAX_SCRUB_BYTES: u64 = 32 * 1024 * 1024;
-
-pub(crate) fn contains_path(data: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && data.windows(needle.len()).any(|window| window == needle)
-}
 
 fn open_no_follow(path: &Path, write: bool) -> std::io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;

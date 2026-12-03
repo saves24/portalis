@@ -79,7 +79,7 @@ pub struct Build {
 }
 
 pub(crate) fn known_key(key: &str) -> bool {
-    const KEYS: [&str; 30] = [
+    const KEYS: [&str; 31] = [
         "package.name",
         "package.version",
         "package.description",
@@ -104,6 +104,7 @@ pub(crate) fn known_key(key: &str) -> bool {
         "install.setgid",
         "install.deps_ignore",
         "files.preserve",
+        "files.optional",
         "hooks.ldconfig",
         "hooks.icon_cache",
         "hooks.daemon_reload",
@@ -156,6 +157,9 @@ pub struct FilesPolicy {
     /// Paths that are configuration: copied to the live tree once, never overwritten.
     #[serde(default)]
     pub preserve: Vec<String>,
+    /// ELF files the package may load optionally; a missing closure omits only these.
+    #[serde(default)]
+    pub optional: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

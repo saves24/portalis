@@ -94,6 +94,7 @@ impl Recipe {
             },
             files: FilesPolicy {
                 preserve: conf.list("files.preserve"),
+                optional: conf.list("files.optional"),
             },
             hooks: Hooks {
                 ldconfig: conf.flag("hooks.ldconfig", false)?,
@@ -140,6 +141,9 @@ fn validate_names(recipe: &Recipe) -> Result<()> {
         ("package.name", recipe.package.name.as_str()),
         ("package.version", recipe.package.version.as_str()),
     ] {
+        if label == "package.name" && !crate::recipe::valid_package_name(value) {
+            bail!("{label} contains unsafe characters: {value}");
+        }
         if value.contains('/')
             || has_parent_component(value)
             || value.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -170,14 +174,25 @@ fn validate_names(recipe: &Recipe) -> Result<()> {
             bail!("package.depends holds an unsafe package name: {dependency:?}");
         }
     }
-    const RESERVED_ENV: [&str; 7] = [
+    const RESERVED_ENV: [&str; 18] = [
         "PATH",
         "HOME",
         "DESTDIR",
         "PREFIX",
         "SRCDIR",
         "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_LIBRARY_PATH",
+        "BASH_ENV",
+        "ENV",
         "TMPDIR",
+        "GCONV_PATH",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "PERL5LIB",
+        "RUBYLIB",
     ];
     for name in recipe.build.env.keys() {
         if RESERVED_ENV.contains(&name.as_str()) {
@@ -301,11 +316,16 @@ fn validate_paths(recipe: &Recipe) -> Result<()> {
             bail!("files.preserve entries must be absolute paths other than '/' without '..'");
         }
     }
+    for path in &recipe.files.optional {
+        if path.is_empty() || path.starts_with('/') || has_parent_component(path) {
+            bail!("files.optional entries must be relative paths without '..'");
+        }
+    }
     match recipe.build.isolation.as_deref() {
         None | Some("rpath") => {}
         Some(other) => bail!("unknown build.isolation '{other}'"),
     }
-    // a read mount reaches into the sandbox: host secrets stay out of it
+    // Paths a read mount may not name.
     const SECRETS: [&str; 11] = [
         "etc",
         "root",

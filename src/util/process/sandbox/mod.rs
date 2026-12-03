@@ -38,7 +38,7 @@ pub(super) fn sandbox_can_drop_uid(uid: u32, gid: u32) -> bool {
         let Some(bwrap) = trusted_program("bwrap") else {
             return false;
         };
-        let probe = match crate::archive::private_dir() {
+        let probe = match crate::util::private_dir() {
             Ok(probe) => probe,
             Err(_) => return false,
         };
@@ -163,26 +163,6 @@ pub(super) fn sandbox_arguments(
     sandbox.extend(mount_arguments(policy));
     sandbox.extend(workspace_arguments(cwd, policy, effective_uid)?);
     Ok(sandbox)
-}
-
-/// The work an alcove child does between fork and exec: Landlock and, when the
-/// policy forbids it, the socket filter. No credentials are changed.
-pub(crate) fn alcove_child_setup(
-    landlock_fd: Option<i32>,
-    mut socket_filter: Option<Vec<libc::sock_filter>>,
-) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
-    move || {
-        // Safety: called between fork and exec; the calls only touch this child.
-        unsafe {
-            if let Some(fd) = landlock_fd {
-                crate::landlock::restrict(fd)?;
-            }
-            if let Some(filter) = socket_filter.as_mut() {
-                install_socket_filter(filter)?;
-            }
-            Ok(())
-        }
-    }
 }
 
 /// The work a child does between fork and exec: limits, credentials, Landlock,

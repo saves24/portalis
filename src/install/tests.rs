@@ -1,5 +1,7 @@
-use super::{activation_blocked, relink_after_failed_remove, Previous};
-use crate::db::Db;
+use super::{
+    activation_blocked, recovery::recover_before_write, relink_after_failed_remove, Previous,
+};
+use crate::db::{Db, PendingFile};
 use crate::install::activate::{apply_pending_file, restore_created};
 use crate::install::hooks::{hook_line, is_icon_theme_dir};
 use crate::links::safe_symlink;
@@ -7,6 +9,39 @@ use crate::paths::Paths;
 use crate::proc::is_critical_path;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[test]
+fn a_finished_recovery_clears_the_activation_marker() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = Paths::at(dir.path());
+    paths.ensure_layout().expect("layout");
+    let db = Db::open(&paths, crate::db::Access::Write).expect("db");
+    let marker = paths.state_dir().join(crate::paths::ACTIVATING_MARKER);
+    fs::write(&marker, b"pkg 1.0\n").expect("marker");
+    recover_before_write(&paths, &db, false).expect("recover");
+    assert!(!marker.exists(), "the activation marker was left behind");
+}
+
+#[test]
+fn an_operation_journal_uses_the_common_header() {
+    use super::operations::OperationJournal;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = Paths::at(dir.path());
+    paths.ensure_layout().expect("layout");
+    let journal = OperationJournal::begin(&paths, "remove of tool", &["/store/tool".to_string()])
+        .expect("operation journal");
+    drop(journal);
+    let path = paths
+        .state_dir()
+        .join("operation-journal-remove-of-tool.jsonl");
+    let text = fs::read_to_string(&path).expect("journal");
+    assert!(
+        text.starts_with("# journal operation remove of tool\n# store /store/tool\n"),
+        "the operation journal did not use the common header:\n{text}"
+    );
+    fs::remove_file(path).expect("clean journal");
+}
 
 #[test]
 fn a_path_whose_backup_is_missing_is_left_alone() {
@@ -98,13 +133,13 @@ fn a_failed_link_puts_the_adopted_file_back() {
 
     crate::links::FAIL_NEXT_LINK.with(|flag| flag.set(true));
     let mut kept = 0usize;
-    let entry = (
-        "/usr/bin/tool".to_string(),
-        file.sha256.clone(),
-        store.to_str().expect("utf8").to_string(),
-        0u32,
-        "file".to_string(),
-    );
+    let entry = PendingFile {
+        path: "/usr/bin/tool".to_string(),
+        sha256: file.sha256.clone(),
+        link_target: store.to_str().expect("utf8").to_string(),
+        mode: 0u32,
+        kind: "file".to_string(),
+    };
     let result = apply_pending_file(&db, &pkg, &paths, root, entry, &mut kept);
     assert!(result.is_err(), "the injected link failure was swallowed");
     assert_eq!(
@@ -141,13 +176,13 @@ fn an_old_pending_link_to_a_shared_directory_is_refused() {
         state: PackageState::Staged,
     };
     let mut kept = 0usize;
-    let entry = (
-        "/usr/bin/old".to_string(),
-        String::new(),
-        "/tmp/evil".to_string(),
-        0u32,
-        "symlink".to_string(),
-    );
+    let entry = PendingFile {
+        path: "/usr/bin/old".to_string(),
+        sha256: String::new(),
+        link_target: "/tmp/evil".to_string(),
+        mode: 0u32,
+        kind: "symlink".to_string(),
+    };
     let error = apply_pending_file(&db, &pkg, &paths, root, entry, &mut kept)
         .expect_err("the old pending link was accepted");
     assert!(
@@ -188,13 +223,13 @@ fn a_staged_package_does_not_replace_an_unowned_symlink() {
         state: PackageState::Staged,
     };
     let mut kept = 0usize;
-    let entry = (
-        "/usr/bin/tool".to_string(),
-        crate::util::sha256_file(&store).expect("sha"),
-        store.to_string_lossy().into_owned(),
-        0u32,
-        "file".to_string(),
-    );
+    let entry = PendingFile {
+        path: "/usr/bin/tool".to_string(),
+        sha256: crate::util::sha256_file(&store).expect("sha"),
+        link_target: store.to_string_lossy().into_owned(),
+        mode: 0u32,
+        kind: "file".to_string(),
+    };
     let error = apply_pending_file(&db, &pkg, &paths, root, entry, &mut kept)
         .expect_err("the unowned link was replaced");
     assert!(format!("{error}").contains("unowned"), "{error:#}");
@@ -279,6 +314,7 @@ fn runpath_entries_reaching_host_library_dirs_are_not_isolated() {
         "/opt/vendor/lib",
         &[]
     ));
+    assert!(!crate::elf::runpath_is_isolated(&store, "$LIB", &host));
 }
 
 #[test]

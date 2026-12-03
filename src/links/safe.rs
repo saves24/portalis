@@ -50,7 +50,7 @@ fn safe_symlink_inner(root: &Path, rel: &str, target: &str) -> Result<()> {
         bail!("empty live path");
     };
     let dir = open_live_parent_dir(root, dirs)?;
-    if !crate::util::root_env_flag("PORTALIS_ALLOW_WRITABLE_PARENT") {
+    if !crate::util::root_env_flag("PORTALIS_ALLOW_WRITABLE_PARENT") && root == Path::new("/") {
         use std::os::unix::fs::MetadataExt;
         let meta = fs::metadata(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
         if meta.uid() != 0 || meta.permissions().mode() & 0o022 != 0 {

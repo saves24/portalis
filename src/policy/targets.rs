@@ -1,10 +1,10 @@
-//! Host paths the manager keeps out of manifests.
+//! Host paths the manager keeps out of manifests, links and live paths.
 
 use super::walk::normalise;
 use anyhow::{bail, Result};
 use std::path::Path;
 
-const SENSITIVE_TARGETS: [&str; 26] = [
+const SENSITIVE_TARGETS: &[&str] = &[
     "/dev",
     "/etc/fstab",
     "/etc/gshadow",
@@ -33,7 +33,7 @@ const SENSITIVE_TARGETS: [&str; 26] = [
     "/sys",
 ];
 
-const LINK_PROTECTED_TARGETS: [&str; 12] = [
+const LINK_PROTECTED_TARGETS: &[&str] = &[
     "/boot",
     "/dev",
     "/home",
@@ -48,7 +48,7 @@ const LINK_PROTECTED_TARGETS: [&str; 12] = [
     "/lib/systemd",
 ];
 
-const RESERVED_TARGETS: [&str; 25] = [
+const RESERVED_TARGETS: &[&str] = &[
     "/usr/bin/bwrap",
     "/bin/bwrap",
     "/usr/bin/ldconfig",
@@ -74,9 +74,22 @@ const RESERVED_TARGETS: [&str; 25] = [
     "/usr/bin/gtk-update-icon-cache",
     "/usr/sbin/mount",
     "/usr/sbin/umount",
+    "/usr/bin/gcc",
+    "/usr/bin/g++",
+    "/usr/bin/clang",
+    "/usr/bin/clang++",
+    "/usr/bin/cargo",
+    "/usr/bin/pkg-config",
+    "/usr/bin/cmake",
+    "/usr/bin/meson",
+    "/usr/bin/ninja",
+    "/usr/bin/bash",
+    "/usr/bin/sh",
+    "/bin/bash",
+    "/bin/sh",
 ];
 
-const PROTECTED_TARGETS: [&str; 52] = [
+const PROTECTED_TARGETS: &[&str] = &[
     "/etc/apt",
     "/etc/dbus-1/system.d",
     "/etc/ssh/sshd_config.d",
@@ -116,10 +129,29 @@ const PROTECTED_TARGETS: [&str; 52] = [
     "/etc/environment",
     "/etc/ld.so.conf",
     "/etc/ld.so.conf.d",
+    "/etc/ld.so.cache",
     "/etc/systemd/system",
+    "/etc/systemd/system.conf",
+    "/etc/systemd/user.conf",
+    "/etc/init.d",
+    "/etc/rc0.d",
+    "/etc/rc1.d",
+    "/etc/rc2.d",
+    "/etc/rc3.d",
+    "/etc/rc4.d",
+    "/etc/rc5.d",
+    "/etc/rc6.d",
+    "/etc/rcS.d",
+    "/etc/default/grub",
+    "/etc/kernel",
+    "/etc/dracut.conf.d",
     "/etc/pam.d",
     "/etc/security",
     "/etc/rc.local",
+    "/usr/lib/tmpfiles.d",
+    "/usr/lib/sysctl.d",
+    "/usr/lib/sysusers.d",
+    "/usr/lib/binfmt.d",
     "/var/lib/portalis",
     "/var/db/portalis",
     "/var/log/portalis",
@@ -131,9 +163,58 @@ const PROTECTED_TARGETS: [&str; 52] = [
     "/usr/bin/portalis",
 ];
 
-/// True when the operator accepts protected host paths for this import.
+/// True when the operator accepts protected host paths for this command.
 pub(crate) fn allow_protected_paths() -> bool {
     crate::util::root_env_flag("PORTALIS_ALLOW_PROTECTED_PATHS")
+        || INTERNAL_ALLOW_PROTECTED.with(|depth| depth.get() > 0)
+}
+
+/// True while the current thread is inside a prebuilt-package import.
+pub(crate) fn allow_protected_for_prebuilt_active() -> bool {
+    INTERNAL_ALLOW_PROTECTED.with(|depth| depth.get() > 0)
+}
+
+/// Paths a prebuilt import may not own even when ordinary protected paths are
+/// open for package files.  Manager state and the loader, shell, service and
+/// privilege-management paths stay closed.
+pub(crate) fn prebuilt_forbidden_path(path: &str) -> bool {
+    let normalized = normalise(path);
+    if normalized == "etc/cron.daily" {
+        return false;
+    }
+    if let Some(name) = normalized.strip_prefix("etc/cron.daily/") {
+        return name != "google-chrome" && name != "google-chrome-stable";
+    }
+    SENSITIVE_TARGETS
+        .iter()
+        .chain(PROTECTED_TARGETS.iter())
+        .chain(LINK_PROTECTED_TARGETS.iter())
+        .any(|target| {
+            let target = target.trim_start_matches('/');
+            normalized == target || normalized.starts_with(&format!("{target}/"))
+        })
+}
+
+/// Links to host-sensitive targets stay protected even for prebuilt imports.
+pub(crate) fn allow_protected_links() -> bool {
+    crate::util::root_env_flag("PORTALIS_ALLOW_PROTECTED_PATHS")
+}
+
+thread_local! {
+    static INTERNAL_ALLOW_PROTECTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) struct ProtectedScope;
+
+impl Drop for ProtectedScope {
+    fn drop(&mut self) {
+        INTERNAL_ALLOW_PROTECTED.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn allow_protected_for_prebuilt() -> ProtectedScope {
+    INTERNAL_ALLOW_PROTECTED.with(|depth| depth.set(depth.get().saturating_add(1)));
+    ProtectedScope
 }
 
 /// True when a live path is reserved for the manager or a root helper.
@@ -150,7 +231,7 @@ pub(crate) fn is_protected_path(path: &str) -> bool {
 }
 
 /// True when a live link target names a protected host location.
-pub(super) fn is_protected_link_target(
+pub(crate) fn is_protected_link_target(
     path: &str,
     store_path: Option<&Path>,
     target_root: &Path,
@@ -181,6 +262,12 @@ pub(super) fn validate_sensitive_path(path: &str) -> Result<()> {
     }
     if !allow_protected_paths() && is_protected_path(path) {
         bail!("manifest path points at a host-sensitive path: {path}");
+    }
+    if allow_protected_for_prebuilt_active()
+        && !crate::util::root_env_flag("PORTALIS_ALLOW_PROTECTED_PATHS")
+        && prebuilt_forbidden_path(path)
+    {
+        bail!("prebuilt package path is reserved for the host or manager: {path}");
     }
     Ok(())
 }

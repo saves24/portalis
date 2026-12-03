@@ -2,7 +2,7 @@
 use anyhow::Result;
 use std::path::Path;
 
-use crate::util::sandbox::{read_only_view, SandboxPolicy};
+use crate::util::sandbox::{read_only_view, SandboxPolicy, BUILD_ROOT, DEPS_ROOT};
 
 use super::prepare_workspace_dir;
 
@@ -39,11 +39,11 @@ fn policy_mounts(policy: Option<&SandboxPolicy>) -> Vec<String> {
     if let Some(policy) = policy {
         if !policy.deps.is_empty() {
             bind.push("--tmpfs".into());
-            bind.push("/deps".into());
+            bind.push(DEPS_ROOT.into());
             for (name, store) in &policy.deps {
                 bind.push("--ro-bind".into());
                 bind.push(store.to_string_lossy().into_owned());
-                bind.push(format!("/deps/{name}"));
+                bind.push(format!("{DEPS_ROOT}/{name}"));
             }
         }
         for path in &policy.read {
@@ -86,7 +86,10 @@ fn path_mounts(store: &str) -> Vec<String> {
 }
 
 pub(super) fn mount_arguments(policy: Option<&SandboxPolicy>) -> Vec<String> {
-    let store_path = crate::paths::Paths::new().store();
+    let store_path = policy
+        .and_then(|policy| policy.store.as_ref())
+        .cloned()
+        .unwrap_or_else(|| crate::paths::Paths::new().store());
     let store = store_path.to_string_lossy().to_string();
 
     let mut bind = host_mounts();
@@ -114,9 +117,9 @@ pub(super) fn workspace_arguments(
         Some((workspace, relative)) => {
             let relative = relative.to_string_lossy();
             let virtual_cwd = if relative.is_empty() {
-                "/build".to_string()
+                BUILD_ROOT.to_string()
             } else {
-                format!("/build/{relative}")
+                format!("{BUILD_ROOT}/{relative}")
             };
             (workspace.to_path_buf(), virtual_cwd, true)
         }
@@ -127,7 +130,7 @@ pub(super) fn workspace_arguments(
         "--bind".to_string(),
         root_text.clone(),
         if virtual_root {
-            "/build".to_string()
+            BUILD_ROOT.to_string()
         } else {
             root_text.clone()
         },
@@ -147,7 +150,7 @@ pub(super) fn workspace_arguments(
     sandbox.push("--setenv".into());
     sandbox.push("TMPDIR".into());
     sandbox.push(if virtual_root {
-        "/build/.tmp".to_string()
+        format!("{BUILD_ROOT}/.tmp")
     } else {
         tmp.to_string_lossy().to_string()
     });
@@ -156,7 +159,7 @@ pub(super) fn workspace_arguments(
     sandbox.push("--setenv".into());
     sandbox.push("HOME".into());
     sandbox.push(if virtual_root {
-        "/build/.home".to_string()
+        format!("{BUILD_ROOT}/.home")
     } else {
         home.to_string_lossy().to_string()
     });
@@ -180,6 +183,7 @@ mod tests {
             read: Vec::new(),
             deps: Vec::new(),
             workspace: Some(work.clone()),
+            store: None,
         };
         let arguments = workspace_arguments(&source, Some(&policy), None).expect("arguments");
         let work_text = work.to_string_lossy().to_string();

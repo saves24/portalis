@@ -166,6 +166,27 @@ fn link_problems(
             say!("UNSAFE   {path} -> {link_target}: {error:#}");
             problems += 1;
         }
+    } else {
+        let resolved = live.parent().unwrap_or_else(|| Path::new("/")).join(target);
+        let relative = resolved
+            .strip_prefix(target_root)
+            .ok()
+            .map(|rest| format!("/{}", rest.display()));
+        let target_path = relative
+            .clone()
+            .unwrap_or_else(|| resolved.to_string_lossy().to_string());
+        let unsafe_target = !resolved.starts_with(Path::new(store))
+            && (relative.is_none()
+                || crate::policy::is_protected_path(&target_path)
+                || crate::policy::is_protected_link_target(
+                    &target_path,
+                    Some(Path::new(store)),
+                    target_root,
+                ));
+        if unsafe_target {
+            say!("UNSAFE   {path} -> {link_target}: the target leaves the live root or reaches a protected host path");
+            problems += 1;
+        }
     }
     match fs::read_link(live) {
         Ok(current) if current == target => {}

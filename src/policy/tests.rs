@@ -1,4 +1,4 @@
-use super::targets::is_protected_link_target;
+use super::targets::{allow_protected_for_prebuilt, is_protected_link_target};
 use super::validate;
 use crate::build::BuildOutcome;
 use crate::recipe::{BuildManifest, ManifestFile, Recipe};
@@ -222,8 +222,40 @@ fn an_sshd_config_is_still_refused() {
 }
 
 #[test]
-fn an_init_script_is_not_a_sensitive_path() {
-    validate(&recipe(""), &outcome(file("/etc/init.d/rsync"))).expect("init script");
+fn an_init_script_is_protected() {
+    let error = validate(&recipe(""), &outcome(file("/etc/init.d/rsync")))
+        .expect_err("init script accepted");
+    assert!(format!("{error}").contains("host-sensitive"));
+}
+
+#[test]
+fn a_prebuilt_package_may_write_the_chrome_cron_file() {
+    let _scope = allow_protected_for_prebuilt();
+    validate(&recipe(""), &outcome(file("/etc/cron.daily/google-chrome")))
+        .expect("prebuilt cron file");
+}
+
+#[test]
+fn a_prebuilt_package_may_not_write_an_unrelated_cron_file() {
+    let _scope = allow_protected_for_prebuilt();
+    let error = validate(&recipe(""), &outcome(file("/etc/cron.daily/evil")))
+        .expect_err("prebuilt package reached an unrelated cron file");
+    assert!(format!("{error}").contains("reserved"), "{error:#}");
+}
+
+#[test]
+fn a_prebuilt_package_may_not_write_manager_or_loader_paths() {
+    let _scope = allow_protected_for_prebuilt();
+    for path in [
+        "/etc/portalis/trusted-keys/attacker",
+        "/etc/ld.so.preload",
+        "/etc/systemd/system/evil.service",
+        "/etc/passwd",
+    ] {
+        let error = validate(&recipe(""), &outcome(file(path)))
+            .expect_err("prebuilt package reached a reserved path");
+        assert!(format!("{error}").contains("reserved"), "{path}: {error:#}");
+    }
 }
 
 #[test]

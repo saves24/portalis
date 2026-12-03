@@ -6,7 +6,6 @@ use crate::paths::Paths;
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub(super) fn marker_digest_for(marker: &str, recipe_sha: &str) -> Option<String> {
@@ -171,7 +170,7 @@ pub(super) fn place_store(
     // The groups are resolved before the store check on purpose: a recipe
     // naming a group this system lacks is invalid even when a matching store
     // is already present.
-    let groups = super::declared_groups(paths, setgid)?;
+    let groups = crate::util::declared_groups(paths, setgid)?;
     super::normalise_owner(stage, setuid, &groups)?;
     if store_exists(store_path)? {
         let marker_path = store_path.join(crate::archive::STORE_MARKER);
@@ -222,6 +221,17 @@ pub(super) fn place_store(
         .ok_or_else(|| anyhow::anyhow!("store path has no parent: {}", store_path.display()))?;
     fs::create_dir_all(store_dir)?;
     if let Err(error) = fs::rename(stage, store_path) {
+        // Uses the copy fallback only for a cross-device move.
+        if error.raw_os_error() != Some(libc::EXDEV) {
+            return Err(error)
+                .with_context(|| format!("moving the stage to {}", store_path.display()));
+        }
+        if fs::symlink_metadata(store_path).is_ok() {
+            bail!(
+                "store path appeared while the stage was being copied: {}",
+                store_path.display()
+            );
+        }
         eprintln!("note: cannot rename the stage into the store ({error}); copying instead");
         if let Err(copy_error) = copy_tree(stage, store_path) {
             let _ = fs::remove_dir_all(store_path);
@@ -268,13 +278,10 @@ fn write_marker(store: &Path, recipe_sha: &str, content: &str, tree: &str) -> Re
         ".portalis-marker-{}-{sequence}",
         std::process::id()
     ));
+    // Removes a leftover temporary marker before writing a new one.
+    let _ = fs::remove_file(&temporary);
     let result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temporary)
-            .with_context(|| format!("creating {}", temporary.display()))?;
+        let mut file = crate::util::create_private(&temporary)?;
         file.write_all(crate::archive::marker_text(recipe_sha, content, tree).as_bytes())
             .with_context(|| format!("writing {}", temporary.display()))?;
         file.sync_all()

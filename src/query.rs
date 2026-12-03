@@ -1,11 +1,12 @@
 //! Read-only views: package list, details, history, logs, orphans and checks.
 
-use crate::commands::{dir_size, referenced_stores};
+use crate::commands::dir_size;
 use crate::db;
+use crate::install::referenced_stores;
 use crate::paths::{self, Paths};
 use crate::recipe;
 use crate::util;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 pub(crate) struct QueryArgs {
@@ -260,6 +261,15 @@ pub(crate) fn orphan_report(paths: &Paths, db: &db::Db) -> Result<()> {
         orphaned.missing.len(),
         orphaned.dangling.len()
     );
+    if !orphaned.stores.is_empty() || !orphaned.missing.is_empty() || !orphaned.dangling.is_empty()
+    {
+        anyhow::bail!(
+            "orphan audit found {} unreferenced store(s), {} missing store(s) and {} dangling link(s)",
+            orphaned.stores.len(),
+            orphaned.missing.len(),
+            orphaned.dangling.len()
+        );
+    }
     Ok(())
 }
 
@@ -278,7 +288,15 @@ pub(crate) fn dependencies_of(paths: &Paths, db: &db::Db, name: &str) -> Result<
 pub(crate) fn check_recipes(paths: &Paths) -> Result<()> {
     let mut ok = 0usize;
     let mut bad = 0usize;
-    for entry in std::fs::read_dir(paths.recipes())? {
+    let entries = match std::fs::read_dir(paths.recipes()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            say!("0 recipe(s) valid, 0 invalid");
+            return Ok(());
+        }
+        Err(error) => return Err(error).context(format!("reading {}", paths.recipes().display())),
+    };
+    for entry in entries {
         let entry = entry?;
         if !paths::is_recipe(&entry.path()) {
             continue;
@@ -323,12 +341,22 @@ pub(crate) fn print_logs(paths: &Paths, name: &str, tail: Option<usize>) -> Resu
             use std::io::{Read, Seek, SeekFrom};
             let mut file = std::fs::File::open(newest.path())?;
             let len = file.metadata()?.len();
-            let window = 64 * 1024u64;
-            let start = len.saturating_sub(window);
-            file.seek(SeekFrom::Start(start))?;
-            let mut buffer = Vec::new();
-            file.read_to_end(&mut buffer)?;
-            let text = String::from_utf8_lossy(&buffer);
+            let mut window = 64 * 1024u64;
+            let mut buffer;
+            let mut start;
+            let mut text;
+            loop {
+                start = len.saturating_sub(window);
+                file.seek(SeekFrom::Start(start))?;
+                buffer = Vec::new();
+                file.read_to_end(&mut buffer)?;
+                text = String::from_utf8_lossy(&buffer).to_string();
+                let count = text.lines().count();
+                if count > lines || start == 0 || window >= len {
+                    break;
+                }
+                window = window.saturating_mul(2);
+            }
             let mut all: Vec<&str> = text.lines().collect();
             if start > 0 && !all.is_empty() {
                 all.remove(0);
@@ -347,6 +375,35 @@ pub(crate) fn print_logs(paths: &Paths, name: &str, tail: Option<usize>) -> Resu
             }
         }
         (Some(_), None) => say!("no build logs for {name}"),
+    }
+    Ok(())
+}
+
+/// Reports the host package installed by the manager under one name.
+pub(crate) fn which_host(_paths: &Paths, db: &db::Db, name: &str) -> Result<()> {
+    let Some(pkg) = db.package(name)? else {
+        bail!("not installed on the host: {name}; use --container for application containers");
+    };
+    db::line("package", &pkg.name);
+    db::line("version", &pkg.version);
+    db::line("store", &pkg.store_path);
+    let mut executable = false;
+    for (path, _sha, target, mode) in db.files_of(name)? {
+        if mode & 0o111 == 0 {
+            continue;
+        }
+        if path.starts_with("/usr/bin/")
+            || path.starts_with("/bin/")
+            || path.starts_with("/usr/sbin/")
+            || path.starts_with("/sbin/")
+            || path.starts_with("/usr/local/bin/")
+        {
+            say!("{path} -> {target}");
+            executable = true;
+        }
+    }
+    if !executable {
+        say!("no executable command is recorded for {name}");
     }
     Ok(())
 }

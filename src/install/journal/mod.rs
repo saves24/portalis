@@ -1,10 +1,10 @@
-//! The file moves one activation is about to make, written down before they
-//! happen. The next write command undoes what an interrupted activation left.
+//! Journal files for activation and live-tree operations. Both kinds share one
+//! header format, optional metadata lines, and JSON entries; the next write
+//! command undoes what an interrupted command left behind.
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::paths::Paths;
@@ -31,15 +31,107 @@ pub(super) struct Entry {
 }
 
 pub(super) struct Journal {
+    file: JournalFile,
+}
+
+/// The file both journal kinds share: one header line, optional metadata, and
+/// JSON entries.
+pub(super) struct JournalFile {
     file: fs::File,
     path: PathBuf,
 }
 
-const PREFIX: &str = "activation-journal-";
+impl JournalFile {
+    /// Creates a journal with its common header and metadata lines.
+    pub(super) fn create(path: PathBuf, header: &str, lines: &[String]) -> Result<Self> {
+        let mut file = crate::util::open_private(&path)?;
+        writeln!(file, "{JOURNAL}{header}")?;
+        for line in lines {
+            writeln!(file, "{line}")?;
+        }
+        file.sync_all()?;
+        if let Some(dir) = path.parent() {
+            crate::util::sync_dir(dir)?;
+        }
+        Ok(Self { file, path })
+    }
+
+    /// Appends one JSON entry without syncing.
+    pub(super) fn write_entry(&mut self, entry: &Entry) -> Result<()> {
+        serde_json::to_writer(&mut self.file, entry)
+            .with_context(|| format!("recording {}", entry.path))?;
+        writeln!(self.file)?;
+        Ok(())
+    }
+
+    /// Appends one metadata line without syncing.
+    pub(super) fn write_line(&mut self, line: &str) -> Result<()> {
+        writeln!(self.file, "{line}")?;
+        Ok(())
+    }
+
+    /// Flushes the file and its directory entry.
+    pub(super) fn sync(&mut self) -> Result<()> {
+        self.file.flush()?;
+        self.file.sync_all()?;
+        if let Some(dir) = self.path.parent() {
+            crate::util::sync_dir(dir)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the common commit line.
+    pub(super) fn commit(&mut self) -> Result<()> {
+        self.write_line(COMMIT)?;
+        self.sync()
+    }
+
+    /// Removes the journal, making the removal durable.
+    pub(super) fn remove(&self) -> std::io::Result<()> {
+        fs::remove_file(&self.path)?;
+        if let Some(dir) = self.path.parent() {
+            let _ = crate::util::sync_dir(dir);
+        }
+        Ok(())
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+pub(super) const PREFIX: &str = "activation-journal-";
+/// Prefix of an operation journal.
+pub(super) const OPERATION_PREFIX: &str = "operation-journal-";
+/// Prefix of a saved rollback adoption map.
+pub(super) const ROLLBACK_PREFIX: &str = "rollback-adopted-";
+/// The common journal header prefix.
+pub(super) const JOURNAL: &str = "# journal ";
 /// A line saying the activation reached the database.
-const COMMIT: &str = "commit";
+pub(super) const COMMIT: &str = "commit";
 /// A line recording the database digest before the activation changed it.
-const START: &str = "# start ";
+pub(super) const START: &str = "# start ";
+/// A line recording the operation target digest.
+pub(super) const TARGET: &str = "# target ";
+/// The legacy operation-journal header prefix.
+pub(super) const OPERATION: &str = "# operation ";
+/// A store path an operation journal touches.
+pub(super) const STORE: &str = "# store ";
+
+/// The label of an operation journal header.
+pub(super) fn operation_label(text: &str) -> &str {
+    text.lines()
+        .find_map(|line| {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix(JOURNAL) {
+                rest.strip_prefix("operation ").map(str::trim)
+            } else {
+                line.strip_prefix(OPERATION).map(str::trim)
+            }
+        })
+        .filter(|label| !label.is_empty())
+        .unwrap_or("operation")
+}
 
 /// Removes a journal and makes the removal durable.
 fn drop_journal(path: &Path) {
@@ -51,7 +143,7 @@ fn drop_journal(path: &Path) {
 }
 
 impl Journal {
-    /// Opens a fresh journal for `pkg`, replacing any record left behind.
+    /// Opens a fresh journal for `pkg` after replaying any record left behind.
     pub(super) fn begin(
         paths: &Paths,
         pkg: &str,
@@ -72,59 +164,31 @@ impl Journal {
         }
         // Writes the digest of the state before the first move.
         let start_digest = db.map(|db| db.state_digest()).transpose()?;
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        let mut journal = Self { file, path };
-        writeln!(journal.file, "# {pkg} {version} {store}")?;
+        let mut lines = Vec::new();
         if let Some(start) = start_digest {
-            writeln!(journal.file, "{START}{start}")?;
+            lines.push(format!("{START}{start}"));
         }
-        journal.file.flush()?;
-        Ok(journal)
+        let file =
+            JournalFile::create(path, &format!("activation {pkg} {version} {store}"), &lines)?;
+        Ok(Self { file })
     }
 
     /// Records that the activation reached the database.
     pub(super) fn commit(&mut self) -> Result<()> {
-        writeln!(self.file, "{COMMIT}")?;
-        self.file.flush()?;
-        self.file.sync_all()?;
-        if let Some(dir) = self.path.parent() {
-            crate::util::sync_dir(dir).with_context(|| format!("flushing {}", dir.display()))?;
-        }
-        Ok(())
+        self.file.commit()
     }
 
     /// Writes the whole plan and puts it on disk before anything moves.
     pub(super) fn write_plan(&mut self, entries: &[Entry]) -> Result<()> {
         for entry in entries {
-            serde_json::to_writer(&mut self.file, entry)
-                .with_context(|| format!("recording {}", entry.path))?;
-            writeln!(self.file)?;
+            self.file.write_entry(entry)?;
         }
-        self.file.flush()?;
-        self.file.sync_all()?;
-        // the record itself has to reach the directory, not just the file
-        if let Some(dir) = self.path.parent() {
-            let handle =
-                fs::File::open(dir).with_context(|| format!("opening {}", dir.display()))?;
-            handle
-                .sync_all()
-                .with_context(|| format!("flushing {}", dir.display()))?;
-        }
-        Ok(())
+        self.file.sync()
     }
 
     /// Drops the record once the activation that wrote it has committed.
     pub(super) fn finish(self) {
-        let path = self.path.clone();
-        drop(self.file);
-        drop_journal(&path);
+        let _ = self.file.remove();
     }
 }
 
@@ -271,6 +335,46 @@ mod tests {
             "the commit line did not count"
         );
         assert!(!committed(header, false));
+    }
+
+    #[test]
+    fn a_written_header_names_the_activation_and_its_store() {
+        let root = scratch("written-header");
+        let paths = Paths::at(&root);
+        let journal = journal_for(&paths, "/usr/portalis/packages/tool-1.0-aaa");
+        let text = fs::read_to_string(journal.file.path()).unwrap();
+        journal.finish();
+        assert!(
+            text.starts_with("# journal activation tool 1.0 /usr/portalis/packages/tool-1.0-aaa\n"),
+            "the written header did not use the common format:\n{text}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_merged_activation_header_names_the_package_and_its_store() {
+        let header = header_of("# journal activation tool 1.0 /store/tool 1.0-aaa\n").unwrap();
+        assert_eq!(header.package, "tool");
+        assert_eq!(header.store, "/store/tool 1.0-aaa");
+        assert!(
+            header_of("# journal operation remove of tool\n").is_none(),
+            "an operation header was read as an activation"
+        );
+        let legacy = header_of("# journal 1.0 /store/tool-1.0\n").unwrap();
+        assert_eq!(legacy.package, "journal");
+        assert_eq!(legacy.store, "/store/tool-1.0");
+    }
+
+    #[test]
+    fn a_merged_operation_header_names_its_label() {
+        assert_eq!(
+            operation_label("# journal operation remove of tool\n"),
+            "remove of tool"
+        );
+        assert_eq!(
+            operation_label("# operation remove of tool\n"),
+            "remove of tool"
+        );
     }
 
     #[test]

@@ -14,7 +14,14 @@ pub struct SandboxPolicy {
     pub deps: Vec<(String, std::path::PathBuf)>,
     /// Build workspace mounted at /build.
     pub workspace: Option<std::path::PathBuf>,
+    /// The store the manager is using; it is hidden from the build view.
+    pub store: Option<std::path::PathBuf>,
 }
+
+/// Mount point for the build workspace.
+pub(crate) const BUILD_ROOT: &str = "/build";
+/// Mount point for dependency stores.
+pub(crate) const DEPS_ROOT: &str = "/deps";
 
 /// Read-only view a build gets: toolchain and loader files. Missing paths skip.
 pub(crate) fn read_only_view() -> Vec<(String, String)> {

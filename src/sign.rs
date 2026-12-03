@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::fs;
 use std::path::Path;
+use zeroize::Zeroize;
 
 const PRIVATE_KEY: &str = "signing.key";
 pub fn sign_bytes(data: &[u8], paths: &crate::Paths) -> Result<Option<String>> {
@@ -10,12 +11,14 @@ pub fn sign_bytes(data: &[u8], paths: &crate::Paths) -> Result<Option<String>> {
         return Ok(None);
     }
     require_private_key(&key_path)?;
-    let bytes = fs::read(&key_path)?;
-    let arr: [u8; 32] = bytes
+    let mut bytes = fs::read(&key_path)?;
+    let mut arr: [u8; 32] = bytes
         .as_slice()
         .try_into()
         .context("signing key has wrong length")?;
+    bytes.zeroize();
     let signing = SigningKey::from_bytes(&arr);
+    arr.zeroize();
     let sig = signing.sign(data);
     Ok(Some(hex(&sig.to_bytes())))
 }
@@ -42,24 +45,24 @@ pub fn verify_bytes(data: &[u8], signature_hex: &str, trusted_dir: &Path) -> Res
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path)
             .with_context(|| format!("reading the trusted key {}", path.display()))?;
-        if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        if meta.file_type().is_dir() {
             continue;
+        }
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            bail!("trusted key {} is not a regular file", path.display());
         }
         require_trusted_key(&path, &meta)?;
         let key_bytes = fs::read(&path)
             .with_context(|| format!("reading the trusted key {}", path.display()))?;
-        let arr: [u8; 32] = match key_bytes.as_slice().try_into() {
-            Ok(arr) => arr,
-            Err(_) => {
-                eprintln!(
-                    "warning: {} is not a 32-byte Ed25519 public key; skipped",
-                    path.display()
-                );
-                continue;
-            }
-        };
-        let key = VerifyingKey::from_bytes(&arr)
-            .with_context(|| format!("{} is not a valid Ed25519 key", path.display()))?;
+        let arr: [u8; 32] = key_bytes.as_slice().try_into().with_context(|| {
+            format!(
+                "trusted key {} is not a 32-byte Ed25519 public key",
+                path.display()
+            )
+        })?;
+        let key = VerifyingKey::from_bytes(&arr).with_context(|| {
+            format!("trusted key {} is not a valid Ed25519 key", path.display())
+        })?;
         if key.verify_strict(data, &sig).is_ok() {
             return Ok(true);
         }
@@ -75,24 +78,53 @@ pub fn has_trusted_keys(dir: &Path) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
     };
+    let mut found = false;
     for entry in entries {
         let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
-        let meta = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("reading {}", dir.display()));
-            }
-        };
-        let symlink = entry
+        let file_type = entry
             .file_type()
-            .map(|kind| kind.is_symlink())
-            .unwrap_or(true);
-        if !symlink && meta.is_file() && meta.len() == 32 {
-            return Ok(true);
+            .with_context(|| format!("reading {}", entry.path().display()))?;
+        if file_type.is_symlink() {
+            bail!(
+                "trusted key {} is a symbolic link; only regular key files are accepted",
+                entry.path().display()
+            );
         }
+        if !file_type.is_file() {
+            if file_type.is_dir() {
+                continue;
+            }
+            bail!(
+                "trusted key {} is not a regular file",
+                entry.path().display()
+            );
+        }
+        let meta = std::fs::symlink_metadata(entry.path())
+            .with_context(|| format!("reading {}", entry.path().display()))?;
+        if meta.len() != 32 {
+            bail!(
+                "trusted key {} is {} bytes, not a 32-byte Ed25519 public key",
+                entry.path().display(),
+                meta.len()
+            );
+        }
+        let key_bytes = fs::read(entry.path())
+            .with_context(|| format!("reading {}", entry.path().display()))?;
+        let key: [u8; 32] = key_bytes.as_slice().try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "trusted key {} is not a 32-byte Ed25519 public key",
+                entry.path().display()
+            )
+        })?;
+        VerifyingKey::from_bytes(&key).with_context(|| {
+            format!(
+                "trusted key {} is not a valid Ed25519 key",
+                entry.path().display()
+            )
+        })?;
+        found = true;
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// Refuses a trusted public key that another account can replace.
@@ -201,5 +233,46 @@ mod tests {
             error.to_string().contains("writable"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn a_matching_trusted_key_accepts_a_valid_signature() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let signature = key.sign(b"payload");
+        let public = key.verifying_key().to_bytes();
+        fs::write(dir.path().join("trusted.pub"), public).expect("write key");
+        assert!(
+            verify_bytes(b"payload", &hex(&signature.to_bytes()), dir.path())
+                .expect("verify signature"),
+            "a matching trusted key did not verify a valid signature"
+        );
+    }
+
+    #[test]
+    fn a_malformed_trusted_key_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("trusted.pub"), b"not a key").expect("write key");
+        let error = has_trusted_keys(dir.path()).expect_err("malformed key was accepted");
+        assert!(
+            error.to_string().contains("32-byte"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_valid_trusted_key_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let public = SigningKey::from_bytes(&[7u8; 32])
+            .verifying_key()
+            .to_bytes();
+        fs::write(dir.path().join("trusted.pub"), public).expect("write key");
+        assert!(has_trusted_keys(dir.path()).expect("read keys"));
+    }
+
+    #[test]
+    fn an_empty_trusted_key_directory_has_no_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!has_trusted_keys(dir.path()).expect("read keys"));
     }
 }

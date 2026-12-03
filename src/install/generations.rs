@@ -4,7 +4,7 @@ use crate::paths::Paths;
 use anyhow::{Context, Result};
 use std::io::Write;
 
-/// Generation ids referenced by the boot and recovery anchors.
+/// Generation ids referenced by the last-good anchor.
 pub(super) fn protected_generations(paths: &Paths) -> Result<Vec<i64>> {
     let path = paths.last_good();
     let raw = match std::fs::read_to_string(&path) {
@@ -45,32 +45,31 @@ pub(super) fn generations_to_keep(paths: &Paths) -> usize {
     }
 }
 
-pub(super) fn write_anchor(
-    paths: &Paths,
-    generation: i64,
-    package: &str,
-    files: &[crate::recipe::ManifestFile],
-) -> Result<()> {
+/// Prunes generations after a write, keeping the last-good anchor.
+pub(super) fn prune_after_write(db: &crate::db::Db, paths: &Paths) {
+    let keep = generations_to_keep(paths);
+    match protected_generations(paths) {
+        Ok(protected) => {
+            if let Err(error) = db.prune_generations(keep, &protected) {
+                eprintln!("warning: old generations were not pruned: {error:#}");
+            }
+        }
+        Err(error) => eprintln!(
+            "warning: the last-good generation was not readable, so old generations were not pruned: {error:#}"
+        ),
+    }
+}
+
+pub(super) fn write_anchor(paths: &Paths, generation: i64) -> Result<()> {
     let doc = serde_json::json!({
         "generation": generation,
-        "package": package,
-        "created": crate::now(),
-        "files": files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
-        "rollback": format!("moirse rollback {generation}"),
     });
     let bytes = serde_json::to_vec_pretty(&doc)?;
     let path = paths.last_good();
     let sequence = ANCHOR_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temporary = path.with_file_name(format!(".last-good-{}-{sequence}", std::process::id()));
     let result = (|| -> Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temporary)
-            .with_context(|| format!("creating {}", temporary.display()))?;
+        let mut file = crate::util::create_private(&temporary)?;
         file.write_all(&bytes)
             .with_context(|| format!("writing {}", temporary.display()))?;
         file.sync_all()

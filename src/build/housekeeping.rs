@@ -38,6 +38,9 @@ pub(super) fn apply_resource_limits(paths: &Paths, work: &Path) -> Result<util::
     if let Some(count) = number("build.limit_open_files")? {
         limits.open_files = count;
     }
+    if let Some(count) = number("build.limit_processes")? {
+        limits.processes = count;
+    }
     if let Some(jobs) = number("build.jobs")? {
         util::set_jobs(jobs as usize);
     }

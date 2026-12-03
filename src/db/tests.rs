@@ -124,7 +124,7 @@ fn a_runpath_reference_keeps_its_store_out_of_reclaim() {
         )
         .unwrap();
 
-    let (used, unreadable) = crate::commands::referenced_stores(&paths, &db).unwrap();
+    let (used, unreadable) = crate::install::referenced_stores(&paths, &db).unwrap();
     assert_eq!(
         unreadable, 0,
         "a readable database has no unreadable manifest"

@@ -7,6 +7,7 @@ pub(crate) mod process;
 pub(crate) mod sandbox;
 pub use config::{load_conf, Conf};
 pub(crate) use limits::apply_limits;
+pub(crate) use limits::ensure_free_space;
 pub use limits::{build_timeout_seconds, default_limits, set_limits, Limits};
 pub(crate) use process::{become_subreaper, stop_build_descendants, trusted_program, BUILD_PATH};
 pub use process::{capture_unprivileged, jobs, run_logged_as, run_unprivileged, set_jobs};
@@ -82,11 +83,20 @@ pub fn note(text: &str) {
 
 /// Reads a switch from the environment: only 1/true/yes/on turn it on.
 pub fn root_env_flag(name: &str) -> bool {
-    if !env_flag(name) {
+    if !raw_env_flag(name) {
         return false;
     }
+    running_as_root()
+}
+
+fn running_as_root() -> bool {
     // Safety: getuid and geteuid read the process credentials.
     unsafe { libc::getuid() == 0 && libc::geteuid() == 0 }
+}
+
+/// True when the process has real and effective uid zero.
+pub(crate) fn is_root() -> bool {
+    running_as_root()
 }
 
 /// Refuses to fork when other threads are running; a child of a threaded
@@ -99,23 +109,284 @@ pub(crate) fn require_single_threaded() -> anyhow::Result<()> {
     #[cfg(not(test))]
     {
         let count = std::fs::read_dir("/proc/self/task")
-            .map(|entries| entries.count())
-            .unwrap_or(0);
-        if count > 1 {
-            anyhow::bail!("refusing to fork with {count} threads running");
-        }
-        Ok(())
+            .context("counting process threads in /proc/self/task")?
+            .count();
+        require_single_threaded_with_count(count)
     }
 }
 
+fn require_single_threaded_with_count(count: usize) -> anyhow::Result<()> {
+    if count > 1 {
+        anyhow::bail!("refusing to fork with {count} threads running");
+    }
+    Ok(())
+}
+
+pub(crate) fn private_dir() -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let base = std::env::temp_dir();
+    for attempt in 0..64u32 {
+        let path = base.join(format!("portalis-{}-{attempt}", std::process::id()));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", path.display()));
+            }
+        }
+    }
+    bail!("no free temporary directory name under {}", base.display())
+}
+
+pub(crate) fn chown_tree(path: &Path, uid: u32, gid: u32) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        bail!("refusing to chown symlink {}", path.display());
+    }
+    if let Err(error) = std::os::unix::fs::lchown(path, Some(uid), Some(gid)) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error).with_context(|| format!("chown {}", path.display()));
+        }
+    }
+    for entry in walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .follow_root_links(false)
+    {
+        let entry = entry?;
+        let metadata = entry.path().symlink_metadata()?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.uid() != uid || metadata.gid() != gid {
+            if let Err(error) = std::os::unix::fs::lchown(entry.path(), Some(uid), Some(gid)) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error).with_context(|| format!("chown {}", entry.path().display()));
+                }
+            }
+        }
+        if entry.file_type().is_dir() {
+            let mode = metadata.permissions().mode() | 0o700;
+            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(mode))
+                .with_context(|| format!("setting the mode of {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn chown_dir(path: &Path, uid: u32, gid: u32) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let metadata =
+        std::fs::symlink_metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("refusing to chown non-directory {}", path.display());
+    }
+    let name = CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("invalid path {}", path.display()))?;
+    // Safety: the C string is valid for the duration of the call.
+    if unsafe { libc::chown(name.as_ptr(), uid, gid) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("chown {}", path.display()));
+    }
+    Ok(())
+}
+
+pub(crate) fn single_directory(root: &Path) -> Result<std::path::PathBuf> {
+    let mut directories = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            directories.push(entry.path());
+        }
+    }
+    match directories.len() {
+        1 => Ok(directories.remove(0)),
+        0 => bail!("archive has no top-level directory"),
+        _ => bail!("archive has multiple top-level directories; set source.dir"),
+    }
+}
+
+pub(crate) fn normalise_relative(path: &str) -> String {
+    let mut rest = path.trim_start_matches('/');
+    while let Some(stripped) = rest.strip_prefix("./") {
+        rest = stripped.trim_start_matches('/');
+    }
+    rest.to_string()
+}
+
+pub(crate) fn declared_groups(
+    paths: &crate::paths::Paths,
+    allowed_setgid: &[String],
+) -> Result<std::collections::HashMap<String, u32>> {
+    let mut groups = std::collections::HashMap::new();
+    for entry in allowed_setgid {
+        let (path, group) = entry
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("install.setgid entry {entry} names no group"))?;
+        let gid = if group.chars().all(|character| character.is_ascii_digit()) {
+            group
+                .parse::<u32>()
+                .with_context(|| format!("install.setgid gid {group} does not fit in 32 bits"))?
+        } else {
+            resolve_group(paths, group)?
+        };
+        groups.insert(normalise_relative(path), gid);
+    }
+    Ok(groups)
+}
+
+pub(crate) fn check_setgid_groups(
+    paths: &crate::paths::Paths,
+    allowed_setgid: &[String],
+) -> Result<()> {
+    declared_groups(paths, allowed_setgid)?;
+    Ok(())
+}
+
+fn resolve_group(paths: &crate::paths::Paths, name: &str) -> Result<u32> {
+    let file = paths.target_root().join("etc/group");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "the system has no group named {name} ({} is missing)",
+                file.display()
+            )
+        }
+        Err(error) => return Err(error).with_context(|| format!("reading {}", file.display())),
+    };
+    for line in text.lines() {
+        let mut fields = line.split(':');
+        if fields.next() != Some(name) {
+            continue;
+        }
+        let _password = fields.next();
+        let gid = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("{} has a short line for {name}", file.display()))?;
+        return gid
+            .trim()
+            .parse::<u32>()
+            .with_context(|| format!("gid for {name} in {}", file.display()));
+    }
+    bail!("the system has no group named {name} in {}", file.display())
+}
+
 pub fn env_flag(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(value) => matches!(
+    if root_only_override(name) {
+        return root_env_flag(name);
+    }
+    raw_env_flag(name)
+}
+
+fn raw_env_flag(name: &str) -> bool {
+    parse_env_flag(std::env::var(name).ok())
+}
+
+fn parse_env_flag(value: Option<String>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
-        ),
-        Err(_) => false,
+        )
+    })
+}
+
+fn root_only_override(name: &str) -> bool {
+    matches!(
+        name,
+        "PORTALIS_ALLOW_UNSIGNED"
+            | "PORTALIS_ALLOW_PATH_LEAK"
+            | "PORTALIS_ALLOW_UNVERIFIED"
+            | "PORTALIS_ALLOW_WRITABLE_PARENT"
+            | "PORTALIS_ALLOW_PROTECTED_PATHS"
+            | "PORTALIS_ROOT_BUILD"
+            | "PORTALIS_KEEP_PRIVILEGED"
+            | "PORTALIS_NO_BWRAP"
+            | "PORTALIS_WIDE_READ"
+    )
+}
+
+pub(crate) fn report_security_overrides() {
+    const OVERRIDES: &[&str] = &[
+        "PORTALIS_ALLOW_UNSIGNED",
+        "PORTALIS_ALLOW_PATH_LEAK",
+        "PORTALIS_ALLOW_UNVERIFIED",
+        "PORTALIS_ALLOW_WRITABLE_PARENT",
+        "PORTALIS_ALLOW_PROTECTED_PATHS",
+        "PORTALIS_ROOT_BUILD",
+        "PORTALIS_KEEP_PRIVILEGED",
+        "PORTALIS_NO_BWRAP",
+        "PORTALIS_WIDE_READ",
+        "PORTALIS_FORCE",
+        "PORTALIS_UPDATE_PIN",
+        "PORTALIS_DRY_RUN",
+        "PORTALIS_LOCAL",
+    ];
+    let active: Vec<_> = OVERRIDES
+        .iter()
+        .copied()
+        .filter(|name| root_env_flag(name))
+        .collect();
+    if !active.is_empty() {
+        eprintln!(
+            "warning: root-only security overrides active: {}",
+            active.join(", ")
+        );
     }
+}
+
+/// Creates a new file readable and writable by its owner only.
+pub(crate) fn create_private(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))
+}
+
+/// Reads a regular file without following its final path component.
+pub(crate) fn read_regular_nofollow(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    if !file
+        .metadata()
+        .with_context(|| format!("reading metadata for {}", path.display()))?
+        .is_file()
+    {
+        bail!("{} is not a regular file", path.display());
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(contents)
+}
+
+/// Opens a private file for writing, creating or truncating it.
+pub(crate) fn open_private(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))
 }
 
 pub fn lock_state(state_dir: &Path) -> Result<StateLock> {
@@ -128,7 +399,7 @@ pub fn lock_state(state_dir: &Path) -> Result<StateLock> {
         .write(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
     let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
@@ -222,6 +493,29 @@ mod tests {
     use crate::util::sandbox::{network_left_open, read_only_view};
 
     #[test]
+    fn single_thread_guard_checks_the_supplied_count() {
+        assert!(super::require_single_threaded_with_count(1).is_ok());
+        assert!(super::require_single_threaded_with_count(2).is_err());
+    }
+
+    #[test]
+    fn security_overrides_are_registered_as_root_only() {
+        for name in [
+            "PORTALIS_ALLOW_UNSIGNED",
+            "PORTALIS_ALLOW_PATH_LEAK",
+            "PORTALIS_ALLOW_UNVERIFIED",
+            "PORTALIS_ALLOW_WRITABLE_PARENT",
+            "PORTALIS_ALLOW_PROTECTED_PATHS",
+            "PORTALIS_ROOT_BUILD",
+            "PORTALIS_KEEP_PRIVILEGED",
+            "PORTALIS_NO_BWRAP",
+            "PORTALIS_WIDE_READ",
+        ] {
+            assert!(super::root_only_override(name), "{name} was not gated");
+        }
+    }
+
+    #[test]
     fn the_build_view_never_mounts_the_whole_root() {
         for (host, inside) in read_only_view() {
             assert_ne!(host, "/", "the host root was mounted: {inside}");
@@ -260,24 +554,18 @@ mod tests {
     #[test]
     fn only_a_truthy_value_turns_a_switch_on() {
         for value in ["0", "", "false", "no", "off", " 0 "] {
-            std::env::set_var("PORTALIS_TEST_FLAG", value);
             assert!(
-                !super::env_flag("PORTALIS_TEST_FLAG"),
+                !super::parse_env_flag(Some(value.to_string())),
                 "{value:?} enabled the switch"
             );
         }
         for value in ["1", "true", "YES", " on "] {
-            std::env::set_var("PORTALIS_TEST_FLAG", value);
             assert!(
-                super::env_flag("PORTALIS_TEST_FLAG"),
+                super::parse_env_flag(Some(value.to_string())),
                 "{value:?} did not enable it"
             );
         }
-        std::env::remove_var("PORTALIS_TEST_FLAG");
-        assert!(
-            !super::env_flag("PORTALIS_TEST_FLAG"),
-            "an unset switch was on"
-        );
+        assert!(!super::parse_env_flag(None), "an unset switch was on");
     }
 
     use super::*;
@@ -382,6 +670,7 @@ quoted = \"keep # inside\"
             read: Vec::new(),
             deps: Vec::new(),
             workspace: None,
+            store: None,
         };
         let mut log = std::fs::File::create(dir.path().join("log")).unwrap();
         let target = writable.join("ok");
@@ -422,6 +711,7 @@ quoted = \"keep # inside\"
             read: Vec::new(),
             deps: Vec::new(),
             workspace: None,
+            store: None,
         };
         let allowed = run_logged_as(
             "sh",

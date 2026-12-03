@@ -1,12 +1,21 @@
 //! Turning what the caller asked for into the recipe and paths an install uses.
 use anyhow::{bail, Context, Result};
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use crate::db;
 use crate::paths::Paths;
 use crate::recipe;
 use crate::{derive, paths, util};
+
+fn trusted_sidecar(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    metadata.file_type().is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+}
 
 /// A basic recipe for a source archive that had no matching recipe. The user
 /// fills in dependencies, flags and the remaining build options.
@@ -79,6 +88,71 @@ type RecipeScan = (
     Vec<RecipeMatch>,
     Vec<(String, PathBuf, String)>,
 );
+type SidecarRecipe = (recipe::Recipe, PathBuf);
+type ResolvedTarget = (
+    String,
+    Option<derive::Derived>,
+    Option<PendingRecipe>,
+    Option<SidecarRecipe>,
+);
+
+fn sidecar_recipe(archive: &std::path::Path) -> Result<Option<(String, PathBuf)>> {
+    let Some(parent) = archive.parent() else {
+        return Ok(None);
+    };
+    let file_name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("{} has no file name", archive.display()))?;
+    let mut directories = vec![parent.to_path_buf()];
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            directories.push(entry.path());
+        }
+    }
+    let mut matches = Vec::new();
+    for directory in directories {
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            if entry.path().extension().and_then(|value| value.to_str()) != Some("port")
+                || !entry.file_type()?.is_file()
+                || !trusted_sidecar(&entry.path())
+            {
+                continue;
+            }
+            let Ok(recipe) = recipe::Recipe::load(&entry.path()) else {
+                continue;
+            };
+            if recipe.source.file == file_name {
+                matches.push((recipe.package.name, entry.path()));
+            }
+        }
+    }
+    if matches.len() > 1 {
+        bail!(
+            "multiple declaration sidecars match {}; refusing to choose one",
+            archive.display()
+        );
+    }
+    Ok(matches.pop())
+}
+
+pub(crate) fn sidecar_recipe_for(archive: &std::path::Path) -> Result<Option<recipe::Recipe>> {
+    let Some((_name, path)) = sidecar_recipe(archive)? else {
+        return Ok(None);
+    };
+    let recipe = recipe::Recipe::load(&path)?;
+    let sha = util::sha256_file(archive)?;
+    if recipe.source.sha256 != sha {
+        anyhow::bail!(
+            "declaration {} does not match {}; run `moirse config set` again",
+            path.display(),
+            archive.display()
+        );
+    }
+    Ok(Some(recipe))
+}
 
 fn scan_recipes(paths: &Paths, file_name: &str) -> Result<RecipeScan> {
     let mut exact: Option<(String, PathBuf)> = None;
@@ -193,20 +267,41 @@ pub(crate) fn resolve_target(
     paths: &Paths,
     target: &str,
     keep_privileged: bool,
-) -> Result<(String, Option<derive::Derived>, Option<PendingRecipe>)> {
+) -> Result<ResolvedTarget> {
     let (path, file_name, sha) = archive_input(target)?;
+    if let Some((name, recipe_path)) = sidecar_recipe(&path)? {
+        let recipe = recipe::Recipe::load(&recipe_path)?;
+        let pending = (recipe.source.sha256 != sha).then(|| PendingRecipe {
+            path: recipe_path.clone(),
+            version: version_from_file(&file_name, &name),
+            file: file_name.clone(),
+            sha: sha.clone(),
+        });
+        return Ok((name, None, pending, Some((recipe, recipe_path))));
+    }
     let (exact, matching, broken) = scan_recipes(paths, &file_name)?;
     let Some((name, recipe_path)) =
         select_recipe(paths, &file_name, &path, exact, matching, &broken)?
     else {
         // nothing declares this archive: import it as a prebuilt package
         let derived = derive::for_archive(&path, keep_privileged)?;
-        if let Some(marker) = derived.source_like.as_deref() {
+        let source_marker = derived
+            .source_like
+            .clone()
+            .filter(|_| !file_name.ends_with(".deb"));
+        if let Some(marker) = source_marker {
             let recipes = paths.recipes();
-            fs::create_dir_all(&recipes)
-                .with_context(|| format!("creating {}", recipes.display()))?;
-            let recipe_path = recipes.join(format!("{}.port", derived.recipe.package.name));
+            if let Err(error) = fs::create_dir_all(&recipes) {
+                derived.discard();
+                return Err(error).with_context(|| format!("creating {}", recipes.display()));
+            }
+            let recipe_path = recipes.join(format!(
+                "{}.{}",
+                derived.recipe.package.name,
+                paths::RECIPE_EXTENSION
+            ));
             if recipe_path.exists() {
+                derived.discard();
                 bail!(
                     "no recipe matched {file_name}, and {} already exists; \
                      edit that recipe and run the install again",
@@ -214,8 +309,15 @@ pub(crate) fn resolve_target(
                 );
             }
             let text = basic_source_recipe(&derived, &file_name, &sha);
-            fs::write(&recipe_path, text)
-                .with_context(|| format!("writing {}", recipe_path.display()))?;
+            if let Err(error) = recipe::Recipe::parse(&text).and_then(|recipe| recipe.validate()) {
+                derived.discard();
+                bail!("generated recipe for {file_name} is invalid: {error:#}");
+            }
+            if let Err(error) = fs::write(&recipe_path, text) {
+                derived.discard();
+                return Err(error).with_context(|| format!("writing {}", recipe_path.display()));
+            }
+            derived.discard();
             bail!(
                 "no recipe matched {file_name}; it looks like a source archive ({marker}).\n  \
                  generated a basic recipe at {}\n  review build.system/install.prefix, verify source.sha256 against the upstream release, \
@@ -232,7 +334,12 @@ pub(crate) fn resolve_target(
             "warning: no .port recipe matched; import mode only unpacks files and never builds.\n  \
              If this is a source archive, add a recipe; otherwise import a prebuilt archive."
         );
-        return Ok((derived.recipe.package.name.clone(), Some(derived), None));
+        return Ok((
+            derived.recipe.package.name.clone(),
+            Some(derived),
+            None,
+            None,
+        ));
     };
     let recipe = recipe::Recipe::load(&recipe_path)?;
     let pending = (recipe.source.sha256 != sha).then(|| PendingRecipe {
@@ -241,7 +348,7 @@ pub(crate) fn resolve_target(
         file: file_name.clone(),
         sha: sha.clone(),
     });
-    Ok((name, None, pending))
+    Ok((name, None, pending, None))
 }
 
 /// Architecture segments a package name may carry, including the host's own.
@@ -263,9 +370,7 @@ pub(crate) const ARCH_SEGMENTS: &[&str] = &[
 
 pub(crate) fn version_from_file(file_name: &str, package: &str) -> Option<String> {
     let mut stem = file_name;
-    for suffix in [
-        ".tar.zst", ".tar.xz", ".tar.gz", ".tar.bz2", ".tgz", ".zip", ".tar",
-    ] {
+    for suffix in [".tar.zst", ".tar.xz", ".tar.gz", ".tar.bz2", ".tgz", ".tar"] {
         if let Some(rest) = stem.strip_suffix(suffix) {
             stem = rest;
             break;
@@ -288,8 +393,21 @@ pub(crate) fn version_from_file(file_name: &str, package: &str) -> Option<String
 }
 
 pub(crate) fn backup_recipe(path: &std::path::Path) -> Result<()> {
-    let backup = path.with_extension(format!("port.bak-{}", crate::clock::compact()));
-    std::fs::copy(path, &backup)?;
+    let backup = path.with_extension(format!(
+        "{}.bak-{}",
+        paths::RECIPE_EXTENSION,
+        crate::clock::compact()
+    ));
+    let metadata =
+        std::fs::symlink_metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        bail!("recipe is not a regular file: {}", path.display());
+    }
+    let mut input =
+        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut output = crate::util::create_private(&backup)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
     say!("recipe   backup {}", backup.display());
     Ok(())
 }
@@ -300,16 +418,37 @@ pub(crate) fn update_recipe_source(
     file: &str,
     sha: &str,
 ) -> Result<()> {
-    let text = std::fs::read_to_string(path)?;
+    let text = String::from_utf8(crate::util::read_regular_nofollow(path)?)
+        .with_context(|| format!("{} is not UTF-8", path.display()))?;
     if file.chars().any(char::is_control) || file.contains('#') {
         anyhow::bail!("the source file name cannot be written into a recipe: {file:?}");
     }
     let mut out = String::new();
+    let mut block: Option<String> = None;
     for line in text.lines() {
-        let key = line
-            .split_once('=')
+        if let Some(marker) = block.as_deref() {
+            out.push_str(line);
+            out.push('\n');
+            if line.trim_end() == marker {
+                block = None;
+            }
+            continue;
+        }
+        let parsed = line.split_once('=');
+        let key = parsed
+            .as_ref()
             .map(|(key, _)| key.trim())
             .unwrap_or_default();
+        let raw = parsed
+            .as_ref()
+            .map(|(_, raw)| raw.trim())
+            .unwrap_or_default();
+        if let Some(marker) = raw.strip_prefix("<<") {
+            block = Some(marker.trim().to_string());
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
         match key {
             "package.version" if version.is_some() => {
                 out.push_str(&format!(
@@ -325,11 +464,16 @@ pub(crate) fn update_recipe_source(
             }
         }
     }
+    if block.is_some() {
+        anyhow::bail!("the recipe has an unterminated block");
+    }
     let parsed = recipe::Recipe::parse(&out)
         .map_err(|error| anyhow::anyhow!("updated recipe is invalid: {error:#}"))?;
     parsed.validate()?;
-    let tmp = path.with_extension("port.new");
-    std::fs::write(&tmp, out)?;
+    let tmp = path.with_extension(format!("{}.new", paths::RECIPE_EXTENSION));
+    let mut file = crate::util::create_private(&tmp)?;
+    file.write_all(out.as_bytes())?;
+    file.sync_all()?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }

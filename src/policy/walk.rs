@@ -1,7 +1,7 @@
-//! Walking a link target one component at a time, without following anything
-//! outside the root.
+//! Walking a link target one component at a time. Absolute targets restart at
+//! `/`; relative targets stay under the target root.
 
-use super::targets::{allow_protected_paths, is_protected_link_target, is_protected_path};
+use super::targets::{is_protected_link_target, is_protected_path};
 use super::trust::{
     check_component_trust, check_store_boundary, trusted_directory, ComponentTrust,
 };
@@ -362,7 +362,7 @@ pub(super) fn finish_target_validation(
     if resolved == Path::new("/") {
         bail!("link target points at the live root");
     }
-    if !allow_protected_paths() {
+    if !crate::policy::allow_protected_links() {
         let relative = resolved.strip_prefix(target_root).unwrap_or(&resolved);
         let text = format!("/{}", relative.display())
             .trim_end_matches('/')

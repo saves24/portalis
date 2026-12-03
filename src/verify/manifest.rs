@@ -125,7 +125,6 @@ pub(super) fn manifest_problems(
     db: &Db,
     paths: &Paths,
     pkg: &crate::db::PackageRow,
-    _legacy: bool,
 ) -> Result<usize> {
     let mut problems = 0usize;
     let signature = pkg.signature.as_deref().filter(|sig| !sig.is_empty());
@@ -154,6 +153,19 @@ pub(super) fn manifest_problems(
                 );
                 problems += 1;
             }
+        } else if crate::util::env_flag("PORTALIS_ALLOW_UNVERIFIED") {
+            say!(
+                "note     {} has no recorded manifest \
+                 (PORTALIS_ALLOW_UNVERIFIED=1)",
+                pkg.name
+            );
+        } else {
+            say!(
+                "UNVERIFIED {} has no recorded manifest; reinstall it, \
+                 or set PORTALIS_ALLOW_UNVERIFIED=1",
+                pkg.name
+            );
+            problems += 1;
         }
         return Ok(problems);
     };

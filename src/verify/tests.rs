@@ -35,3 +35,47 @@ fn leftovers_without_an_owner_are_reported() {
     assert!(leftover_problems(&db, &paths).unwrap().len() == 1);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn a_package_without_a_manifest_or_files_is_not_clean() {
+    let (root, paths, db) = scratch("unverified");
+    db.conn()
+        .execute(
+            "INSERT INTO packages \
+             (name, version, store_path, recipe_sha256, manifest_digest, installed_at, build_log) \
+             VALUES ('fake', '1.0', '/tmp/fake', 'aa', 'deadbeef', 'now', 'log')",
+            [],
+        )
+        .unwrap();
+    let pkg = db.package("fake").unwrap().expect("package row");
+    let problems = super::manifest::manifest_problems(&db, &paths, &pkg).unwrap();
+    assert_eq!(problems, 1, "an empty package was reported clean");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_package_with_files_but_no_manifest_is_not_clean() {
+    let (root, paths, db) = scratch("manifestless-files");
+    db.conn()
+        .execute(
+            "INSERT INTO packages \
+             (name, version, store_path, recipe_sha256, manifest_digest, installed_at, build_log) \
+             VALUES ('fake', '1.0', '/tmp/fake', 'aa', 'deadbeef', 'now', 'log')",
+            [],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO files (pkg, path, sha256, link_target, mode) \
+             VALUES ('fake', '/usr/bin/fake', 'aa', '/tmp/fake/usr/bin/fake', 420)",
+            [],
+        )
+        .unwrap();
+    let pkg = db.package("fake").unwrap().expect("package row");
+    let problems = super::manifest::manifest_problems(&db, &paths, &pkg).unwrap();
+    assert_eq!(
+        problems, 1,
+        "a manifestless package with files was reported clean"
+    );
+    let _ = fs::remove_dir_all(root);
+}
