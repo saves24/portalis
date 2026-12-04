@@ -107,10 +107,10 @@ impl Db {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         // rollback journal: no shared-memory file next to the database
         if let Err(error) = conn.pragma_update(None, "journal_mode", "DELETE") {
-            eprintln!(
-                "warning: the package database keeps its current journal mode ({error}); \
+            crate::util::warn(format_args!(
+                "the package database keeps its current journal mode ({error}); \
                  other accounts may be unable to read it"
-            );
+            ));
         }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS packages (
@@ -202,9 +202,9 @@ impl Db {
                 |row| row.get(0),
             )?;
             if duplicates > 0 {
-                eprintln!(
-                    "warning: {table} records {duplicates} path(s) more than once; the unique index is not created"
-                );
+                crate::util::warn(format_args!(
+                    "{table} records {duplicates} path(s) more than once; the unique index is not created"
+                ));
                 continue;
             }
             self.conn.execute_batch(&format!(

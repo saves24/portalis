@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::Path;
 
-use crate::util::normalise_relative;
+use crate::util::normalize_relative;
 
 /// Counts every name that points at one inode below `root`.
 fn inode_names(root: &std::path::Path) -> std::collections::HashMap<(u64, u64), u64> {
@@ -23,7 +23,7 @@ fn inode_names(root: &std::path::Path) -> std::collections::HashMap<(u64, u64), 
     counts
 }
 
-pub(super) fn normalise_owner(
+pub(super) fn normalize_owner(
     path: &Path,
     allowed_setuid: &[String],
     groups: &std::collections::HashMap<String, u32>,
@@ -68,7 +68,7 @@ pub(super) fn normalise_owner(
             let names = aliases.get(&(meta.dev(), meta.ino())).copied().unwrap_or(0);
             if names < meta.nlink() {
                 bail!(
-                    "refusing to normalise the hard-linked entry {}: {} link(s) outside the tree",
+                    "refusing to normalize the hard-linked entry {}: {} link(s) outside the tree",
                     entry.path().display(),
                     meta.nlink() - names
                 );
@@ -86,7 +86,7 @@ pub(super) fn normalise_owner(
         }
         let declared_suid = allowed_setuid
             .iter()
-            .any(|p| normalise_relative(p) == relative);
+            .any(|p| normalize_relative(p) == relative);
         let declared_sgid = groups.contains_key(&relative);
         if meta.file_type().is_file() {
             // privileged bits apply only where the recipe declares them

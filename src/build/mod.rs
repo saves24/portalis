@@ -1,8 +1,9 @@
 #[cfg(test)]
 use crate::archive::collect_files;
+use crate::build_types::BinaryJob;
+pub use crate::build_types::BuildOutcome;
 use crate::paths::Paths;
 use crate::recipe::Recipe;
-pub use crate::stage::BuildOutcome;
 use crate::stage::{
     build_user, identify, install_binary, seal, unpack_user, Identified, Plan, SealInputs,
 };
@@ -15,14 +16,15 @@ mod local_flags;
 mod source;
 mod validate;
 
+pub use crate::build_types::LocalFlags;
+#[cfg(test)]
+pub(crate) use crate::build_types::{prune_logs, recipe_hash};
 use anyhow::{bail, Context, Result};
 use env::{
     base_envs, check_scrubbed, compiler_envs, dependency_mounts, log_limits, prepare_stage,
     refresh_makeflags, sandbox_policy, scrub_logger,
 };
-pub(crate) use housekeeping::prune_logs;
-pub use local_flags::{load_local_flags, local_config_path, LocalFlags};
-pub(crate) use source::recipe_hash;
+pub use local_flags::{load_local_flags, local_config_path};
 use source::unpack_source;
 use std::fs;
 use std::io::Write;
@@ -38,7 +40,9 @@ impl Drop for BuildDescendants {
             return;
         };
         if let Err(error) = util::stop_build_descendants(uid) {
-            eprintln!("warning: a process the build left behind was not stopped: {error:#}");
+            crate::util::warn(format_args!(
+                "a process the build left behind was not stopped: {error:#}"
+            ));
         }
     }
 }
@@ -59,10 +63,10 @@ fn apply_patches(
         fs::write(&path, &patch.content)?;
         if let Some((uid, gid)) = fs_creds {
             if let Err(error) = util::chown_tree(&dir, uid, gid) {
-                eprintln!(
-                    "warning: cannot hand {} to the build user: {error}",
+                crate::util::warn(format_args!(
+                    "cannot hand {} to the build user: {error}",
                     dir.display()
-                );
+                ));
             }
         }
         let sha = util::sha256_bytes(patch.content.as_bytes());
@@ -233,23 +237,7 @@ fn open_workspace(paths: &Paths, log_path: &Path, log: &mut std::fs::File) -> Re
     })
 }
 
-/// The inputs of one prebuilt package import.
-pub(crate) struct BinaryJob<'a> {
-    pub(crate) recipe: &'a Recipe,
-    pub(crate) source: &'a mut std::fs::File,
-    pub(crate) source_sha: &'a str,
-    pub(crate) recipe_sha: &'a str,
-    pub(crate) source_path: &'a Path,
-    pub(crate) paths: &'a Paths,
-    pub(crate) log_path: &'a Path,
-    pub(crate) work: &'a Path,
-    pub(crate) scrub_paths: bool,
-    pub(crate) scrub_map: &'a [(String, String)],
-    pub(crate) local: Option<&'a LocalFlags>,
-    pub(crate) allow_path_leak: bool,
-    pub(crate) log: &'a mut std::fs::File,
-}
-
+/// Builds a prebuilt package from the shared import inputs.
 fn build_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
     install_binary(job)
 }

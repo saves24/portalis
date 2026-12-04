@@ -1,6 +1,6 @@
 [package]
 name = "portalis"
-version = "0.1.3"
+version = "0.1.31"
 edition = "2021"
 description = "Offline, hash-locked package manager with a Nix-style store"
 license = "MIT"
@@ -21,11 +21,7 @@ sha2 = "0.10"
 tempfile = "3"
 walkdir = "2"
 goblin = "0.10.7"
-zstd = "0.13"
 zeroize = "1"
-
-[build-dependencies]
-sha2 = "0.10"
 
 [profile.release]
 lto = true

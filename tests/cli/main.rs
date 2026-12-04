@@ -19,6 +19,41 @@ struct Sandbox {
     _tmp: tempfile::TempDir,
 }
 
+/// Every control variable the binary reads. Tests must not inherit any of
+/// these from the developer's shell; each test starts from a clean set and
+/// opts in explicitly.
+const PORTALIS_CONTROL_VARS: &[&str] = &[
+    "PORTALIS_ALLOW_PATH_LEAK",
+    "PORTALIS_ALLOW_PROTECTED_PATHS",
+    "PORTALIS_ALLOW_SKIP",
+    "PORTALIS_ALLOW_SKIP_HOST_CONFIG",
+    "PORTALIS_ALLOW_UNSIGNED",
+    "PORTALIS_ALLOW_UNVERIFIED",
+    "PORTALIS_ALLOW_WRITABLE_PARENT",
+    "PORTALIS_APPLY_PENDING",
+    "PORTALIS_BUILD_TIMEOUT",
+    "PORTALIS_DRY_RUN",
+    "PORTALIS_FORCE",
+    "PORTALIS_FUZZ_ROUNDS",
+    "PORTALIS_JSON",
+    "PORTALIS_KEEP_PRIVILEGED",
+    "PORTALIS_LOCAL",
+    "PORTALIS_LOCK_TIMEOUT",
+    "PORTALIS_MAX_UNPACKED",
+    "PORTALIS_NO_BWRAP",
+    "PORTALIS_REBUILD",
+    "PORTALIS_ROOT",
+    "PORTALIS_ROOT_BUILD",
+    "PORTALIS_UPDATE_PIN",
+    "PORTALIS_WIDE_READ",
+];
+
+fn clear_portalis_environment(command: &mut Command) {
+    for name in PORTALIS_CONTROL_VARS {
+        command.env_remove(name);
+    }
+}
+
 impl Sandbox {
     fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -39,20 +74,26 @@ impl Sandbox {
         Self { root, _tmp: tmp }
     }
 
-    fn command(&self) -> Command {
+    fn base_command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_portalis"));
+        clear_portalis_environment(&mut command);
+        command.env("PORTALIS_ROOT", &self.root);
         command
-            .env("PORTALIS_ROOT", &self.root)
-            .env("PORTALIS_NO_BWRAP", "1")
-            .env_remove("PORTALIS_APPLY_PENDING")
-            .env_remove("PORTALIS_FORCE")
-            .env_remove("PORTALIS_ALLOW_UNSIGNED")
-            .env_remove("PORTALIS_LOCAL")
-            .env_remove("PORTALIS_DRY_RUN")
-            .env_remove("PORTALIS_KEEP_PRIVILEGED")
-            .env_remove("PORTALIS_UPDATE_PIN")
-            .env_remove("PORTALIS_ALLOW_PATH_LEAK")
-            .env_remove("PORTALIS_JSON");
+    }
+
+    /// A command for a wrapper such as `timeout`; the child inherits the same
+    /// clean environment as the portalis binary.
+    fn wrapper(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        clear_portalis_environment(&mut command);
+        command.env("PORTALIS_ROOT", &self.root);
+        command.env("PORTALIS_NO_BWRAP", "1");
+        command
+    }
+
+    fn command(&self) -> Command {
+        let mut command = self.base_command();
+        command.env("PORTALIS_NO_BWRAP", "1");
         command
     }
 
@@ -65,17 +106,7 @@ impl Sandbox {
 
     /// The same command, but with the build sandbox left switched on.
     fn sandboxed(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_portalis"))
-            .env("PORTALIS_ROOT", &self.root)
-            .env_remove("PORTALIS_NO_BWRAP")
-            .env_remove("PORTALIS_APPLY_PENDING")
-            .env_remove("PORTALIS_FORCE")
-            .env_remove("PORTALIS_ALLOW_UNSIGNED")
-            .env_remove("PORTALIS_LOCAL")
-            .env_remove("PORTALIS_DRY_RUN")
-            .env_remove("PORTALIS_KEEP_PRIVILEGED")
-            .env_remove("PORTALIS_UPDATE_PIN")
-            .env_remove("PORTALIS_ALLOW_PATH_LEAK")
+        self.base_command()
             .args(args)
             .output()
             .expect("running portalis")
@@ -199,7 +230,17 @@ impl Tmpfs {
 
 impl Drop for Tmpfs {
     fn drop(&mut self) {
-        let _ = Command::new("umount").arg(&self.0).status();
+        match Command::new("umount").arg(&self.0).status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => eprintln!(
+                "warning: unmounting test tmpfs {} failed with {status}",
+                self.0.display()
+            ),
+            Err(error) => eprintln!(
+                "warning: could not unmount test tmpfs {}: {error}",
+                self.0.display()
+            ),
+        }
     }
 }
 
@@ -645,6 +686,43 @@ fn raw_archive(sb: &Sandbox, file_name: &str, members: &[(&str, &[u8])]) -> Path
     fs::create_dir_all(archive.parent().unwrap()).expect("fixture directory");
     fs::write(&archive, raw_tar(members)).expect("write raw tar");
     archive
+}
+
+fn write_unverified_recipe(sb: &Sandbox, name: &str, version: &str, archive: &Path) {
+    write_unverified_recipe_with(sb, name, version, archive, "")
+}
+
+fn write_unverified_recipe_with(
+    sb: &Sandbox,
+    name: &str,
+    version: &str,
+    archive: &Path,
+    extra: &str,
+) {
+    let file_name = archive.file_name().expect("archive name").to_string_lossy();
+    let recipe = format!(
+        "package.name = {name}\n\
+         package.version = {version}\n\
+         package.allow_unverified = true\n\
+         source.kind = binary\n\
+         source.file = {file_name}\n\
+         source.sha256 = {}\n\
+         build.system = custom\n\
+         install.prefix = /\n\
+         {extra}",
+        sha256_file(archive)
+    );
+    fs::create_dir_all(sb.recipe_dir()).expect("recipe directory");
+    let sidecar = archive
+        .parent()
+        .expect("archive parent")
+        .join(format!("{name}.port"));
+    let target = if archive.extension().and_then(|ext| ext.to_str()) == Some("deb") {
+        sidecar
+    } else {
+        sb.recipe_dir().join(format!("{name}.port"))
+    };
+    fs::write(target, recipe).expect("write recipe");
 }
 
 fn fixture_from_raw_tar(sb: &Sandbox, name: &str, members: &[(&str, &[u8])]) -> PathBuf {

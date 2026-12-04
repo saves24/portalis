@@ -41,6 +41,7 @@ fn a_broken_recipe_for_another_package_does_not_block_an_import() {
         raw_tar_full(&[("usr/bin/prefix-tool", b"binary\n".as_slice(), 0o755, 0)]),
     )
     .expect("write archive");
+    write_unverified_recipe(&sb, "prefix-tool", "1.0", &archive);
 
     sb.ok(&["install", archive.to_str().unwrap()]);
     assert!(

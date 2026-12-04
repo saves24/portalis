@@ -1,6 +1,5 @@
-//! Chores around a build: the ceilings a step runs under, and pruning old logs.
+//! Chores around a build: the ceilings a step runs under.
 use anyhow::{Context, Result};
-use std::fs;
 use std::path::Path;
 
 use crate::paths::Paths;
@@ -46,22 +45,4 @@ pub(super) fn apply_resource_limits(paths: &Paths, work: &Path) -> Result<util::
     }
     util::set_limits(limits);
     Ok(limits)
-}
-
-pub(crate) fn prune_logs(paths: &Paths, name: &str, version: &str, keep: usize) {
-    let prefix = format!("{name}-{version}-");
-    let Ok(entries) = fs::read_dir(paths.logs()) else {
-        return;
-    };
-    let mut logs: Vec<_> = entries
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .collect();
-    if logs.len() <= keep {
-        return;
-    }
-    logs.sort_by_key(|entry| entry.metadata().and_then(|m| m.modified()).ok());
-    for entry in logs.iter().take(logs.len() - keep) {
-        let _ = fs::remove_file(entry.path());
-    }
 }

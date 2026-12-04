@@ -33,10 +33,10 @@ pub(crate) fn repair_links(db: &Db, paths: &Paths) -> Result<()> {
             match crate::recipe::Recipe::load(&recipe_path) {
                 Ok(recipe) => recipe.files.preserve,
                 Err(error) => {
-                    eprintln!(
-                        "warning: links for {} were not repaired: {error:#}",
+                    crate::util::warn(format_args!(
+                        "links for {} were not repaired: {error:#}",
                         pkg.name
-                    );
+                    ));
                     continue;
                 }
             }
@@ -64,10 +64,10 @@ pub(crate) fn repair_links(db: &Db, paths: &Paths) -> Result<()> {
                     let current = match fs::read_link(&live) {
                         Ok(target) => target.to_string_lossy().to_string(),
                         Err(error) => {
-                            eprintln!(
-                                "warning: {} could not be read ({error}); it is pointed at its store path",
+                            crate::util::warn(format_args!(
+                                "{} could not be read ({error}); it is pointed at its store path",
                                 live.display()
-                            );
+                            ));
                             String::new()
                         }
                     };

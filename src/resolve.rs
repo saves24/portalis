@@ -172,7 +172,10 @@ fn scan_recipes(paths: &Paths, file_name: &str) -> Result<RecipeScan> {
                     .map(|stem| stem.to_string_lossy().to_string())
                     .unwrap_or_default();
                 broken.push((stem, recipe_path.clone(), format!("{error:#}")));
-                eprintln!("warning: skipping {}: {error:#}", recipe_path.display());
+                crate::util::warn(format_args!(
+                    "skipping {}: {error:#}",
+                    recipe_path.display()
+                ));
                 continue;
             }
         };
@@ -325,21 +328,11 @@ pub(crate) fn resolve_target(
                 recipe_path.display()
             );
         }
-        say!(
-            "import   {} {} (no recipe; prebuilt package)",
-            derived.recipe.package.name,
-            derived.recipe.package.version
+        derived.discard();
+        bail!(
+            "no recipe matched {file_name}; prebuilt packages require a .port recipe\n  \
+             set source.file and source.sha256, then set package.allow_unverified = true after verifying the archive"
         );
-        eprintln!(
-            "warning: no .port recipe matched; import mode only unpacks files and never builds.\n  \
-             If this is a source archive, add a recipe; otherwise import a prebuilt archive."
-        );
-        return Ok((
-            derived.recipe.package.name.clone(),
-            Some(derived),
-            None,
-            None,
-        ));
     };
     let recipe = recipe::Recipe::load(&recipe_path)?;
     let pending = (recipe.source.sha256 != sha).then(|| PendingRecipe {
@@ -484,6 +477,9 @@ pub(crate) fn config_bool(paths: &Paths, section: &str, key: &str) -> Result<boo
 }
 
 pub(crate) fn require_signature(paths: &Paths) -> Result<bool> {
+    // True when a Portalis manifest must verify with a trusted local key.
+    // This is local manifest trust; it does not validate an upstream package
+    // signature. Prebuilt archives are gated separately by allow_unverified.
     config_bool(paths, "security", "require_signature")
 }
 

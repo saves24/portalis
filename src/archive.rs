@@ -23,7 +23,7 @@ pub(crate) use stream::{decompress_to, decompressor, member_modes};
 
 pub(crate) use collect::{
     collect_dirs, collect_files, digest_of, marker_digest, marker_recipe, marker_text, marker_tree,
-    normalised_dir_mode, tree_digest, validate_source_symlinks,
+    normalized_dir_mode, tree_digest, validate_source_symlinks,
 };
 pub(crate) use copy::copy_tree;
 pub(crate) use cpio::extract_cpio;

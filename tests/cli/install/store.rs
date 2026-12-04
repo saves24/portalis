@@ -107,6 +107,7 @@ fn a_corrupt_database_is_reported_not_a_panic() {
         "dbcorrupt_1.0_amd64.deb",
         &[("usr/bin/dbcorrupt", b"binary\n".as_slice(), 0o755)],
     );
+    write_unverified_recipe(&sb, "dbcorrupt", "1.0", &archive);
     sb.ok(&["install", archive.to_str().unwrap()]);
     let db = sb.root.join("var/db/portalis/db.sqlite");
     assert!(db.exists(), "the install did not create a database");

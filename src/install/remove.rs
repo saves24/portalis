@@ -170,10 +170,10 @@ fn unlink_files(
                     }
                 }
                 Err(error) => {
-                    eprintln!(
-                        "warning: cannot read the link at {}: {error}",
+                    crate::util::warn(format_args!(
+                        "cannot read the link at {}: {error}",
                         live.display()
-                    );
+                    ));
                     kept += 1;
                 }
             },
@@ -247,10 +247,10 @@ fn purge_store(
         .map(|meta| meta.file_type().is_symlink())
         .unwrap_or(false)
     {
-        eprintln!(
-            "warning: {} was unlinked, but its store path is a symlink; the store was kept",
+        crate::util::warn(format_args!(
+            "{} was unlinked, but its store path is a symlink; the store was kept",
             pkg.name
-        );
+        ));
         return Ok(true);
     }
     let store = if store.exists() {
@@ -278,25 +278,25 @@ fn purge_store(
     }
     match keep {
         Some(reason) => {
-            eprintln!(
-                "warning: {} was unlinked, but {reason}; the store was kept",
+            crate::util::warn(format_args!(
+                "{} was unlinked, but {reason}; the store was kept",
                 pkg.name
-            );
+            ));
             store_kept = true;
         }
         None if still_in_generations(paths, db, &store) => {
-            eprintln!(
-                "warning: {} was unlinked, but a retained generation still refers to {}; \
+            crate::util::warn(format_args!(
+                "{} was unlinked, but a retained generation still refers to {}; \
                  the store was kept",
                 pkg.name, pkg.store_path
-            );
+            ));
             store_kept = true;
         }
         None if store == paths.store() || !store.starts_with(paths.store()) => {
-            eprintln!(
-                "warning: {} was unlinked, but {} is outside the store; it was kept",
+            crate::util::warn(format_args!(
+                "{} was unlinked, but {} is outside the store; it was kept",
                 pkg.name, pkg.store_path
-            );
+            ));
             store_kept = true;
         }
         None => match fs::remove_dir_all(&store) {
@@ -318,7 +318,9 @@ fn manifest_directories(db: &Db, name: &str) -> Result<Vec<crate::recipe::Manife
     match serde_json::from_str::<crate::recipe::BuildManifest>(&canonical) {
         Ok(manifest) => Ok(manifest.dirs),
         Err(error) => {
-            eprintln!("warning: manifest for {name} could not be read: {error:#}");
+            crate::util::warn(format_args!(
+                "manifest for {name} could not be read: {error:#}"
+            ));
             Ok(Vec::new())
         }
     }
@@ -343,7 +345,10 @@ fn remove_directories(target_root: &Path, directories: &[crate::recipe::Manifest
             continue;
         }
         if let Err(error) = remove_live_directory(target_root, &directory.path) {
-            eprintln!("warning: {} was not removed: {error:#}", directory.path);
+            crate::util::warn(format_args!(
+                "{} was not removed: {error:#}",
+                directory.path
+            ));
         }
     }
 }
@@ -351,7 +356,9 @@ fn remove_directories(target_root: &Path, directories: &[crate::recipe::Manifest
 /// Records the removal as a generation and prunes old ones.
 fn record_removal(db: &Db, paths: &Paths, name: &str) {
     if let Err(error) = db.snapshot(&format!("remove {name}")) {
-        eprintln!("warning: {name} was removed, but its generation record failed: {error:#}");
+        crate::util::warn(format_args!(
+            "{name} was removed, but its generation record failed: {error:#}"
+        ));
     }
     prune_after_write(db, paths);
 }
@@ -429,7 +436,9 @@ pub fn remove(name: &str, db: &Db, paths: &Paths, purge: bool, force: bool) -> R
         journal.commit()?;
     }
     if let Err(error) = remove_etc_link(paths, name) {
-        eprintln!("warning: the etc link for {name} was not removed: {error:#}");
+        crate::util::warn(format_args!(
+            "the etc link for {name} was not removed: {error:#}"
+        ));
     }
     remove_directories(&target_root, &directories);
     record_removal(db, paths, name);
@@ -446,7 +455,9 @@ pub fn remove(name: &str, db: &Db, paths: &Paths, purge: bool, force: bool) -> R
         say!("store    kept {} (use --purge to delete)", pkg.store_path);
     }
     if let Err(error) = db.clear_index() {
-        eprintln!("warning: the derived index could not be invalidated: {error:#}");
+        crate::util::warn(format_args!(
+            "the derived index could not be invalidated: {error:#}"
+        ));
     }
     crate::json::done(serde_json::json!({
         "package": name,

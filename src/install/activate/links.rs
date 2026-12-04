@@ -44,7 +44,7 @@ pub(crate) fn restore_created(target_root: &Path, created: &[(String, Previous)]
         })();
         if let Err(error) = step {
             failures += 1;
-            eprintln!("warning: {path} was not put back: {error:#}");
+            crate::util::warn(format_args!("{path} was not put back: {error:#}"));
         }
     }
     failures
@@ -160,10 +160,10 @@ pub(super) fn backup_existing(
     if let Err(error) = db.set_adopted(&pkg.name, path, &backup.to_string_lossy()) {
         // put the file back when the ledger did not record the adoption
         if let Err(restore) = move_file(&backup, live) {
-            eprintln!(
-                "warning: could not put {path} back: {restore}; the original stays at {}",
+            crate::util::warn(format_args!(
+                "could not put {path} back: {restore}; the original stays at {}",
                 backup.display()
-            );
+            ));
         }
         return Err(error);
     }
@@ -202,10 +202,10 @@ pub(super) fn rollback_created(
     }
     if let Some(backup) = backup {
         if let Err(restore) = move_file(backup, live) {
-            eprintln!(
-                "warning: could not put {path} back: {restore}; the original stays at {}",
+            crate::util::warn(format_args!(
+                "could not put {path} back: {restore}; the original stays at {}",
                 backup.display()
-            );
+            ));
         }
         if remove_link {
             let _ = db.clear_adopted_path(pkg, path);

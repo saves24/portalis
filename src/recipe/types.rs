@@ -25,6 +25,9 @@ pub struct PackageInfo {
     /// A recipe that marks itself held is not removed without `--force`.
     #[serde(default, skip_serializing)]
     pub hold: bool,
+    /// Allow importing a prebuilt package without an upstream signature.
+    #[serde(default, skip_serializing)]
+    pub allow_unverified: bool,
     #[serde(default)]
     pub depends: Vec<String>,
 }
@@ -79,11 +82,12 @@ pub struct Build {
 }
 
 pub(crate) fn known_key(key: &str) -> bool {
-    const KEYS: [&str; 31] = [
+    const KEYS: [&str; 32] = [
         "package.name",
         "package.version",
         "package.description",
         "package.hold",
+        "package.allow_unverified",
         "package.depends",
         "source.kind",
         "source.file",

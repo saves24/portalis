@@ -179,7 +179,7 @@ pub(crate) fn collect_dirs(root: &Path) -> Result<Vec<ManifestDir>> {
 }
 
 /// The mode a directory gets after the store owner is normalized.
-pub(crate) fn normalised_dir_mode(mode: u32) -> u32 {
+pub(crate) fn normalized_dir_mode(mode: u32) -> u32 {
     mode & 0o1777 & !0o022
 }
 

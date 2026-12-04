@@ -44,10 +44,10 @@ fn preserved_paths(paths: &Paths, pkg: &crate::db::PackageRow) -> Vec<String> {
     match Recipe::load(&recipe) {
         Ok(recipe) => recipe.files.preserve,
         Err(error) => {
-            eprintln!(
-                "warning: preserved paths for {} were not read: {error:#}",
+            crate::util::warn(format_args!(
+                "preserved paths for {} were not read: {error:#}",
                 pkg.name
-            );
+            ));
             Vec::new()
         }
     }

@@ -34,10 +34,10 @@ pub(super) fn generations_to_keep(paths: &Paths) -> usize {
                 .map(|value| value.clamp(1, 1000))
                 .unwrap_or(DEFAULT_RETAIN_GENERATIONS),
             Err(error) => {
-                eprintln!(
-                    "warning: cannot parse {}: {error}; keeping {DEFAULT_RETAIN_GENERATIONS} generations",
+                crate::util::warn(format_args!(
+                    "cannot parse {}: {error}; keeping {DEFAULT_RETAIN_GENERATIONS} generations",
                     file.display()
-                );
+                ));
                 DEFAULT_RETAIN_GENERATIONS
             }
         },
@@ -51,12 +51,12 @@ pub(super) fn prune_after_write(db: &crate::db::Db, paths: &Paths) {
     match protected_generations(paths) {
         Ok(protected) => {
             if let Err(error) = db.prune_generations(keep, &protected) {
-                eprintln!("warning: old generations were not pruned: {error:#}");
+                crate::util::warn(format_args!("old generations were not pruned: {error:#}"));
             }
         }
-        Err(error) => eprintln!(
-            "warning: the last-good generation was not readable, so old generations were not pruned: {error:#}"
-        ),
+        Err(error) => crate::util::warn(format_args!(
+            "the last-good generation was not readable, so old generations were not pruned: {error:#}"
+        )),
     }
 }
 

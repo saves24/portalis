@@ -180,7 +180,7 @@ pub(super) fn absolute_target(target: &str) -> Option<String> {
     Some(format!("/{}", parts.join("/")))
 }
 
-pub(super) fn normalise(path: &str) -> String {
+pub(super) fn normalize(path: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     for component in Path::new(path).components() {
         match component {

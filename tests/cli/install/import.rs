@@ -27,6 +27,7 @@ fn an_imported_link_into_the_live_root_keeps_its_form() {
             .success(),
         "tar failed"
     );
+    write_unverified_recipe(&sb, "linker", "1.0", &archive);
 
     sb.ok(&["install", archive.to_str().unwrap()]);
 
@@ -73,7 +74,8 @@ fn a_link_to_a_shared_temporary_directory_is_refused() {
         sb.recipe_dir().join("link-target.port"),
         format!(
             "package.name = link-target\npackage.version = 1.0\n\
-             source.kind = binary\nsource.file = link-target-1.0.tar\n\
+             package.allow_unverified = true\n\
+         source.kind = binary\nsource.file = link-target-1.0.tar\n\
              source.sha256 = {}\ninstall.prefix = /\n",
             sha256_file(&archive)
         ),
@@ -119,7 +121,8 @@ fn a_link_to_a_host_configuration_file_is_refused() {
         sb.recipe_dir().join("host-config.port"),
         format!(
             "package.name = host-config\npackage.version = 1.0\n\
-             source.kind = binary\nsource.file = host-config-1.0.tar\n\
+             package.allow_unverified = true\n\
+         source.kind = binary\nsource.file = host-config-1.0.tar\n\
              source.sha256 = {}\ninstall.prefix = /\n",
             sha256_file(&archive)
         ),
@@ -166,6 +169,7 @@ fn a_new_version_of_the_same_recipe_needs_the_pin() {
         &recipe,
         "package.name = bumped\n\
          package.version = 1.0\n\
+         package.allow_unverified = true\n\
          source.kind = binary\n\
          source.file = bumped-1.0.tar\n\
          source.sha256 = 2222222222222222222222222222222222222222222222222222222222222222\n\
@@ -220,11 +224,22 @@ fn an_import_works_without_a_recipe_directory() {
         "norecipes-1.0-x86_64.tar",
         &[("usr/bin/norecipes", b"#!/bin/sh\n")],
     );
-    sb.ok(&["install", archive.to_str().unwrap()]);
-    assert!(
-        sb.root.join("usr/bin/norecipes").exists(),
-        "the import did not apply"
+    let out = sb.run(&["install", archive.to_str().unwrap()]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
+    assert!(
+        !out.status.success(),
+        "an archive without a recipe was imported:\n{text}"
+    );
+    assert!(
+        text.contains("prebuilt packages require a .port recipe")
+            && text.contains("package.allow_unverified = true"),
+        "the refusal did not explain the declaration:\n{text}"
+    );
+    assert!(!sb.root.join("usr/bin/norecipes").exists());
 }
 
 #[test]
@@ -287,6 +302,7 @@ fn a_broken_recipe_stops_the_install_instead_of_importing() {
         sb.recipe_dir().join("broken.port"),
         "package.name = broken\n\
          package.version = 1.0\n\
+         package.allow_unverified = true\n\
          source.kind = binary\n\
          source.file = broken-1.0-x86_64.tar\n\
          source.sha256 = 0000000000000000000000000000000000000000000000000000000000000000\n\
@@ -329,6 +345,7 @@ fn a_failed_group_lookup_leaves_no_store_behind() {
     let recipe = format!(
         "package.name = nogroup\n\
          package.version = 1.0\n\
+         package.allow_unverified = true\n\
          source.kind = binary\n\
          source.file = {}\n\
          source.sha256 = {}\n\
@@ -416,6 +433,13 @@ fn a_setgid_member_follows_its_group_name() {
     let archive = sb.root.join("fixtures/named_1.0_amd64.deb");
     fs::create_dir_all(archive.parent().unwrap()).expect("fixtures");
     fs::write(&archive, out).expect("write deb");
+    write_unverified_recipe_with(
+        &sb,
+        "named",
+        "1.0",
+        &archive,
+        "install.setgid = usr/bin/named:tty\n",
+    );
 
     sb.ok_env(
         &["install", archive.to_str().unwrap()],
@@ -449,6 +473,7 @@ fn an_unknown_group_name_is_refused_at_install() {
     let recipe = format!(
         "package.name = groupname\n\
          package.version = 1.0\n\
+         package.allow_unverified = true\n\
          source.kind = binary\n\
          source.file = {}\n\
          source.sha256 = {}\n\
@@ -493,6 +518,13 @@ fn a_base256_group_id_is_read_not_treated_as_root() {
     let archive = sb.root.join("fixtures/basegid_1.0_amd64.deb");
     fs::create_dir_all(archive.parent().unwrap()).expect("fixtures");
     fs::write(&archive, out).expect("write deb");
+    write_unverified_recipe_with(
+        &sb,
+        "basegid",
+        "1.0",
+        &archive,
+        "install.setgid = usr/bin/basegid:5\n",
+    );
 
     sb.ok_env(
         &["install", archive.to_str().unwrap()],
@@ -599,6 +631,13 @@ fn a_config_set_declaration_can_carry_a_privileged_file() {
         String::from_utf8_lossy(&declaration.stdout),
         String::from_utf8_lossy(&declaration.stderr)
     );
+    let recipe = archive
+        .parent()
+        .expect("archive parent")
+        .join("privileged.port");
+    let mut text = fs::read_to_string(&recipe).expect("read declaration");
+    text.push_str("package.allow_unverified = true\n");
+    fs::write(&recipe, text).expect("allow the declaration");
     let out = sb.run(&["install", archive.to_str().unwrap()]);
     let text = format!(
         "{}{}",
@@ -638,6 +677,7 @@ fn a_recipe_may_name_a_setgid_path_with_a_dot_slash() {
     let recipe = format!(
         "package.name = slashed\n\
          package.version = 3.0\n\
+         package.allow_unverified = true\n\
          source.kind = binary\n\
          source.file = {}\n\
          source.sha256 = {}\n\
@@ -698,6 +738,13 @@ fn a_setgid_file_keeps_the_setgid_bit_only() {
         "grouped_1.0_amd64.deb",
         &[("usr/bin/grouped", b"binary\n".as_slice(), 0o2755)],
     );
+    write_unverified_recipe_with(
+        &sb,
+        "grouped",
+        "1.0",
+        &archive,
+        "install.setgid = usr/bin/grouped:0\n",
+    );
     sb.ok_env(
         &["install", archive.to_str().unwrap()],
         &[("PORTALIS_KEEP_PRIVILEGED", "1")],
@@ -729,6 +776,7 @@ fn an_import_leaves_no_temporary_file_behind() {
         "cleanly_1.0_amd64.deb",
         &[("usr/bin/clean", b"binary\n".as_slice(), 0o755)],
     );
+    write_unverified_recipe(&sb, "cleanly", "1.0", &archive);
     let before = fs::read_dir(&temp).expect("list").count();
     sb.ok_env(
         &["install", archive.to_str().unwrap()],
@@ -757,6 +805,7 @@ fn the_control_file_names_the_package_not_the_file_name() {
         b"Package: real-name\nVersion: 1.2.3\n",
         &[("usr/bin/thing", b"#!/bin/sh\n".as_slice(), 0o755)],
     );
+    write_unverified_recipe(&sb, "real-name", "1.2.3", &archive);
     let out = sb.ok(&["install", archive.to_str().unwrap()]);
     assert!(
         out.contains("real-name 1.2.3"),
@@ -784,8 +833,12 @@ fn a_deb_package_is_imported() {
             ("usr/share/thing/data.txt", b"data\n".as_slice(), 0o644),
         ],
     );
+    write_unverified_recipe(&sb, "thing", "1.2.0", &archive);
     let out = sb.ok(&["install", archive.to_str().unwrap()]);
-    assert!(out.contains("import"), "no import line:\n{out}");
+    assert!(
+        out.contains("applied") || out.contains("staged"),
+        "the package was not applied:\n{out}"
+    );
     assert!(sb.root.join("usr/bin/thing").exists());
     assert!(sb.root.join("usr/share/thing/data.txt").exists());
     sb.ok(&["--verify"]);
@@ -804,6 +857,13 @@ fn a_deb_shipping_a_setuid_file_keeps_the_bit() {
         &sb,
         "sandboxed_1.0_amd64.deb",
         &[("usr/bin/helper", b"binary\n".as_slice(), 0o4755)],
+    );
+    write_unverified_recipe_with(
+        &sb,
+        "sandboxed",
+        "1.0",
+        &archive,
+        "install.setuid = usr/bin/helper\n",
     );
     sb.ok_env(
         &["install", archive.to_str().unwrap()],
@@ -1007,6 +1067,7 @@ fn installs_a_prebuilt_binary_package() {
     let recipe = format!(
         "package.name = tool\n\
          package.version = 2.0\n\
+         package.allow_unverified = true\n\
          source.kind = binary\n\
          source.file = {}\n\
          source.sha256 = {}\n\
@@ -1112,6 +1173,7 @@ fn a_binary_package_with_an_escaping_link_is_rejected() {
     let recipe = format!(
         "package.name = evil\n\
          package.version = 1.0\n\
+         package.allow_unverified = true\n\
          source.kind = binary\n\
          source.file = {}\n\
          source.sha256 = {}\n\

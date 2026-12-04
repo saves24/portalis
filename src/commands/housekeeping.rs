@@ -151,7 +151,7 @@ pub(crate) fn backup_retention_days(paths: &Paths) -> u64 {
             .map(|days| days.clamp(1, 3650))
             .unwrap_or(BACKUP_RETENTION_DAYS),
         Err(error) => {
-            eprintln!("warning: {error}; keeping the default retention");
+            crate::util::warn(format_args!("{error}; keeping the default retention"));
             BACKUP_RETENTION_DAYS
         }
     }

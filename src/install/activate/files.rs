@@ -88,7 +88,7 @@ pub(super) fn remove_directories(target_root: &Path, directories: &[String]) {
                 .map(|io| io.kind() == std::io::ErrorKind::DirectoryNotEmpty)
                 .unwrap_or(false);
             if !not_empty {
-                eprintln!("warning: {directory} was not removed: {error:#}");
+                crate::util::warn(format_args!("{directory} was not removed: {error:#}"));
             }
         }
     }

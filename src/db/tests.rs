@@ -1,11 +1,10 @@
 use super::*;
 use std::fs;
 
-fn scratch_db(tag: &str) -> (std::path::PathBuf, Paths, Db) {
-    let root = std::env::temp_dir().join(format!("portalis-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(root.join("var/db/portalis")).unwrap();
-    let paths = Paths::at(root.clone());
+fn scratch_db(_tag: &str) -> (tempfile::TempDir, Paths, Db) {
+    let root = tempfile::tempdir().expect("database tempdir");
+    fs::create_dir_all(root.path().join("var/db/portalis")).unwrap();
+    let paths = Paths::at(root.path().to_path_buf());
     let db = Db::open(&paths, Access::Write).unwrap();
     (root, paths, db)
 }
@@ -23,7 +22,7 @@ fn insert_package(db: &Db, name: &str, store: &str) {
 
 #[test]
 fn a_generation_carries_the_adoptions_it_took_over() {
-    let (root, _paths, mut db) = scratch_db("adopted");
+    let (_root, _paths, mut db) = scratch_db("adopted");
     insert_package(&db, "foo", "/usr/portalis/packages/foo-1.0-aaa");
     db.set_adopted(
         "foo",
@@ -46,12 +45,11 @@ fn a_generation_carries_the_adoptions_it_took_over() {
         )],
         "the adoption did not come back with the generation"
     );
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn a_rolled_back_state_drops_the_staged_copy() {
-    let (root, _paths, mut db) = scratch_db("pendingrollback");
+    let (_root, _paths, mut db) = scratch_db("pendingrollback");
     insert_package(&db, "foo", "/usr/portalis/packages/foo-1.0-aaa");
     let id = db.snapshot("before staging").unwrap();
     db.conn
@@ -81,12 +79,11 @@ fn a_rolled_back_state_drops_the_staged_copy() {
         db.pending_packages().unwrap().is_empty(),
         "a staged copy survived the rollback and would be applied at the next shutdown"
     );
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn clean_store_refuses_when_a_generation_cannot_be_read() {
-    let (root, paths, db) = scratch_db("corruptgen");
+    let (_root, paths, db) = scratch_db("corruptgen");
     db.conn
         .execute(
             "INSERT INTO generations (created_at, note, manifest) VALUES ('now', 'x', 'not json')",
@@ -101,12 +98,11 @@ fn clean_store_refuses_when_a_generation_cannot_be_read() {
         format!("{error}").contains("could not be read"),
         "unexpected error: {error}"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn a_runpath_reference_keeps_its_store_out_of_reclaim() {
-    let (root, paths, db) = scratch_db("runpath");
+    let (_root, paths, db) = scratch_db("runpath");
     insert_package(
         &db,
         "appa",
@@ -134,12 +130,11 @@ fn a_runpath_reference_keeps_its_store_out_of_reclaim() {
         used.contains("zlib-1.0-bbb"),
         "a store named only by a RUNPATH was reported as reclaimable: {used:?}"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn sync_depends_keeps_edges_whose_recipe_is_gone() {
-    let (root, paths, db) = scratch_db("sync");
+    let (_root, paths, db) = scratch_db("sync");
     insert_package(&db, "app", "/usr/portalis/packages/app-1.0-abc");
     db.set_depends("app", &["lib".to_string()]).unwrap();
 
@@ -150,12 +145,11 @@ fn sync_depends_keeps_edges_whose_recipe_is_gone() {
         vec!["lib".to_string()],
         "an unreadable recipe must not drop the recorded edges"
     );
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 fn records_whose_owner_is_gone_are_found() {
-    let (root, _paths, db) = scratch_db("orphanrows");
+    let (_root, _paths, db) = scratch_db("orphanrows");
     insert_package(&db, "app", "/usr/portalis/packages/app-1.0-abc");
     db.conn
         .execute(
@@ -185,21 +179,19 @@ fn records_whose_owner_is_gone_are_found() {
         db.staged_without_pending().unwrap(),
         vec!["app".to_string()]
     );
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 fn index_state_follows_the_marker() {
-    let (root, _paths, db) = scratch_db("marker");
+    let (_root, _paths, db) = scratch_db("marker");
     assert!(!db.edges_indexed(), "a fresh database is not indexed");
     db.mark_indexed().unwrap();
     assert!(db.edges_indexed());
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 fn removing_a_package_drops_its_edges() {
-    let (root, _paths, db) = scratch_db("edges");
+    let (_root, _paths, db) = scratch_db("edges");
     insert_package(&db, "app", "/usr/portalis/packages/app-1.0-abc");
     insert_package(&db, "lib", "/usr/portalis/packages/lib-1.0-def");
     db.set_depends("app", &["lib".to_string()]).unwrap();
@@ -216,12 +208,11 @@ fn removing_a_package_drops_its_edges() {
     );
     assert!(db.soname_owner("libfoo.so.1", 64).unwrap().is_none());
     assert!(db.needs_of("app").unwrap().is_empty());
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 fn two_providers_of_one_soname_stay_separate() {
-    let (root, _paths, db) = scratch_db("sonames");
+    let (_root, _paths, db) = scratch_db("sonames");
     db.set_sonames("lib-1", &[("libfoo.so.1".to_string(), 64)])
         .unwrap();
     db.set_sonames("lib-2", &[("libfoo.so.1".to_string(), 64)])
@@ -235,12 +226,11 @@ fn two_providers_of_one_soname_stay_separate() {
         )
         .unwrap();
     assert_eq!(owners, 2, "the second provider overwrote the first");
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 fn reading_an_old_database_asks_for_a_root_run() {
-    let (root, paths, db) = scratch_db("read-old");
+    let (_root, paths, db) = scratch_db("read-old");
     db.conn.execute_batch("DROP TABLE manifests;").unwrap();
     drop(db);
 
@@ -252,12 +242,11 @@ fn reading_an_old_database_asks_for_a_root_run() {
         text.contains("run a command as root once"),
         "the refusal did not explain how to migrate: {text}"
     );
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 fn legacy_link_tables_are_rebuilt() {
-    let (root, paths, db) = scratch_db("migrate");
+    let (_root, paths, db) = scratch_db("migrate");
     db.conn
         .execute_batch(
             "PRAGMA user_version = 1;
@@ -277,15 +266,13 @@ fn legacy_link_tables_are_rebuilt() {
         )
         .unwrap();
     assert_eq!(columns, 1, "the old table survived the upgrade");
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 fn prune_keeps_boot_and_recovery_anchors() {
-    let root = std::env::temp_dir().join(format!("portalis-prune-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(root.join("var/db/portalis")).unwrap();
-    let paths = Paths::at(root.clone());
+    let root = tempfile::tempdir().expect("prune database tempdir");
+    fs::create_dir_all(root.path().join("var/db/portalis")).unwrap();
+    let paths = Paths::at(root.path().to_path_buf());
     let db = Db::open(&paths, Access::Write).unwrap();
     for _ in 0..8 {
         db.snapshot("test").unwrap();
@@ -308,5 +295,4 @@ fn prune_keeps_boot_and_recovery_anchors() {
     assert!(left.contains(&ids[1]), "second anchor was pruned");
     assert_eq!(left.len(), 4);
     assert_eq!(removed, ids.len() - left.len());
-    let _ = fs::remove_dir_all(&root);
 }

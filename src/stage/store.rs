@@ -1,6 +1,6 @@
 //! Store identity, reuse and placement.
 use crate::archive::{
-    collect_dirs, collect_files, copy_tree, digest_of, normalised_dir_mode, tree_digest,
+    collect_dirs, collect_files, copy_tree, digest_of, normalized_dir_mode, tree_digest,
 };
 use crate::paths::Paths;
 use anyhow::{bail, Context, Result};
@@ -171,7 +171,7 @@ pub(super) fn place_store(
     // naming a group this system lacks is invalid even when a matching store
     // is already present.
     let groups = crate::util::declared_groups(paths, setgid)?;
-    super::normalise_owner(stage, setuid, &groups)?;
+    super::normalize_owner(stage, setuid, &groups)?;
     if store_exists(store_path)? {
         let marker_path = store_path.join(crate::archive::STORE_MARKER);
         let marker = match fs::read_to_string(&marker_path) {
@@ -193,7 +193,7 @@ pub(super) fn place_store(
             let existing_dirs = collect_dirs(store_path)?;
             let mut rebuilt_dirs = collect_dirs(stage)?;
             for dir in &mut rebuilt_dirs {
-                dir.mode = normalised_dir_mode(dir.mode);
+                dir.mode = normalized_dir_mode(dir.mode);
             }
             (
                 tree_digest(&existing_files, &existing_dirs)?,

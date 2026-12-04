@@ -2,6 +2,7 @@
 mod json;
 mod archive;
 mod build;
+mod build_types;
 mod check;
 mod cli;
 mod clock;
@@ -48,7 +49,7 @@ pub fn now() -> String {
     clock::date_time()
 }
 
-/// The name the command installs under; release artifacts keep `portalis`.
+/// The command-line program name.
 pub const COMMAND_NAME: &str = "moirse";
 
 fn main() {
@@ -180,9 +181,28 @@ fn dispatch(command: Commands, paths: &Paths, db: &mut db::Db) -> Result<()> {
                 )?;
             }
         }
-        Commands::Rollback { id } => {
-            install::ensure_index(db, paths)?;
-            install::rollback(id, db, paths)?;
+        Commands::Rollback {
+            target,
+            version,
+            container,
+        } => {
+            if container {
+                let Some(version) = version else {
+                    bail!("rollback --container needs a version");
+                };
+                let selector =
+                    crate::container::switch::rollback_version(paths, &target, &version)?;
+                say!("switched {selector}");
+            } else if let Some(version) = version {
+                install::ensure_index(db, paths)?;
+                install::rollback_version(&target, &version, db, paths)?;
+            } else {
+                let id: i64 = target
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("generation must be a number: {target}"))?;
+                install::ensure_index(db, paths)?;
+                install::rollback(id, db, paths)?;
+            }
         }
         Commands::Clean {
             logs,

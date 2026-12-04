@@ -69,6 +69,15 @@ pub(crate) fn copy_package(
     })
 }
 
+/// Unpacks a distribution package archive into a private staging directory.
+/// The caller verifies the package before invoking this helper.
+pub(crate) fn unpack_package(archive: &Path, destination: &Path) -> anyhow::Result<()> {
+    let mut source = std::fs::File::open(archive)
+        .map_err(|error| anyhow::anyhow!("opening {}: {error}", archive.display()))?;
+    let mut log = tempfile::tempfile()?;
+    crate::archive::unpack_archive(&mut source, destination, None, &mut log)
+}
+
 /// Picks the native package database that belongs to this host.
 ///
 /// OS release identifiers come first; the database directories are only a

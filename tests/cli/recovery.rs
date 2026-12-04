@@ -230,6 +230,7 @@ fn a_kill_during_recovery_still_converges() {
     let _slot = take_build_slot();
     let sb = Sandbox::new();
     let archive = bulk_archive(&sb, 20_000);
+    write_unverified_recipe(&sb, "bulk", "1.0", &archive);
     let live = sb.root.join("usr/share/bulk");
     let links_seen = kill_after_first_link(&sb, &archive, &live);
     assert!(
@@ -399,8 +400,10 @@ fn a_killed_rollback_converges_on_the_next_write() {
     let sb = Sandbox::new();
     let total = 3_000usize;
     let first = bulk_archive_as(&sb, total, "bulk", "1.0", "usr/share/bulk-old");
-    let second = bulk_archive_as(&sb, total, "bulk", "2.0", "usr/share/bulk-new");
+    write_unverified_recipe(&sb, "bulk", "1.0", &first);
     sb.ok(&["install", first.to_str().expect("first")]);
+    let second = bulk_archive_as(&sb, total, "bulk", "2.0", "usr/share/bulk-new");
+    write_unverified_recipe(&sb, "bulk", "2.0", &second);
     sb.ok(&["install", second.to_str().expect("second")]);
 
     let history = sb.ok(&["--history"]);
@@ -495,6 +498,7 @@ fn killing_an_install_mid_activation_is_reported_and_retried() {
     let sb = Sandbox::new();
     let files = 20_000usize;
     let archive = bulk_archive(&sb, files);
+    write_unverified_recipe(&sb, "bulk", "1.0", &archive);
     let live = sb.root.join("usr/share/bulk");
     let mut child = sb
         .command()

@@ -56,13 +56,6 @@ pub(crate) fn verify_signature(archive: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn unpack(archive: &Path, destination: &Path) -> Result<()> {
-    let mut source = std::fs::File::open(archive)
-        .map_err(|error| anyhow::anyhow!("opening {}: {error}", archive.display()))?;
-    let mut log = tempfile::tempfile()?;
-    crate::archive::unpack_archive(&mut source, destination, None, &mut log)
-}
-
 pub(crate) fn parse_pkginfo(text: &str) -> Result<PackageMetadata> {
     let mut name = None;
     let mut version = None;

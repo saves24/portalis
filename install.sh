@@ -6,7 +6,8 @@ umask 022
 #
 #   sh install.sh                 install the latest release for this machine
 #   sh install.sh 1.2.3         install that release
-#   sh install.sh ./portalis      install a binary you already have
+#   PORTALIS_ALLOW_UNVERIFIED_BINARY=1 sh install.sh ./portalis
+#                               install a local binary without a release signature
 #
 # REPO and PREFIX can be overridden from the environment.
 
@@ -22,6 +23,15 @@ MIN_VERSION=${PORTALIS_MIN_VERSION:-0.1.2}
 
 say() { printf '%s\n' "$*"; }
 die() { say "install.sh: $*" >&2; exit 1; }
+
+version_runs() {
+    candidate=$1
+    if command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid=65534 --regid=65534 --clear-groups -- "$candidate" --version >/dev/null 2>&1
+    else
+        "$candidate" --version >/dev/null 2>&1
+    fi
+}
 
 version_at_least() {
     minimum=${1#v}
@@ -77,11 +87,15 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# -------------------------------------------------------------------- the binary
+# Select the release binary and verify its version.
 binary=
 version=
 if [ -n "$argument" ] && [ -f "$argument" ]; then
     [ -x "$argument" ] || die "$argument is not executable"
+    [ ! -L "$argument" ] || die "$argument must not be a symbolic link"
+    [ "${PORTALIS_ALLOW_UNVERIFIED_BINARY:-}" = "1" ] \
+        || die "refusing a local binary without verification; set PORTALIS_ALLOW_UNVERIFIED_BINARY=1 to accept it"
+    say "warning: installing a local binary without a release signature"
     binary=$argument
 elif [ -n "$argument" ] && [ "$argument" != "latest" ]; then
     case $argument in
@@ -166,7 +180,7 @@ if [ -z "$binary" ]; then
     [ -x "$binary" ] || die "the archived portalis is not executable"
 fi
 
-# -------------------------------------------------------------------- the layout
+# Create the installation layout.
 install -d "$LIBDIR" "$BINDIR" "$UNITDIR" \
     /etc/portalis/packages /etc/portalis/trusted-keys \
     /var/lib/portalis /var/db/portalis /var/log/portalis/builds \
@@ -193,7 +207,7 @@ if [ -e "$LIBDIR/portalis" ]; then
 fi
 install -m755 "$binary" "$LIBDIR/.portalis.new" \
     || { restore_old; die "cannot stage the new binary; upgrade aborted"; }
-if ! "$LIBDIR/.portalis.new" --version >/dev/null 2>&1; then
+if ! version_runs "$LIBDIR/.portalis.new"; then
     restore_old
     die "the new binary does not run on this machine; the installed binary was kept"
 fi
@@ -211,7 +225,7 @@ if ! ln -sf "$LIBDIR/portalis" "$BINDIR/$CMD"; then
     restore_old
     die "cannot create $BINDIR/$CMD; the installed binary was restored"
 fi
-if ! "$LIBDIR/portalis" --version >/dev/null 2>&1; then
+if ! version_runs "$LIBDIR/portalis"; then
     restore_old
     die "the installed binary does not run on this machine; the previous binary was restored"
 fi

@@ -154,6 +154,7 @@ pub(crate) const KIND_CONFIG: &str = "config";
 pub(crate) const KIND_SYMLINK: &str = "symlink";
 pub use remove::remove;
 pub use rollback::rollback;
+pub use rollback::rollback_version;
 
 use generations::prune_after_write;
 use links::{relink_after_failed_remove, warn_missing_backup};
@@ -214,11 +215,11 @@ fn sync_depends_locked(db: &Db, paths: &Paths) -> Result<()> {
         db.clear_depends(pkg)?;
     }
     if !kept.is_empty() {
-        eprintln!(
-            "warning: kept declared edges for {} package(s) without a readable recipe: {}",
+        crate::util::warn(format_args!(
+            "kept declared edges for {} package(s) without a readable recipe: {}",
             kept.len(),
             kept.join(", ")
-        );
+        ));
     }
     Ok(())
 }
@@ -248,7 +249,7 @@ pub fn activation_blocked(paths: &Paths, files: &[crate::recipe::ManifestFile]) 
         Ok(set) => set,
         // a failed scan counts as "in use"
         Err(error) => {
-            eprintln!("warning: {error:#}");
+            crate::util::warn(format_args!("{error:#}"));
             eprintln!("         the transaction is staged for shutdown");
             return Ok(true);
         }

@@ -7,7 +7,7 @@ use std::process::Command;
 use crate::archive::{
     close_absolute_links_at, collect_dirs, collect_files, unpack_archive, validate_tree_links,
 };
-use crate::build::{prune_logs, recipe_hash, BinaryJob, BuildOutcome, LocalFlags};
+use crate::build_types::{prune_logs, recipe_hash, BinaryJob, BuildOutcome, LocalFlags};
 use crate::paths::Paths;
 use crate::recipe::{BuildManifest, Recipe};
 use crate::scrub::scrub_stage;

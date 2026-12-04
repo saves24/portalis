@@ -204,6 +204,42 @@ pub fn rollback(id: i64, db: &mut Db, paths: &Paths) -> Result<()> {
     )
 }
 
+/// Restores the newest generation that contains a package at the requested version.
+pub fn rollback_version(name: &str, version: &str, db: &mut Db, paths: &Paths) -> Result<()> {
+    if !crate::recipe::valid_package_name(name) {
+        bail!("invalid package name: {name}");
+    }
+    if version.is_empty() {
+        bail!("invalid package version: {version}");
+    }
+    let mut selected = None;
+    for (id, _, note) in db.generations()?.into_iter().rev() {
+        let state = match db.state_of(id) {
+            Ok(Some(state)) => state,
+            Ok(None) => continue,
+            Err(error) => {
+                crate::util::warn(format_args!("generation {id} cannot be read: {error:#}"));
+                continue;
+            }
+        };
+        if state
+            .packages
+            .iter()
+            .any(|package| package.name == name && package.version == version)
+        {
+            selected = Some((id, note));
+            break;
+        }
+    }
+    let Some((id, note)) = selected else {
+        bail!("no generation contains {name} at version {version}");
+    };
+    say!(
+        "rollback {name} {version}: restoring generation {id} ({note}); the whole package set will be restored"
+    );
+    rollback(id, db, paths)
+}
+
 fn reapply_links(
     target_root: &Path,
     desired: &std::collections::BTreeMap<String, String>,
@@ -272,7 +308,7 @@ fn reapply_links(
             // are recreated.
             for made in linked.iter().rev() {
                 if let Err(cleanup) = remove_in_live(target_root, made) {
-                    eprintln!("warning: {made} was not cleared: {cleanup:#}");
+                    crate::util::warn(format_args!("{made} was not cleared: {cleanup:#}"));
                 }
             }
             for (old_path, old_target) in unlinked.iter().rev() {
@@ -280,7 +316,7 @@ fn reapply_links(
                     crate::policy::validate_link_target(target_root, old_path, old_target, None)
                         .and_then(|()| safe_symlink(target_root, old_path, old_target))
                 {
-                    eprintln!("warning: {old_path} was not pointed back: {cleanup:#}");
+                    crate::util::warn(format_args!("{old_path} was not pointed back: {cleanup:#}"));
                 }
             }
             return Err(error);

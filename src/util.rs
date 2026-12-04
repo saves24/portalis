@@ -62,7 +62,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Held for the lifetime of a mutating command; serialises install, remove,
+/// Held for the lifetime of a mutating command; serializes install, remove,
 pub struct StateLock {
     _file: std::fs::File,
 }
@@ -79,6 +79,13 @@ pub fn note(text: &str) {
     if !QUIET.load(std::sync::atomic::Ordering::Relaxed) {
         eprintln!("{text}");
     }
+}
+
+/// Reports a recoverable problem. Warnings always print, even with `--quiet`;
+/// only progress lines are suppressed. Keeping the prefix here makes warning
+/// output consistent across commands.
+pub fn warn(arguments: std::fmt::Arguments<'_>) {
+    eprintln!("warning: {arguments}");
 }
 
 /// Reads a switch from the environment: only 1/true/yes/on turn it on.
@@ -212,7 +219,7 @@ pub(crate) fn single_directory(root: &Path) -> Result<std::path::PathBuf> {
     }
 }
 
-pub(crate) fn normalise_relative(path: &str) -> String {
+pub(crate) fn normalize_relative(path: &str) -> String {
     let mut rest = path.trim_start_matches('/');
     while let Some(stripped) = rest.strip_prefix("./") {
         rest = stripped.trim_start_matches('/');
@@ -236,7 +243,7 @@ pub(crate) fn declared_groups(
         } else {
             resolve_group(paths, group)?
         };
-        groups.insert(normalise_relative(path), gid);
+        groups.insert(normalize_relative(path), gid);
     }
     Ok(groups)
 }
@@ -310,6 +317,8 @@ fn root_only_override(name: &str) -> bool {
             | "PORTALIS_KEEP_PRIVILEGED"
             | "PORTALIS_NO_BWRAP"
             | "PORTALIS_WIDE_READ"
+            | "PORTALIS_FORCE"
+            | "PORTALIS_UPDATE_PIN"
     )
 }
 
@@ -335,10 +344,10 @@ pub(crate) fn report_security_overrides() {
         .filter(|name| root_env_flag(name))
         .collect();
     if !active.is_empty() {
-        eprintln!(
-            "warning: root-only security overrides active: {}",
+        crate::util::warn(format_args!(
+            "root-only security overrides active: {}",
             active.join(", ")
-        );
+        ));
     }
 }
 
@@ -510,6 +519,8 @@ mod tests {
             "PORTALIS_KEEP_PRIVILEGED",
             "PORTALIS_NO_BWRAP",
             "PORTALIS_WIDE_READ",
+            "PORTALIS_FORCE",
+            "PORTALIS_UPDATE_PIN",
         ] {
             assert!(super::root_only_override(name), "{name} was not gated");
         }
@@ -729,7 +740,7 @@ quoted = \"keep # inside\"
     }
 
     #[test]
-    fn state_lock_serialises_writers() {
+    fn state_lock_serializes_writers() {
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
@@ -744,7 +755,7 @@ quoted = \"keep # inside\"
         let acquired = waiter.join().unwrap();
         assert!(
             acquired.duration_since(started) >= Duration::from_millis(150),
-            "second lock was not serialised"
+            "second lock was not serialized"
         );
     }
 

@@ -20,7 +20,7 @@ pub(crate) use targets::{
 use targets::validate_sensitive_path;
 use trust::check_store_boundary;
 use walk::{
-    absolute_target, finish_target_validation, normalise, resolve_target_root,
+    absolute_target, finish_target_validation, normalize, resolve_target_root,
     walk_target_components,
 };
 
@@ -60,7 +60,7 @@ const TOP_LEVEL: [&str; 20] = [
 
 fn validate_path(path: &str) -> Result<()> {
     validate_path_components(path)?;
-    if TOP_LEVEL.contains(&normalise(path).as_str()) {
+    if TOP_LEVEL.contains(&normalize(path).as_str()) {
         bail!("manifest path names a system directory: {path}");
     }
     Ok(())
@@ -89,13 +89,13 @@ fn validate_path_components(path: &str) -> Result<()> {
 }
 
 fn validate_privileged(recipe: &Recipe, file: &crate::recipe::ManifestFile) -> Result<()> {
-    let path = normalise(&file.path);
+    let path = normalize(&file.path);
     if file.mode & 0o4000 != 0
         && !recipe
             .install
             .setuid
             .iter()
-            .any(|entry| normalise(entry) == path)
+            .any(|entry| normalize(entry) == path)
     {
         bail!("manifest keeps setuid on an undeclared path: {path}");
     }
@@ -104,7 +104,7 @@ fn validate_privileged(recipe: &Recipe, file: &crate::recipe::ManifestFile) -> R
             .install
             .setgid
             .iter()
-            .any(|entry| normalise(entry.split(':').next().unwrap_or_default()) == path)
+            .any(|entry| normalize(entry.split(':').next().unwrap_or_default()) == path)
     {
         bail!("manifest keeps setgid on an undeclared path: {path}");
     }

@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 
 /// With `PORTALIS_JSON` set, stdout carries one JSON object per stage and the
 /// human lines move to stderr.
@@ -200,21 +201,20 @@ fn an_unprivileged_account_can_list_the_packages() {
     assert!(status.success(), "chmod failed");
 
     let root = sb.root.to_str().expect("sandbox path");
-    let binary = std::env::temp_dir().join(format!("portalis-unprivileged-{}", std::process::id()));
+    let binary_dir = tempfile::tempdir().expect("temporary directory for the unprivileged copy");
+    fs::set_permissions(binary_dir.path(), fs::Permissions::from_mode(0o755))
+        .expect("make the binary directory traversable");
+    let binary = binary_dir.path().join("portalis");
     fs::copy(env!("CARGO_BIN_EXE_portalis"), &binary).expect("copy the manager");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
-            .expect("make it executable");
-    }
-    let out = Command::new("su")
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).expect("make it executable");
+    let out = sb
+        .wrapper("su")
         .arg("-s")
         .arg("/bin/sh")
         .arg("nobody")
         .arg("-c")
         .arg(format!(
-            "PORTALIS_ROOT={root} PORTALIS_NO_BWRAP=1 {}",
+            "/usr/bin/env -i PORTALIS_ROOT={root} PORTALIS_NO_BWRAP=1 {}",
             binary.display()
         ))
         .output()
@@ -224,7 +224,6 @@ fn an_unprivileged_account_can_list_the_packages() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let _ = fs::remove_file(&binary);
     assert!(
         out.status.success(),
         "listing as an unprivileged account failed:\n{text}"

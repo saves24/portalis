@@ -33,7 +33,10 @@ fn unused_stores(paths: &Paths, db: &db::Db) -> Result<Vec<PathBuf>> {
             }
             Ok(false) => {}
             Err(error) => {
-                eprintln!("warning: skipping {}: {error:#}", entry.path().display());
+                crate::util::warn(format_args!(
+                    "skipping {}: {error:#}",
+                    entry.path().display()
+                ));
                 continue;
             }
         }
@@ -70,10 +73,10 @@ fn stale_backups(paths: &Paths, db: &db::Db) -> Result<Vec<PathBuf>> {
     match std::fs::symlink_metadata(&backup_root) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
-            eprintln!(
-                "warning: {} is not a directory; backups were not scanned",
+            crate::util::warn(format_args!(
+                "{} is not a directory; backups were not scanned",
                 backup_root.display()
-            );
+            ));
             return Ok(files);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(files),
@@ -85,10 +88,10 @@ fn stale_backups(paths: &Paths, db: &db::Db) -> Result<Vec<PathBuf>> {
             Ok(rel) => {
                 adopted.insert(rel.to_path_buf());
             }
-            Err(_) => say!(
-                "warning: adopted backup outside {}: {recorded}",
+            Err(_) => crate::util::warn(format_args!(
+                "adopted backup outside {}: {recorded}",
                 backup_root.display()
-            ),
+            )),
         }
     }
     let mut stack = vec![backup_root.clone()];
@@ -144,7 +147,7 @@ fn remove_dirs(paths: &Paths, dirs: &[PathBuf], yes: bool) -> Result<u64> {
                     }
                     Ok(false) => {}
                     Err(error) => {
-                        eprintln!("warning: skipping {}: {error:#}", dir.display());
+                        crate::util::warn(format_args!("skipping {}: {error:#}", dir.display()));
                         continue;
                     }
                 }

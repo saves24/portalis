@@ -62,14 +62,8 @@ fn extract_payload(
     let Some(compressor) = compressor else {
         bail!("unknown RPM payload compression");
     };
-    if compressor == "zstd" {
-        crate::util::ensure_free_space(destination)?;
-        let mut decoder = zstd::stream::read::Decoder::new(file)
-            .with_context(|| "starting the Rust zstd payload decoder")?;
-        crate::archive::extract_cpio(&mut decoder, destination)?;
-        return Ok(());
-    }
     let program_name = match compressor.as_str() {
+        "zstd" => "zstd",
         "gzip" => "gzip",
         "xz" => "xz",
         "bzip2" => "bzip2",
@@ -97,29 +91,53 @@ fn extract_payload(
     let mut child = command
         .spawn()
         .with_context(|| "starting the RPM payload decompressor")?;
-    let result = {
-        let Some(mut stdout) = child.stdout.take() else {
-            bail!("the RPM payload decompressor has no output");
-        };
-        let result = crate::archive::extract_cpio(&mut stdout, destination);
-        if result.is_ok() {
-            // Drain trailing cpio padding before waiting for the decompressor.
-            let _ = std::io::copy(
-                &mut stdout.by_ref().take(16 * 1024 * 1024),
-                &mut std::io::sink(),
-            );
-        }
-        result
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("the RPM payload decompressor has no output");
     };
-    if result.is_err() {
+    let stderr_thread = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                match stderr.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if text.len() < 64 * 1024 {
+                            let remaining = 64 * 1024 - text.len();
+                            text.push_str(&String::from_utf8_lossy(&buffer[..read.min(remaining)]));
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            text
+        })
+    });
+    let result = crate::archive::extract_cpio(&mut stdout, destination);
+    if result.is_ok() {
+        // Drain trailing cpio padding before waiting for the decompressor.
+        let _ = std::io::copy(
+            &mut stdout.by_ref().take(16 * 1024 * 1024),
+            &mut std::io::sink(),
+        );
+    } else {
         let _ = child.kill();
     }
     let status = child
         .wait()
         .with_context(|| "waiting for the RPM payload decompressor")?;
+    let stderr = stderr_thread
+        .and_then(|thread| thread.join().ok())
+        .unwrap_or_default();
     result?;
     if !status.success() {
-        bail!("the RPM payload decompressor failed with {status}");
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!("the RPM payload decompressor failed with {status}");
+        }
+        bail!("the RPM payload decompressor failed with {status}: {detail}");
     }
     Ok(())
 }

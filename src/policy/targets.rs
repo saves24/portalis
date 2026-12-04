@@ -1,6 +1,6 @@
 //! Host paths the manager keeps out of manifests, links and live paths.
 
-use super::walk::normalise;
+use super::walk::normalize;
 use anyhow::{bail, Result};
 use std::path::Path;
 
@@ -178,7 +178,7 @@ pub(crate) fn allow_protected_for_prebuilt_active() -> bool {
 /// open for package files.  Manager state and the loader, shell, service and
 /// privilege-management paths stay closed.
 pub(crate) fn prebuilt_forbidden_path(path: &str) -> bool {
-    let normalized = normalise(path);
+    let normalized = normalize(path);
     if normalized == "etc/cron.daily" {
         return false;
     }
@@ -219,7 +219,7 @@ pub(crate) fn allow_protected_for_prebuilt() -> ProtectedScope {
 
 /// True when a live path is reserved for the manager or a root helper.
 pub(crate) fn is_protected_path(path: &str) -> bool {
-    let path = normalise(path);
+    let path = normalize(path);
     SENSITIVE_TARGETS
         .iter()
         .chain(PROTECTED_TARGETS.iter())
@@ -244,7 +244,7 @@ pub(crate) fn is_protected_link_target(
             return false;
         }
     }
-    let path = normalise(path);
+    let path = normalize(path);
     LINK_PROTECTED_TARGETS.iter().any(|target| {
         let target = target.trim_start_matches('/');
         path == target || path.starts_with(&format!("{target}/"))
@@ -253,7 +253,7 @@ pub(crate) fn is_protected_link_target(
 
 /// Rejects manifest paths that land on host-sensitive locations.
 pub(super) fn validate_sensitive_path(path: &str) -> Result<()> {
-    let normalized = normalise(path);
+    let normalized = normalize(path);
     if RESERVED_TARGETS.iter().any(|reserved| {
         let reserved = reserved.trim_start_matches('/');
         normalized == reserved

@@ -3,17 +3,8 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::build_types::LocalFlags;
 use crate::paths::Paths;
-
-/// Build parameters from appconfig/<package>/build.conf.
-#[derive(Debug, Default, Clone)]
-pub struct LocalFlags {
-    pub cflags: Option<String>,
-    pub cxxflags: Option<String>,
-    pub rustflags: Option<String>,
-    pub ldflags: Option<String>,
-    pub bytes: Vec<u8>,
-}
 
 const LOCAL_KEYS: [&str; 4] = ["cflags", "cxxflags", "rustflags", "ldflags"];
 

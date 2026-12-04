@@ -6,14 +6,13 @@
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const HEADER: usize = 110;
 const MAX_MEMBERS: usize = 1_000_000;
 
-fn create_directory(path: &Path, mode: u32) -> Result<()> {
+fn create_directory(path: &Path, mode: u32, directories: &mut Vec<(PathBuf, u32)>) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             bail!(
@@ -36,14 +35,21 @@ fn create_directory(path: &Path, mode: u32) -> Result<()> {
             return Err(error).with_context(|| format!("reading {}", path.display()));
         }
     }
-    let directory = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .with_context(|| format!("opening directory {}", path.display()))?;
-    directory
-        .set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))
-        .with_context(|| format!("setting permissions on {}", path.display()))?;
+    // Keep the directory traversable until its members are in place. The
+    // archive's mode is applied after extraction, with identity-changing bits
+    // removed; a 0555 directory cannot receive its own contents.
+    directories.push((path.to_path_buf(), mode & 0o1777));
+    Ok(())
+}
+
+fn apply_directory_modes(directories: &mut [(PathBuf, u32)]) -> Result<()> {
+    // Deepest directories first, matching the tar extractor.
+    directories.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (path, mode) in directories.iter() {
+        let mode = if mode & 0o777 == 0 { 0o755 } else { *mode };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -53,6 +59,7 @@ pub(crate) fn extract_cpio<R: Read>(reader: &mut R, root: &Path) -> Result<usize
     let mut hardlinks: BTreeMap<(u32, u32, u32), PathBuf> = BTreeMap::new();
     let mut pending_hardlinks: BTreeMap<(u32, u32, u32), Vec<PathBuf>> = BTreeMap::new();
     let mut symlinks = BTreeSet::new();
+    let mut directories: Vec<(PathBuf, u32)> = Vec::new();
     let mut first = true;
     loop {
         let mut header = [0u8; HEADER];
@@ -123,7 +130,7 @@ pub(crate) fn extract_cpio<R: Read>(reader: &mut R, root: &Path) -> Result<usize
         let kind = mode & 0o170000;
         match kind {
             0o040000 => {
-                create_directory(&path, mode)?;
+                create_directory(&path, mode, &mut directories)?;
             }
             0o100000 => {
                 let data_size = filesize;
@@ -148,7 +155,7 @@ pub(crate) fn extract_cpio<R: Read>(reader: &mut R, root: &Path) -> Result<usize
                             .write(true)
                             .open(&path)
                             .with_context(|| format!("creating {}", path.display()))?;
-                        file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+                        file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
                         pending_hardlinks.entry(key).or_default().push(path);
                     }
                 } else {
@@ -161,7 +168,7 @@ pub(crate) fn extract_cpio<R: Read>(reader: &mut R, root: &Path) -> Result<usize
                         .open(&path)
                         .with_context(|| format!("creating {}", path.display()))?;
                     copy_exact(reader, &mut file, data_size)?;
-                    file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+                    file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
                     if is_hardlink {
                         for pending in pending_hardlinks.remove(&key).unwrap_or_default() {
                             let _ = std::fs::remove_file(&pending);
@@ -200,6 +207,7 @@ pub(crate) fn extract_cpio<R: Read>(reader: &mut R, root: &Path) -> Result<usize
     if !pending_hardlinks.is_empty() {
         bail!("cpio archive has hardlinks without a data member");
     }
+    apply_directory_modes(&mut directories)?;
     Ok(members)
 }
 
@@ -309,6 +317,31 @@ mod tests {
             std::fs::read_link(dir.path().join("pkg/link")).unwrap(),
             Path::new("hello")
         );
+    }
+
+    #[test]
+    fn directory_modes_are_applied_after_members_and_strip_identity_bits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut archive = header("pkg", 0o041777, 0, 1, 1);
+        archive.extend(member("pkg/hello", 0o104755, b"hello"));
+        archive.extend(member("TRAILER!!!", 0, b""));
+        extract_cpio(&mut archive.as_slice(), dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("pkg/hello")).unwrap(),
+            b"hello"
+        );
+        let directory_mode = std::fs::metadata(dir.path().join("pkg"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(directory_mode, 0o1777);
+        let file_mode = std::fs::metadata(dir.path().join("pkg/hello"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(file_mode, 0o755);
     }
 
     #[test]

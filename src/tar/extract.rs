@@ -313,7 +313,7 @@ fn ensure_link_stays_inside(path: &str, target: &str) -> Result<()> {
     if target.starts_with('/') {
         return Ok(());
     }
-    // depth of the directory that holds the link, counted from normalised components
+    // depth of the directory that holds the link, counted from normalized components
     let mut budget = safe_parts(path)?.len() as isize - 1;
     for part in target.split('/') {
         match part {

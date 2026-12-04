@@ -20,6 +20,44 @@ pub(crate) fn switch(paths: &Paths, selector: &str) -> Result<String> {
     Ok(layout::selector(name, &entry.id))
 }
 
+/// Switches a bare launcher to a container with the requested software version.
+pub(crate) fn rollback_version(paths: &Paths, software: &str, version: &str) -> Result<String> {
+    if !crate::recipe::valid_package_name(software) {
+        bail!("invalid software name: {software}");
+    }
+    if version.is_empty()
+        || version
+            .chars()
+            .any(|character| matches!(character, '/' | '\\' | '@'))
+    {
+        bail!("invalid container version: {version}");
+    }
+    let matches: Vec<layout::ContainerEntry> = layout::list_entries(paths)?
+        .into_iter()
+        .filter(|entry| {
+            entry.manifest.plan.metadata.name == software
+                && entry.manifest.plan.metadata.version == version
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => bail!("no container for {software} version {version}"),
+        [entry] => {
+            let selector = layout::selector(&entry.manifest.plan.metadata.name, &entry.id);
+            switch(paths, &selector)
+        }
+        _ => {
+            let selectors: Vec<String> = matches
+                .iter()
+                .map(|entry| layout::selector(&entry.manifest.plan.metadata.name, &entry.id))
+                .collect();
+            bail!(
+                "multiple containers match {software} version {version}: {}; use switch --container <selector>",
+                selectors.join(", ")
+            )
+        }
+    }
+}
+
 pub(crate) fn which(paths: &Paths, query: &str) -> Result<Vec<String>> {
     let entries = layout::list_entries(paths)?;
     let selected = if query.contains('@') {

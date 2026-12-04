@@ -23,7 +23,7 @@ fn in_use_paths(
         Ok(set) => Ok(set),
         // Without a readable /proc every replaced file is treated as held.
         Err(error) if opts.force => {
-            eprintln!("warning: {error:#}");
+            crate::util::warn(format_args!("{error:#}"));
             eprintln!("         every replaced file is staged for shutdown instead");
             Ok(outcome
                 .manifest

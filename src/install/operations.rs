@@ -48,10 +48,10 @@ impl OperationJournal {
     pub(super) fn commit(mut self) -> Result<()> {
         self.file.commit()?;
         if let Err(error) = self.file.remove() {
-            eprintln!(
-                "warning: the committed operation record {} was kept: {error}",
+            crate::util::warn(format_args!(
+                "the committed operation record {} was kept: {error}",
                 self.file.path().display()
-            );
+            ));
         }
         Ok(())
     }
@@ -102,10 +102,10 @@ pub(super) fn recover_operations(db: &Db, paths: &Paths) -> Result<bool> {
     crate::links::repair_links(db, paths)?;
     if let Err(error) = fs::remove_file(&legacy_marker) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            eprintln!(
-                "warning: the operation marker {} was not removed: {error}",
+            crate::util::warn(format_args!(
+                "the operation marker {} was not removed: {error}",
                 legacy_marker.display()
-            );
+            ));
         }
     } else if let Some(dir) = legacy_marker.parent() {
         let _ = crate::util::sync_dir(dir);

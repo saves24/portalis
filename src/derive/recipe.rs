@@ -153,44 +153,71 @@ pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Deriv
     let (name, version) = parsed.ok_or_else(|| {
         anyhow::anyhow!(
             "cannot read a package name and version from {file_name};\n  \
-             rename it to <name>-<version>-<arch>.tar.zst or <name>_<version>_<arch>.deb \
+             check whether a matching .port recipe exists and its source.file matches this file name,\n  \
+             or rename it to <name>-<version>-<arch>.tar.zst or <name>_<version>_<arch>.deb \
              (for example thing-1.2.0-x86_64.tar.zst)"
         )
     })?;
 
     // the caller takes over the payload on success; anything registered in the
     // guard goes when this returns early
-    let (setuid, setgid, source_like) = privileged_modes(&payload, creds)?;
-    refuse_privileged(&file_name, &setuid, &setgid, keep_privileged)?;
+    let scan = privileged_modes(&payload, creds)?;
+    if scan.release_bundle {
+        return Err(anyhow::anyhow!(
+            "this looks like the Portalis release bundle, not a package archive;\n  \
+             run install.sh to install Portalis, or add a .port recipe and a package layout"
+        ));
+    }
+    refuse_privileged(&file_name, &scan.setuid, &scan.setgid, keep_privileged)?;
     let sha = crate::util::sha256_file(&payload)
         .with_context(|| format!("hashing {}", payload.display()))?;
     let origin = origin_text(archive, &file_name, &payload, &sha, temporary)?;
-    let recipe = derived_recipe(&name, &version, &origin, &file_name, &sha, &setuid, &setgid)?;
+    let recipe = derived_recipe(
+        &name,
+        &version,
+        &origin,
+        &file_name,
+        &sha,
+        &scan.setuid,
+        &scan.setgid,
+    )?;
     cleanup.disarm();
     Ok(Derived {
         recipe,
         payload,
         temporary,
         work,
-        source_like,
+        source_like: scan.source_like,
     })
 }
 
-fn privileged_modes(
-    payload: &Path,
-    creds: Option<(u32, u32)>,
-) -> Result<(Vec<String>, Vec<String>, Option<String>)> {
+struct ArchiveScan {
+    setuid: Vec<String>,
+    setgid: Vec<String>,
+    source_like: Option<String>,
+    release_bundle: bool,
+}
+
+fn privileged_modes(payload: &Path, creds: Option<(u32, u32)>) -> Result<ArchiveScan> {
     let mut file =
         std::fs::File::open(payload).with_context(|| format!("opening {}", payload.display()))?;
     let mut setuid = Vec::new();
     let mut setgid = Vec::new();
     let mut source_like: Option<String> = None;
+    let mut release_bundle = [false; 4];
     for member in crate::archive::member_modes(&mut file, creds)? {
         let relative = member
             .path
             .trim_start_matches("./")
             .trim_start_matches('/')
             .to_string();
+        match relative.as_str() {
+            "portalis" => release_bundle[0] = true,
+            "install.sh" => release_bundle[1] = true,
+            "LICENSE" => release_bundle[2] = true,
+            "release.pub" => release_bundle[3] = true,
+            _ => {}
+        }
         if let Some(marker) = source_marker(&relative) {
             let replace = source_like
                 .as_deref()
@@ -246,5 +273,10 @@ fn privileged_modes(
             setgid.push(format!("{relative}:{group}"));
         }
     }
-    Ok((setuid, setgid, source_like))
+    Ok(ArchiveScan {
+        setuid,
+        setgid,
+        source_like,
+        release_bundle: release_bundle.iter().all(|found| *found),
+    })
 }

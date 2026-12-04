@@ -20,7 +20,7 @@ pub(crate) fn install(paths: &Paths, archive: &Path, host: &dyn HostIndex) -> Re
     crate::util::set_limits(crate::util::default_limits(&paths.state_dir()));
     crate::distro::apk::verify_signature(archive)?;
     let package = tempfile::TempDir::new().with_context(|| "creating a package directory")?;
-    crate::distro::apk::unpack(archive, package.path())?;
+    crate::distro::unpack_package(archive, package.path())?;
     let text = crate::util::read_regular_nofollow(&package.path().join(".PKGINFO"))
         .with_context(|| format!("reading .PKGINFO from {}", archive.display()))?;
     let text = String::from_utf8(text)

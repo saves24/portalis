@@ -78,8 +78,16 @@ pub(crate) enum Commands {
         #[arg(long)]
         container: bool,
     },
-    /// Restore the package set recorded in a generation
-    Rollback { id: i64 },
+    /// Restore a generation, a system package version, or a container version
+    Rollback {
+        #[arg(value_name = "GENERATION|PACKAGE|SOFTWARE")]
+        target: String,
+        #[arg(value_name = "VERSION")]
+        version: Option<String>,
+        /// Roll back an application container instead of a system package
+        #[arg(long)]
+        container: bool,
+    },
     /// Remove old logs, unused stores and stale build trees
     Clean {
         #[arg(long)]

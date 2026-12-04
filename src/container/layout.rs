@@ -291,7 +291,7 @@ fn write_manifest_file(path: &std::path::Path, manifest: &Manifest) -> Result<()
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let body = serde_json::to_vec_pretty(manifest).context("serialising the container manifest")?;
+    let body = serde_json::to_vec_pretty(manifest).context("serializing the container manifest")?;
     let mut created = false;
     let result = (|| -> Result<()> {
         let mut file = crate::util::create_private(&temporary)?;
@@ -477,6 +477,40 @@ mod tests {
         damaged.plan.metadata.name = "../escape".into();
         std::fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
         assert!(read_manifest(&paths, &id).is_err());
+    }
+
+    #[test]
+    fn version_rollback_switches_a_unique_container() {
+        use crate::container::plan::PackageMetadata;
+
+        let work = tempfile::tempdir().unwrap();
+        let paths = Paths::at(work.path());
+        let archive_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let id = container_id("app", "1.0", archive_sha256);
+        let plan = ContainerPlan {
+            metadata: PackageMetadata {
+                name: "app".into(),
+                version: "1.0".into(),
+                depends: Vec::new(),
+            },
+            packages: Vec::new(),
+            entries: Vec::new(),
+            missing: Vec::new(),
+        };
+        write_manifest_at(
+            &manifest(&paths, &id),
+            &id,
+            archive_sha256.into(),
+            Some("/usr/bin/app".into()),
+            &plan,
+        )
+        .unwrap();
+
+        let selected = super::super::switch::rollback_version(&paths, "app", "1.0").unwrap();
+        assert_eq!(selected, selector("app", &id));
+        let launcher = bare_launcher(&paths, "app");
+        let body = std::fs::read_to_string(&launcher).unwrap();
+        assert!(body.contains(&format!("# portalis-container-id={id}")));
     }
 
     #[test]

@@ -751,7 +751,7 @@ where
     // Prepare every change before touching the filesystem. A category or leaf
     // validation failure therefore leaves all containers unchanged.
     let mut changes = Vec::new();
-    for entry in entries {
+    for mut entry in entries {
         let mut next = entry.manifest.clone();
         update(&mut next.permissions)?;
         let policy = next.permissions.policy()?;
@@ -776,6 +776,7 @@ where
         if let Some(target) = target {
             super::launcher::script("container", &name, &root, &target, &policy)?;
         }
+        entry.manifest = next;
         changes.push(Change {
             entry,
             old_manifest,
@@ -799,9 +800,7 @@ where
     let mut created_os_release: Vec<usize> = Vec::new();
     let result = (|| -> Result<()> {
         for (index, change) in changes.iter().enumerate() {
-            let mut next = change.entry.manifest.clone();
-            update(&mut next.permissions)?;
-            layout::write_manifest(paths, &change.entry.id, &next)?;
+            layout::write_manifest(paths, &change.entry.id, &change.entry.manifest)?;
             written_manifests.push(index);
         }
         for (index, change) in changes.iter().enumerate() {

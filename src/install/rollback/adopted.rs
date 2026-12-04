@@ -83,10 +83,10 @@ fn restore_entry(db: &Db, target_root: &Path, pkg: &str, path: &str, backup: &Pa
             .with_context(|| format!("restoring {}", live.display()))?;
         say!("restored {path} (this package had taken it over)");
     } else {
-        eprintln!(
-            "warning: {path} is still present; its adopted copy {} was kept",
+        crate::util::warn(format_args!(
+            "{path} is still present; its adopted copy {} was kept",
             backup.display()
-        );
+        ));
         return Ok(());
     }
     if db.package(pkg)?.is_some() {
@@ -118,10 +118,10 @@ pub(crate) fn recover_adopted(db: &Db, paths: &Paths) -> Result<()> {
             Err(error) => {
                 let broken = marker.with_extension("corrupt");
                 let _ = fs::rename(&marker, &broken);
-                eprintln!(
-                    "warning: {error:#}; the record was moved to {}",
+                crate::util::warn(format_args!(
+                    "{error:#}; the record was moved to {}",
                     broken.display()
-                );
+                ));
                 continue;
             }
         };

@@ -8,10 +8,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 pub(super) fn warn_missing_backup(path: &str, backup: &Path) {
-    eprintln!(
-        "warning: {path} was taken over but its backup {} is missing; the path stays empty",
+    crate::util::warn(format_args!(
+        "{path} was taken over but its backup {} is missing; the path stays empty",
         backup.display()
-    );
+    ));
 }
 
 /// Moves a file; when `rename` fails, copies or links it to the destination and
@@ -113,7 +113,7 @@ pub(super) fn relink_after_failed_remove(
             continue;
         }
         if let Err(error) = crate::links::ensure_live_dir(target_root, path) {
-            eprintln!("warning: cannot recreate {}: {error}", path);
+            crate::util::warn(format_args!("cannot recreate {}: {error}", path));
             skipped += 1;
             continue;
         }
@@ -122,7 +122,7 @@ pub(super) fn relink_after_failed_remove(
         {
             Ok(()) => relinked += 1,
             Err(error) => {
-                eprintln!("warning: cannot relink {path}: {error:#}");
+                crate::util::warn(format_args!("cannot relink {path}: {error:#}"));
                 skipped += 1;
             }
         }

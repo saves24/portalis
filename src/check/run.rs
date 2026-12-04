@@ -45,9 +45,9 @@ pub fn run(
             recipe.package.version
         );
     }
-    eprintln!(
-        "warning: check skipped for {} {}: checks are not available in this build",
+    crate::util::warn(format_args!(
+        "check skipped for {} {}: checks are not available in this build",
         recipe.package.name, recipe.package.version
-    );
+    ));
     Ok(())
 }

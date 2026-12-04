@@ -121,10 +121,10 @@ pub(super) fn replay_file(
                 Err(error) => {
                     // the record names a path this replay cannot identify
                     damaged = true;
-                    eprintln!(
-                        "warning: {} holds a record that cannot be read ({error})",
+                    crate::util::warn(format_args!(
+                        "{} holds a record that cannot be read ({error})",
                         journal.display()
-                    );
+                    ));
                     continue;
                 }
             };
@@ -132,27 +132,27 @@ pub(super) fn replay_file(
                 && crate::policy::is_protected_path(&plan.path)
             {
                 damaged = true;
-                eprintln!(
-                    "warning: {} names a protected path; the record is kept",
+                crate::util::warn(format_args!(
+                    "{} names a protected path; the record is kept",
                     journal.display()
-                );
+                ));
                 continue;
             }
             match undo(&plan, target_root, reverse, &stores, journal) {
                 Ok(count) => restored += count,
                 Err(error) => {
                     failed = true;
-                    eprintln!("warning: {} was not put back: {error:#}", plan.path);
+                    crate::util::warn(format_args!("{} was not put back: {error:#}", plan.path));
                 }
             }
         }
         // a record with an entry that could not be undone, or one that cannot be
         // read, stays for the next try
         if failed || damaged {
-            eprintln!(
-                "warning: {} was kept so the next write command can try again",
+            crate::util::warn(format_args!(
+                "{} was kept so the next write command can try again",
                 journal.display()
-            );
+            ));
         } else {
             drop_journal(journal);
         }
@@ -431,10 +431,10 @@ fn undo_displaced(
         };
     }
     if !still_ours(target_root, live, stores) {
-        eprintln!(
-            "warning: {} no longer points into the recorded store; it was left in place",
+        crate::util::warn(format_args!(
+            "{} no longer points into the recorded store; it was left in place",
             plan.path
-        );
+        ));
         return Ok(0);
     }
     remove_in_live(target_root, &plan.path).with_context(|| format!("clearing {}", plan.path))?;
@@ -445,11 +445,11 @@ fn undo_displaced(
         crate::links::copy_into_live(target_root, &plan.path, backup, None)
             .with_context(|| format!("copying {} back", plan.path))?;
         if let Err(error) = fs::remove_file(backup) {
-            eprintln!(
-                "warning: {} is back but its backup {} was kept: {error}",
+            crate::util::warn(format_args!(
+                "{} is back but its backup {} was kept: {error}",
                 plan.path,
                 backup.display()
-            );
+            ));
         }
     }
     Ok(1)
@@ -558,10 +558,10 @@ fn undo_symlink(
         return Ok(0);
     }
     if !still_ours(target_root, live, stores) {
-        eprintln!(
-            "warning: {} was changed after the interruption; it was left in place",
+        crate::util::warn(format_args!(
+            "{} was changed after the interruption; it was left in place",
             plan.path
-        );
+        ));
         return Ok(0);
     }
     remove_in_live(target_root, &plan.path).with_context(|| format!("clearing {}", plan.path))?;
@@ -582,10 +582,10 @@ fn undo_missing(
     }
     let live = live_path(target_root, &plan.path);
     if !still_ours(target_root, &live, stores) {
-        eprintln!(
-            "warning: {} was created after the interruption; it was left in place",
+        crate::util::warn(format_args!(
+            "{} was created after the interruption; it was left in place",
             plan.path
-        );
+        ));
         return Ok(0);
     }
     remove_in_live(target_root, &plan.path).with_context(|| format!("clearing {}", plan.path))?;

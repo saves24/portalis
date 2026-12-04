@@ -84,12 +84,21 @@ fn an_archive_without_a_recipe_is_imported() {
             ("usr/share/thing/data.txt", b"data\n"),
         ],
     );
-    let out = sb.ok(&["install", archive.to_str().unwrap()]);
-    assert!(out.contains("import"), "no import line:\n{out}");
-    assert!(sb.root.join("usr/bin/thing").exists());
-    assert!(sb.ok(&["--file", "/usr/bin/thing"]).contains("thing"));
-    sb.ok(&["--verify"]);
-    sb.ok(&["remove", "thing"]);
+    let out = sb.run(&["install", archive.to_str().unwrap()]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "an archive without a recipe was imported:\n{text}"
+    );
+    assert!(
+        text.contains("prebuilt packages require a .port recipe")
+            && text.contains("package.allow_unverified = true"),
+        "the refusal did not explain the declaration:\n{text}"
+    );
     assert!(!sb.root.join("usr/bin/thing").exists());
 }
 
@@ -174,6 +183,7 @@ fn an_archive_that_does_not_match_the_pin_is_refused_until_it_is_repinned() {
         &recipe,
         "package.name = pinned\n\
          package.version = 1.0\n\
+         package.allow_unverified = true\n\
          source.kind = binary\n\
          source.file = pinned-1.0.tar\n\
          source.sha256 = 1111111111111111111111111111111111111111111111111111111111111111\n\
@@ -245,6 +255,7 @@ fn an_imported_link_to_another_package_is_left_absolute() {
             .success(),
         "tar failed"
     );
+    write_unverified_recipe(&sb, "escape", "1.0", &archive);
 
     sb.ok(&["install", archive.to_str().unwrap()]);
     let store = fs::read_dir(sb.root.join("usr/portalis/packages"))
@@ -274,6 +285,7 @@ fn an_archive_wrapped_in_a_directory_is_refused() {
         "wrapped-1.0-x86_64.tar",
         &[("wrapped-1.0/usr/bin/inner", b"x\n")],
     );
+    write_unverified_recipe(&sb, "wrapped", "1.0", &archive);
     let out = sb.run(&["install", archive.to_str().unwrap()]);
     let text = format!(
         "{}{}",
@@ -309,8 +321,43 @@ fn an_archive_whose_name_has_no_version_is_refused() {
         "an unparsable name was accepted:\n{text}"
     );
     assert!(
-        text.contains("cannot read a package name and version"),
-        "the refusal was not actionable:\n{text}"
+        text.contains("cannot read a package name and version")
+            && text.contains("recipe")
+            && text.contains("source.file"),
+        "the refusal did not explain how to provide a recipe:\n{text}"
+    );
+}
+
+#[test]
+fn the_portalis_release_bundle_is_not_imported_as_a_package() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = raw_archive(
+        &sb,
+        "portalis-0.1.3-x86_64.tar.gz",
+        &[
+            ("portalis", b"\x7fELF"),
+            ("install.sh", b"#!/bin/sh\nexit 0\n"),
+            ("LICENSE", b"MIT\n"),
+            ("release.pub", b"public key\n"),
+        ],
+    );
+    let out = sb.run(&["install", archive.to_str().unwrap()]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "the release bundle was accepted as a package:\n{text}"
+    );
+    assert!(
+        text.contains("release bundle") && text.contains("install.sh"),
+        "the refusal did not explain the correct entry point:\n{text}"
     );
 }
 
@@ -336,6 +383,7 @@ fn a_compressed_tar_is_imported_through_the_decompressor() {
         .status()
         .expect("tar runs");
     assert!(status.success(), "tar could not write the archive");
+    write_unverified_recipe(&sb, "tool", "1.0", &archive);
     sb.ok(&["install", archive.to_str().unwrap()]);
     let live = sb.root.join("usr/bin/tool");
     assert!(live.exists(), "the compressed archive was not installed");
@@ -369,6 +417,13 @@ fn a_setgid_file_keeps_the_group_the_archive_names() {
     let archive = sb.root.join("fixtures/grouped_2.0_amd64.deb");
     fs::create_dir_all(archive.parent().unwrap()).expect("fixtures");
     fs::write(&archive, out).expect("write deb");
+    write_unverified_recipe_with(
+        &sb,
+        "grouped",
+        "2.0",
+        &archive,
+        "install.setgid = usr/bin/grouped:5\n",
+    );
 
     sb.ok_env(
         &["install", archive.to_str().unwrap()],
@@ -408,6 +463,7 @@ fn a_group_name_is_resolved_in_the_target_root() {
     let recipe = format!(
         "package.name = offline\n\
          package.version = 1.0\n\
+         package.allow_unverified = true\n\
          source.kind = binary\n\
          source.file = {}\n\
          source.sha256 = {}\n\
@@ -782,13 +838,12 @@ fn installs_an_archive_with_trailing_padding() {
     fs::write(sb.recipe_dir().join("padded.port"), recipe).expect("write recipe");
 
     // a bounded wait
-    let out = Command::new("timeout")
+    let out = sb
+        .wrapper("timeout")
         .arg("30")
         .arg(env!("CARGO_BIN_EXE_portalis"))
         .arg("install")
         .arg(&archive)
-        .env("PORTALIS_ROOT", &sb.root)
-        .env("PORTALIS_NO_BWRAP", "1")
         .output()
         .expect("running portalis");
     assert!(

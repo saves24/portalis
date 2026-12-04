@@ -21,6 +21,54 @@ fn a_failure_carries_a_code() {
 }
 
 #[test]
+fn rollback_by_version_restores_the_older_install() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let first = fixture(
+        &sb,
+        "rollver",
+        "1.0",
+        "/usr",
+        "mkdir -p $DESTDIR$PREFIX/share/rollver && cp payload.txt $DESTDIR$PREFIX/share/rollver/v1.txt",
+    );
+    let first_run = sb.run(&["install", first.to_str().unwrap()]);
+    assert!(
+        first_run.status.success(),
+        "installing the first version failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&first_run.stdout),
+        String::from_utf8_lossy(&first_run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&first_run.stderr).contains("Locations: /usr"),
+        "the install plan did not list the install location:\n{}",
+        String::from_utf8_lossy(&first_run.stderr)
+    );
+    let second = fixture(
+        &sb,
+        "rollver",
+        "2.0",
+        "/usr",
+        "mkdir -p $DESTDIR$PREFIX/share/rollver && cp payload.txt $DESTDIR$PREFIX/share/rollver/v2.txt",
+    );
+    sb.ok(&["install", second.to_str().unwrap()]);
+    let v1 = sb.root.join("usr/share/rollver/v1.txt");
+    let v2 = sb.root.join("usr/share/rollver/v2.txt");
+    assert!(v2.exists(), "the newer version was not installed");
+    assert!(!v1.exists(), "the older file survived the upgrade");
+
+    let out = sb.ok(&["rollback", "rollver", "1.0"]);
+    assert!(
+        out.contains("restoring generation"),
+        "version rollback did not report the generation:\n{out}"
+    );
+    assert!(v1.exists(), "the older version was not restored");
+    assert!(!v2.exists(), "the newer file survived the version rollback");
+}
+
+#[test]
 fn removing_a_package_whose_file_is_mapped_is_refused() {
     if !require_root() {
         return;
@@ -142,6 +190,7 @@ fn an_unfinished_activation_is_reported() {
         "thing-1.0-x86_64.tar",
         &[("usr/bin/thing", b"#!/bin/sh\n")],
     );
+    write_unverified_recipe(&sb, "thing", "1.0", &archive);
     sb.ok(&["install", archive.to_str().unwrap()]);
     // what a kill -9 between the first link and the commit leaves behind
     let marker = sb.root.join("var/lib/portalis/activating");
@@ -217,6 +266,7 @@ fn a_zero_in_the_environment_does_not_force() {
         raw_tar_full(&[("usr/bin/occupied", b"binary\n".as_slice(), 0o755, 0)]),
     )
     .expect("write archive");
+    write_unverified_recipe(&sb, "occupied", "1.0", &archive);
 
     let out = sb.run_env(
         &["install", archive.to_str().unwrap()],
@@ -817,13 +867,12 @@ fn a_compressed_tail_past_the_marker_is_refused() {
     );
     fs::write(sb.recipe_dir().join("fat-tail.port"), recipe).expect("write recipe");
 
-    let out = Command::new("timeout")
+    let out = sb
+        .wrapper("timeout")
         .arg("60")
         .arg(env!("CARGO_BIN_EXE_portalis"))
         .arg("install")
         .arg(&archive)
-        .env("PORTALIS_ROOT", &sb.root)
-        .env("PORTALIS_NO_BWRAP", "1")
         .output()
         .expect("running portalis");
     let text = format!(

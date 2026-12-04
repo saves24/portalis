@@ -205,6 +205,7 @@ fn the_generation_count_stays_at_the_limit() {
     let _slot = take_build_slot();
     let sb = Sandbox::new();
     let archive = raw_archive(&sb, "sk-1.0-x86_64.tar", &[("usr/share/sk/x", b"x\n")]);
+    write_unverified_recipe(&sb, "sk", "1.0", &archive);
     for _ in 0..6 {
         sb.ok_env(
             &["install", archive.to_str().unwrap()],

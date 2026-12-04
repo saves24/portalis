@@ -18,6 +18,7 @@ use crate::resolve::{
 use crate::sign;
 use crate::util;
 use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
 
 mod remove;
 
@@ -263,10 +264,10 @@ fn sign_manifest(
         }
         None => {
             if !trusted && !require_signature(paths)? {
-                eprintln!(
-                    "warning: {} {} is unsigned; trusted keys are not configured",
+                crate::util::warn(format_args!(
+                    "{} {} is unsigned; trusted keys are not configured",
                     recipe.package.name, recipe.package.version
-                );
+                ));
             }
             if trusted || require_signature(paths)? {
                 if !allow_unsigned {
@@ -284,6 +285,64 @@ fn sign_manifest(
     Ok(signature)
 }
 
+fn report_install_plan(
+    recipe: &crate::recipe::Recipe,
+    _recipe_path: &std::path::Path,
+    outcome: &build::BuildOutcome,
+    paths: &Paths,
+) {
+    let root = paths.target_root();
+    let mut existing = 0usize;
+    let mut top_level: BTreeMap<String, usize> = BTreeMap::new();
+    for file in &outcome.manifest.files {
+        let live = crate::links::live_path(&root, &file.path);
+        if std::fs::symlink_metadata(&live).is_ok() {
+            existing += 1;
+        }
+        if let Some(component) = top_level_component(&file.path) {
+            *top_level.entry(component).or_default() += 1;
+        }
+    }
+    for directory in &outcome.manifest.dirs {
+        if let Some(component) = top_level_component(&directory.path) {
+            *top_level.entry(component).or_default() += 1;
+        }
+    }
+    let locations = if top_level.is_empty() {
+        "none".to_string()
+    } else {
+        top_level.keys().cloned().collect::<Vec<_>>().join(", ")
+    };
+    let deferred = install::activation_blocked(paths, &outcome.manifest.files).unwrap_or(false);
+    let trust = if recipe.source.kind == "binary" {
+        "prebuilt; not verified (allowed by recipe)"
+    } else {
+        "built here; signature checked"
+    };
+    eprintln!(
+        "Install plan\n  Package: {} {}\n  Source: {}\n  Will add: {} files\n  Will replace: {} existing files\n  Locations: {locations}\n  Verification: {trust}\n  Apply: {}",
+        recipe.package.name,
+        recipe.package.version,
+        recipe.source.file,
+        outcome.manifest.files.len().saturating_sub(existing),
+        existing,
+        if deferred {
+            "at shutdown"
+        } else {
+            "now"
+        }
+    );
+}
+
+fn top_level_component(path: &str) -> Option<String> {
+    let component = path.trim_start_matches('/').split('/').next()?;
+    if component.is_empty() {
+        None
+    } else {
+        Some(format!("/{component}"))
+    }
+}
+
 fn report_activation(
     recipe: &crate::recipe::Recipe,
     outcome: &build::BuildOutcome,
@@ -295,21 +354,21 @@ fn report_activation(
         match elf::record_elf_links(db, &recipe.package.name) {
             Ok(()) => {
                 if let Err(error) = db.mark_indexed() {
-                    eprintln!("warning: index state not recorded: {error}");
+                    crate::util::warn(format_args!("index state not recorded: {error}"));
                 }
             }
-            Err(error) => eprintln!("warning: library edges not recorded: {error}"),
+            Err(error) => crate::util::warn(format_args!("library edges not recorded: {error}")),
         }
     }
     report_reclaimable_stores(paths, db);
     if install::activation_blocked(paths, &outcome.manifest.files)? {
         let unit = paths.shutdown_unit();
         if !unit.exists() {
-            eprintln!(
-                "warning: files are in use and {} is absent; \
+            crate::util::warn(format_args!(
+                "files are in use and {} is absent; \
                      this transaction will not be applied until the shutdown unit is enabled",
                 unit.display()
-            );
+            ));
         }
         say!(
             "staged   {} {} from {} (files in use; applied at shutdown)",
@@ -368,7 +427,7 @@ fn finish_pending_recipe(pending: Option<&PendingRecipe>) {
                 pending.file,
                 short_hash(&pending.sha)
             ),
-            Err(error) => eprintln!("warning: the recipe was not updated: {error:#}"),
+            Err(error) => crate::util::warn(format_args!("the recipe was not updated: {error:#}")),
         }
     }
 }
@@ -379,6 +438,32 @@ pub(crate) fn install_cmd(paths: &Paths, db: &mut db::Db, target: String) -> Res
     let flags = install_flags();
     let (_name, recipe, recipe_path, source_path, _payload, local_flags, pending_recipe) =
         resolve_install(paths, &target, &flags)?;
+    if recipe.source.kind == "binary" {
+        // require_signature covers local Portalis manifests. A prebuilt
+        // archive has no local manifest, so this must refuse it rather than
+        // imply that an upstream package signature was verified.
+        if require_signature(paths)? {
+            bail!(
+                "refusing prebuilt package {} {}: security.require_signature is enabled; \
+                 prebuilt packages cannot be treated as unverified",
+                recipe.package.name,
+                recipe.package.version
+            );
+        }
+        if !recipe.package.allow_unverified {
+            bail!(
+                "refusing prebuilt package {} {}: the recipe does not allow unverified packages\n  \
+                 set package.allow_unverified = true after verifying the archive",
+                recipe.package.name,
+                recipe.package.version
+            );
+        }
+        crate::util::warn(format_args!(
+            "installing unverified prebuilt package {} {}\n  the local recipe explicitly allows this package",
+            recipe.package.name,
+            recipe.package.version
+        ));
+    }
     let _protected_scope =
         (recipe.source.kind == "binary").then(policy::allow_protected_for_prebuilt);
     let dep_stores = dependency_stores(&recipe, paths, db)?;
@@ -416,6 +501,7 @@ pub(crate) fn install_cmd(paths: &Paths, db: &mut db::Db, target: String) -> Res
     let result = (|| -> Result<()> {
         policy::validate_at(&recipe, &outcome, &paths.target_root())?;
         check::run(&recipe, &outcome, paths, &check_stores)?;
+        report_install_plan(&recipe, &recipe_path, &outcome, paths);
         if flags.dry_run {
             discard_unreferenced_store(db, paths, &outcome.store_path);
             say!(
@@ -450,7 +536,7 @@ pub(crate) fn install_cmd(paths: &Paths, db: &mut db::Db, target: String) -> Res
         if let Err(error) =
             db.in_transaction(|db| db.set_depends(&recipe.package.name, &recipe.package.depends))
         {
-            eprintln!("warning: declared dependencies not recorded: {error}");
+            crate::util::warn(format_args!("declared dependencies not recorded: {error}"));
         }
         report_activation(&recipe, &outcome, paths, db)?;
         finish_pending_recipe(pending_recipe.as_ref());

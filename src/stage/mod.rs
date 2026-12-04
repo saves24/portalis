@@ -3,7 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::paths::Paths;
-use crate::recipe::BuildManifest;
 use crate::util;
 
 mod deps;
@@ -11,17 +10,11 @@ mod ownership;
 mod prepare;
 mod store;
 
-/// What a completed staging run produced: the store, its manifest and log.
-pub struct BuildOutcome {
-    pub store_path: PathBuf,
-    pub manifest: BuildManifest,
-    pub log_path: PathBuf,
-}
+pub use crate::build_types::BuildOutcome;
 
 pub(crate) use deps::{dep_include_dirs, dep_lib_dirs, dep_pkgconfig_dirs, dep_prefix_dirs};
-use ownership::normalise_owner;
+use ownership::normalize_owner;
 pub(crate) use prepare::{identify, install_binary, seal, SealInputs};
-
 pub(crate) struct Plan {
     pub(crate) source: fs::File,
     pub(crate) source_sha: String,

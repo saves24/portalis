@@ -12,7 +12,7 @@ pub(crate) fn scrub_paths_enabled(paths: &Paths) -> bool {
     match util::load_conf(&paths.config_file()) {
         Ok(conf) => conf.flag("build.scrub_paths", true).unwrap_or(true),
         Err(error) => {
-            eprintln!("warning: {error}; scrubbing build paths");
+            crate::util::warn(format_args!("{error}; scrubbing build paths"));
             true
         }
     }
@@ -44,7 +44,10 @@ impl Drop for LogScrub {
             return;
         }
         if let Err(error) = scrub_file(&self.path, &self.mappings) {
-            eprintln!("warning: cannot scrub {}: {error}", self.path.display());
+            crate::util::warn(format_args!(
+                "cannot scrub {}: {error}",
+                self.path.display()
+            ));
         }
     }
 }

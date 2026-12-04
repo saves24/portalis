@@ -60,6 +60,7 @@ impl Recipe {
                 version: conf.require("package.version")?,
                 description: conf.get("package.description").unwrap_or_default(),
                 hold: conf.flag("package.hold", false)?,
+                allow_unverified: conf.flag("package.allow_unverified", false)?,
                 depends: conf.list("package.depends"),
             },
             source: Source {
@@ -340,7 +341,7 @@ fn validate_paths(recipe: &Recipe) -> Result<()> {
         "tmp",
     ];
     for path in &recipe.build.read {
-        let trimmed = normalise_read_path(path)?;
+        let trimmed = normalize_read_path(path)?;
         if SECRETS
             .iter()
             .any(|root| trimmed == *root || trimmed.starts_with(&format!("{root}/")))
@@ -374,7 +375,7 @@ fn validate_paths(recipe: &Recipe) -> Result<()> {
 }
 
 /// Normalizes one absolute read path and removes redundant components.
-fn normalise_read_path(path: &str) -> Result<String> {
+fn normalize_read_path(path: &str) -> Result<String> {
     use std::path::Component;
     if !path.starts_with('/') {
         bail!("build.read entries must be absolute paths other than '/' without '..'");

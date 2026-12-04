@@ -51,10 +51,10 @@ fn activate_pending_where(db: &mut Db, paths: &Paths, only: Option<&str>) -> Res
                 if let Err(error) =
                     crate::stage::expose_etc(Path::new(&pkg.store_path), &pkg.name, paths)
                 {
-                    eprintln!(
-                        "warning: the etc link for {} was not exposed: {error:#}",
+                    crate::util::warn(format_args!(
+                        "the etc link for {} was not exposed: {error:#}",
                         pkg.name
-                    );
+                    ));
                 }
                 applied += 1;
                 applied_names.push(pkg.name.clone());
@@ -62,24 +62,26 @@ fn activate_pending_where(db: &mut Db, paths: &Paths, only: Option<&str>) -> Res
             Ok(false) => {}
             Err(error) => {
                 if let Err(repair) = repair_links(db, paths) {
-                    eprintln!(
-                        "warning: links were not rebuilt after a failed activation: {repair:#}"
-                    );
+                    crate::util::warn(format_args!(
+                        "links were not rebuilt after a failed activation: {repair:#}"
+                    ));
                 }
                 for name in &applied_names {
                     match db.package(name) {
                         Ok(Some(pkg)) => finish_activation(db, &pkg, &target_root),
-                        Ok(None) => eprintln!(
-                            "warning: {name} disappeared before its activation bookkeeping"
-                        ),
-                        Err(read_error) => eprintln!(
-                            "warning: cannot read {name} for activation bookkeeping: {read_error:#}"
-                        ),
+                        Ok(None) => crate::util::warn(format_args!(
+                            "{name} disappeared before its activation bookkeeping"
+                        )),
+                        Err(read_error) => crate::util::warn(format_args!(
+                            "cannot read {name} for activation bookkeeping: {read_error:#}"
+                        )),
                     }
                 }
                 if applied > 0 {
                     if let Err(error) = db.clear_index() {
-                        eprintln!("warning: the derived index could not be invalidated: {error:#}");
+                        crate::util::warn(format_args!(
+                            "the derived index could not be invalidated: {error:#}"
+                        ));
                     }
                 }
                 return Err(error);
@@ -87,7 +89,9 @@ fn activate_pending_where(db: &mut Db, paths: &Paths, only: Option<&str>) -> Res
         }
     }
     if let Err(error) = repair_links(db, paths) {
-        eprintln!("warning: links were not rebuilt after activation: {error:#}");
+        crate::util::warn(format_args!(
+            "links were not rebuilt after activation: {error:#}"
+        ));
     }
     for name in applied_names {
         if let Some(pkg) = db.package(&name)? {
@@ -96,7 +100,9 @@ fn activate_pending_where(db: &mut Db, paths: &Paths, only: Option<&str>) -> Res
     }
     if applied > 0 {
         if let Err(error) = db.clear_index() {
-            eprintln!("warning: the derived index could not be invalidated: {error:#}");
+            crate::util::warn(format_args!(
+                "the derived index could not be invalidated: {error:#}"
+            ));
         }
     }
     Ok(applied)
@@ -150,7 +156,9 @@ fn settle_activation(
     db.clear_pending(&pkg.name)?;
     db.commit()?;
     if let Err(error) = journal.commit() {
-        eprintln!("warning: the activation record was not marked as committed: {error:#}");
+        crate::util::warn(format_args!(
+            "the activation record was not marked as committed: {error:#}"
+        ));
     }
     Ok(settle_after_commit(db, paths, pkg, target_root, shipped))
 }
@@ -170,13 +178,15 @@ fn settle_after_commit(
         match OperationJournal::begin(paths, &label, std::slice::from_ref(&pkg.store_path)) {
             Ok(record) => record,
             Err(error) => {
-                eprintln!("warning: the activation journal did not start: {error:#}");
+                crate::util::warn(format_args!(
+                    "the activation journal did not start: {error:#}"
+                ));
                 return 0;
             }
         };
     if let Err(error) = db.begin() {
         record.keep();
-        eprintln!("warning: the removal phase did not start: {error:#}");
+        crate::util::warn(format_args!("the removal phase did not start: {error:#}"));
         return 0;
     }
     let dropped = match drop_unshipped_files(db, target_root, &pkg.name, shipped, &mut record) {
@@ -186,25 +196,31 @@ fn settle_after_commit(
                 Err(error) => {
                     db.abort();
                     record.keep();
-                    eprintln!("warning: the removal record was not stamped: {error:#}");
+                    crate::util::warn(format_args!(
+                        "the removal record was not stamped: {error:#}"
+                    ));
                     return 0;
                 }
             };
             if let Err(error) = record.target(&digest) {
                 db.abort();
                 record.keep();
-                eprintln!("warning: the removal record was not stamped: {error:#}");
+                crate::util::warn(format_args!(
+                    "the removal record was not stamped: {error:#}"
+                ));
                 return 0;
             }
             if let Err(error) = db.commit() {
                 record.keep();
-                eprintln!(
-                    "warning: files this version no longer ships were not removed: {error:#}"
-                );
+                crate::util::warn(format_args!(
+                    "files this version no longer ships were not removed: {error:#}"
+                ));
                 return 0;
             }
             if let Err(error) = record.commit() {
-                eprintln!("warning: the removal record was not marked as committed: {error:#}");
+                crate::util::warn(format_args!(
+                    "the removal record was not marked as committed: {error:#}"
+                ));
                 return dropped;
             }
             dropped
@@ -212,12 +228,16 @@ fn settle_after_commit(
         Err(error) => {
             db.abort();
             record.keep();
-            eprintln!("warning: files this version no longer ships were not removed: {error:#}");
+            crate::util::warn(format_args!(
+                "files this version no longer ships were not removed: {error:#}"
+            ));
             0
         }
     };
     if let Err(error) = db.snapshot(&format!("activate {} {}", pkg.name, pkg.version)) {
-        eprintln!("warning: the activation generation was not recorded: {error:#}");
+        crate::util::warn(format_args!(
+            "the activation generation was not recorded: {error:#}"
+        ));
     }
     prune_after_write(db, paths);
     dropped
@@ -225,13 +245,13 @@ fn settle_after_commit(
 
 fn finish_activation(db: &Db, pkg: &crate::db::PackageRow, target_root: &Path) {
     if let Err(error) = record_elf_links(db, &pkg.name) {
-        eprintln!(
-            "warning: library edges not recorded for {}: {error}",
+        crate::util::warn(format_args!(
+            "library edges not recorded for {}: {error}",
             pkg.name
-        );
+        ));
     }
     for warning in run_hooks(&pkg.hooks, target_root) {
-        eprintln!("warning: {warning}");
+        crate::util::warn(format_args!("{warning}"));
     }
 }
 
@@ -279,7 +299,9 @@ fn activate_one(
             remove_directories(target_root, &created_dirs);
             db.abort();
             if let Err(error) = repair_links(db, paths) {
-                eprintln!("warning: links were not rebuilt from the ledger: {error:#}");
+                crate::util::warn(format_args!(
+                    "links were not rebuilt from the ledger: {error:#}"
+                ));
             }
             marker.keep();
             return Err(error);
@@ -312,7 +334,9 @@ fn activate_one(
             restore_created(target_root, &created);
             remove_directories(target_root, &created_dirs);
             if let Err(error) = repair_links(db, paths) {
-                eprintln!("warning: links were not rebuilt from the ledger: {error:#}");
+                crate::util::warn(format_args!(
+                    "links were not rebuilt from the ledger: {error:#}"
+                ));
             }
             marker.keep();
             return Err(error);

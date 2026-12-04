@@ -419,7 +419,7 @@ fn create_transaction_dir(paths: &Paths) -> Result<PathBuf> {
 fn write_journal(transaction: &Path, journal: &RemovalJournal) -> Result<()> {
     let journal_path = transaction.join(JOURNAL_NAME);
     let temporary = transaction.join(JOURNAL_TEMP);
-    let body = serde_json::to_vec(journal).context("serialising container removal journal")?;
+    let body = serde_json::to_vec(journal).context("serializing container removal journal")?;
     let mut created = false;
     let result = (|| -> Result<()> {
         let mut file = crate::util::create_private(&temporary)?;
