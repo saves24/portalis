@@ -60,39 +60,48 @@ fn open_log(request: LogRequest<'_>) -> Result<(fs::File, PathBuf)> {
         local,
     } = request;
     let stamp = crate::clock::compact();
-    let log_path = paths.logs().join(format!(
-        "{}-{}-{}.log",
-        recipe.package.name, recipe.package.version, stamp
-    ));
+    let dry_run = crate::cli::install_flags().dry_run;
+    let log_path = if dry_run {
+        std::env::temp_dir().join(format!("portalis-dry-{}-{stamp}.log", std::process::id()))
+    } else {
+        paths.logs().join(format!(
+            "{}-{}-{}.log",
+            recipe.package.name, recipe.package.version, stamp
+        ))
+    };
     let log_dir = log_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("log path has no parent: {}", log_path.display()))?;
-    if let Ok(meta) = fs::symlink_metadata(paths.logs()) {
-        if !meta.file_type().is_dir() {
+    if !dry_run {
+        if let Ok(meta) = fs::symlink_metadata(paths.logs()) {
+            if !meta.file_type().is_dir() {
+                bail!(
+                    "build log directory is not a directory: {}",
+                    paths.logs().display()
+                );
+            }
+        }
+        fs::create_dir_all(log_dir)?;
+        if !fs::symlink_metadata(log_dir)
+            .with_context(|| format!("reading {}", log_dir.display()))?
+            .file_type()
+            .is_dir()
+        {
             bail!(
                 "build log directory is not a directory: {}",
-                paths.logs().display()
+                log_dir.display()
             );
         }
     }
-    fs::create_dir_all(log_dir)?;
-    if !fs::symlink_metadata(log_dir)
-        .with_context(|| format!("reading {}", log_dir.display()))?
-        .file_type()
-        .is_dir()
-    {
-        bail!(
-            "build log directory is not a directory: {}",
-            log_dir.display()
+    let mut log = crate::util::open_private(&log_path)?;
+    if !dry_run {
+        prune_logs(
+            paths,
+            &recipe.package.name,
+            &recipe.package.version,
+            util::BUILD_LOGS_PER_PACKAGE,
         );
     }
-    let mut log = crate::util::open_private(&log_path)?;
-    prune_logs(
-        paths,
-        &recipe.package.name,
-        &recipe.package.version,
-        util::BUILD_LOGS_PER_PACKAGE,
-    );
     writeln!(
         log,
         "portalis build {} {}\nrecipe {} ({})\nsource {} ({})",
@@ -148,11 +157,13 @@ fn planned_rpath(recipe: &Recipe, planned_store: &Path, dep_stores: &[PathBuf]) 
     entries
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn identify(
     recipe: &Recipe,
     recipe_path: &Path,
     paths: &Paths,
     source_path: &Path,
+    archive_sha256: &str,
     dep_stores: &[PathBuf],
     local: Option<&LocalFlags>,
     db: &crate::db::Db,
@@ -196,7 +207,8 @@ pub(crate) fn identify(
             let manifest = BuildManifest::from_recipe(recipe, &recipe_sha, &source_sha, files)
                 .with_dirs(dirs)
                 .with_rpath(rpath_entries.clone())
-                .with_flags(cflags.as_deref(), rustflags.as_deref());
+                .with_flags(cflags.as_deref(), rustflags.as_deref())
+                .with_archive_sha256(archive_sha256);
             writeln!(
                 log,
                 "\nreused existing store {}\nfiles {}\nmanifest {}\n",
@@ -222,6 +234,33 @@ pub(crate) fn identify(
     }))
 }
 
+/// Many real-world tar packages put the filesystem tree under one directory.
+/// A package manager should install that tree, not reject the archive because
+/// of a wrapper directory. The wrapper is only removed when it is the sole
+/// top-level directory and is not a filesystem root name.
+fn unwrap_single_directory(stage: &Path) -> Result<()> {
+    let Some(name) = store::wrapper_directory(stage)? else {
+        return Ok(());
+    };
+    let wrapper = stage.join(&name);
+    for entry in fs::read_dir(&wrapper)
+        .with_context(|| format!("reading archive wrapper {}", wrapper.display()))?
+    {
+        let entry = entry?;
+        let destination = stage.join(entry.file_name());
+        fs::rename(entry.path(), &destination).with_context(|| {
+            format!(
+                "moving {} out of archive wrapper {}",
+                entry.path().display(),
+                wrapper.display()
+            )
+        })?;
+    }
+    fs::remove_dir(&wrapper)
+        .with_context(|| format!("removing archive wrapper {}", wrapper.display()))?;
+    Ok(())
+}
+
 pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
     let BinaryJob {
         recipe,
@@ -229,6 +268,7 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
         source,
         source_sha,
         recipe_sha,
+        archive_sha256,
         paths,
         log_path,
         work,
@@ -270,6 +310,7 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
     if fs::symlink_metadata(&stage)?.file_type().is_symlink() {
         bail!("binary stage became a symlink; refusing to package it");
     }
+    unwrap_single_directory(&stage)?;
     // rewrite absolute link targets into the tree, keep the rest
     close_absolute_links_at(&stage, &paths.target_root())?;
     validate_tree_links(&stage, true)?;
@@ -291,7 +332,9 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
     let (setuid, setgid): (&[String], &[String]) = (&recipe.install.setuid, &recipe.install.setgid);
     let files = store::place_store(&stage, &store_path, recipe_sha, setuid, setgid, paths)?;
     let dirs = collect_dirs(&store_path)?;
-    let manifest = BuildManifest::prebuilt(recipe, recipe_sha, source_sha, files).with_dirs(dirs);
+    let manifest = BuildManifest::prebuilt(recipe, recipe_sha, source_sha, files)
+        .with_dirs(dirs)
+        .with_archive_sha256(archive_sha256);
     writeln!(
         log,
         "binary {}\nstore {}\nfiles {}\nmanifest {}\n",
@@ -313,6 +356,7 @@ pub(crate) struct SealInputs<'a> {
     pub(crate) stage: &'a Path,
     pub(crate) store_path: &'a Path,
     pub(crate) source_sha: &'a str,
+    pub(crate) archive_sha256: &'a str,
     pub(crate) recipe_sha: &'a str,
     pub(crate) rpath: &'a [String],
     pub(crate) patches: &'a [String],
@@ -352,7 +396,8 @@ pub(crate) fn seal(inputs: SealInputs<'_>, log: &mut fs::File) -> Result<BuildOu
             .with_dirs(collect_dirs(inputs.store_path)?)
             .with_rpath(inputs.rpath.to_vec())
             .with_patches(inputs.patches.to_vec())
-            .with_flags(inputs.cflags.as_deref(), inputs.rustflags.as_deref());
+            .with_flags(inputs.cflags.as_deref(), inputs.rustflags.as_deref())
+            .with_archive_sha256(inputs.archive_sha256);
 
     writeln!(
         log,

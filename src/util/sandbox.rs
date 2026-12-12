@@ -14,8 +14,6 @@ pub struct SandboxPolicy {
     pub deps: Vec<(String, std::path::PathBuf)>,
     /// Build workspace mounted at /build.
     pub workspace: Option<std::path::PathBuf>,
-    /// The store the manager is using; it is hidden from the build view.
-    pub store: Option<std::path::PathBuf>,
 }
 
 /// Mount point for the build workspace.

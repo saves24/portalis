@@ -7,6 +7,7 @@
 mod concurrency;
 mod inspect;
 mod install;
+mod migration;
 mod recovery;
 mod security;
 
@@ -56,12 +57,20 @@ fn clear_portalis_environment(command: &mut Command) {
 
 impl Sandbox {
     fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().expect("tempdir");
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755))
+            .expect("sandbox parent permissions");
         let root = tmp.path().join("root");
         for dir in [
             "etc/portalis/packages",
-            "var/log/portalis/builds",
-            "var/lib/portalis",
+            "var/portalis/db",
+            "var/portalis/state",
+            "var/portalis/backup",
+            "var/portalis/containers",
+            "var/portalis/host-deps",
+            "var/portalis/journals",
+            "var/portalis/builds",
         ] {
             fs::create_dir_all(root.join(dir)).expect("sandbox layout");
         }
@@ -147,6 +156,23 @@ impl Sandbox {
         assert!(
             out.status.success(),
             "portalis {args:?} failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn ok_in_dir(&self, directory: &Path, args: &[&str]) -> String {
+        let out = self
+            .command()
+            .current_dir(directory)
+            .args(args)
+            .output()
+            .expect("running portalis");
+        assert!(
+            out.status.success(),
+            "portalis {args:?} failed in {}\nstdout:\n{}\nstderr:\n{}",
+            directory.display(),
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -271,7 +297,7 @@ fn assert_failed_install_left_nothing(sb: &Sandbox, live: &[&str]) {
     };
     assert_eq!(stores, 0, "a failed install left {stores} store(s) behind");
 
-    let ledger = sb.root.join("var/db/portalis/db.sqlite");
+    let ledger = sb.root.join("var/portalis/db/db.sqlite");
     if ledger.exists() {
         let conn = rusqlite::Connection::open(&ledger).expect("open the ledger");
         for table in ["packages", "files", "pending_packages", "pending_files"] {
@@ -291,7 +317,7 @@ fn assert_failed_install_left_nothing(sb: &Sandbox, live: &[&str]) {
         );
     }
 
-    let marker = sb.root.join("var/lib/portalis/activating");
+    let marker = sb.root.join("var/portalis/state/activating");
     assert!(
         !marker.exists(),
         "a failed install left an activation marker"
@@ -530,7 +556,6 @@ fn raw_tar_modes(members: &[(&str, &[u8], u64)]) -> Vec<u8> {
     raw_tar_full(&full)
 }
 
-/// Builds a tar archive whose gid fields use the base-256 encoding.
 /// Builds a tar archive whose members name their group.
 fn raw_tar_gname(members: &[(&str, &[u8], u64, u32, &str)]) -> Vec<u8> {
     fn octal(field: &mut [u8], value: u64) {
@@ -570,6 +595,7 @@ fn raw_tar_gname(members: &[(&str, &[u8], u64, u32, &str)]) -> Vec<u8> {
     out
 }
 
+/// Builds a tar archive whose gid fields use the base-256 encoding.
 fn raw_tar_base256_gid(members: &[(&str, &[u8], u64, u32)]) -> Vec<u8> {
     fn octal(field: &mut [u8], value: u64) {
         let width = field.len() - 1;
@@ -686,6 +712,58 @@ fn raw_archive(sb: &Sandbox, file_name: &str, members: &[(&str, &[u8])]) -> Path
     fs::create_dir_all(archive.parent().unwrap()).expect("fixture directory");
     fs::write(&archive, raw_tar(members)).expect("write raw tar");
     archive
+}
+
+fn manifest_json(sb: &Sandbox, package: &str) -> serde_json::Value {
+    let db = sb.root.join("var/portalis/db/db.sqlite");
+    let conn = rusqlite::Connection::open(&db).expect("open package database");
+    let text: String = conn
+        .query_row(
+            "SELECT canonical FROM manifests WHERE pkg = ?1",
+            [package],
+            |row| row.get(0),
+        )
+        .expect("current manifest");
+    serde_json::from_str(&text).expect("manifest JSON")
+}
+
+fn generation_archives(sb: &Sandbox, package: &str) -> Vec<String> {
+    let db = sb.root.join("var/portalis/db/db.sqlite");
+    let conn = rusqlite::Connection::open(&db).expect("open package database");
+    let mut stmt = conn
+        .prepare("SELECT manifest FROM generations ORDER BY id")
+        .expect("generation query");
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("generation rows");
+    let mut found = Vec::new();
+    for row in rows {
+        let state: serde_json::Value =
+            serde_json::from_str(&row.expect("generation")).expect("state");
+        let Some(manifests) = state.get("manifests").and_then(|value| value.as_array()) else {
+            continue;
+        };
+        for pair in manifests {
+            let Some(pair) = pair.as_array() else {
+                continue;
+            };
+            if pair.first().and_then(|value| value.as_str()) != Some(package) {
+                continue;
+            }
+            let Some(canonical) = pair.get(1).and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let manifest: serde_json::Value =
+                serde_json::from_str(canonical).expect("stored manifest");
+            if let Some(archive) = manifest
+                .get("archive_sha256")
+                .and_then(|value| value.as_str())
+            {
+                found.push(archive.to_string());
+            }
+        }
+    }
+    found
 }
 
 fn write_unverified_recipe(sb: &Sandbox, name: &str, version: &str, archive: &Path) {

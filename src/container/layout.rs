@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -115,7 +116,10 @@ pub(crate) fn list_entries(paths: &Paths) -> Result<Vec<ContainerEntry>> {
                     cause
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                }) => {}
+                }) =>
+            {
+                anyhow::bail!("container {id} has no manifest or manifest backup");
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("reading container {id}"));
             }
@@ -240,11 +244,24 @@ fn sanitise(value: &str, fallback: &str) -> String {
 }
 
 pub(crate) fn containers(paths: &Paths) -> PathBuf {
-    paths.state_dir().join("containers")
+    paths.containers_dir()
+}
+
+/// Content hashes referenced by published container manifests.
+pub(crate) fn referenced_cas(paths: &Paths) -> Result<HashSet<String>> {
+    let mut referenced = HashSet::new();
+    for entry in list_entries(paths)? {
+        for planned in &entry.manifest.plan.entries {
+            if let super::plan::PlanEntryKind::File { sha256 } = &planned.kind {
+                referenced.insert(sha256.clone());
+            }
+        }
+    }
+    Ok(referenced)
 }
 
 pub(crate) fn cas(paths: &Paths) -> PathBuf {
-    paths.state_dir().join("host-deps")
+    paths.host_deps_dir()
 }
 
 pub(crate) fn directory(paths: &Paths, id: &str) -> PathBuf {
@@ -259,6 +276,10 @@ pub(crate) fn manifest(paths: &Paths, id: &str) -> PathBuf {
     directory(paths, id).join("manifest.json")
 }
 
+fn manifest_backup_path(path: &Path) -> PathBuf {
+    path.with_extension("json.bak")
+}
+
 pub(crate) fn write_manifest(paths: &Paths, id: &str, manifest: &Manifest) -> Result<()> {
     write_manifest_file(&manifest_path(paths, id), manifest)
 }
@@ -267,12 +288,31 @@ pub(crate) fn manifest_path(paths: &Paths, id: &str) -> std::path::PathBuf {
     manifest(paths, id)
 }
 
+#[cfg(test)]
 pub(crate) fn write_manifest_at(
     path: &std::path::Path,
     id: &str,
     archive_sha256: String,
     entry: Option<String>,
     plan: &ContainerPlan,
+) -> Result<()> {
+    write_manifest_at_with_permissions(
+        path,
+        id,
+        archive_sha256,
+        entry,
+        plan,
+        PermissionSet::default(),
+    )
+}
+
+pub(crate) fn write_manifest_at_with_permissions(
+    path: &std::path::Path,
+    id: &str,
+    archive_sha256: String,
+    entry: Option<String>,
+    plan: &ContainerPlan,
+    permissions: PermissionSet,
 ) -> Result<()> {
     write_manifest_file(
         path,
@@ -281,22 +321,35 @@ pub(crate) fn write_manifest_at(
             archive_sha256,
             entry,
             plan: plan.clone(),
-            permissions: PermissionSet::default(),
+            permissions,
         },
     )
 }
 
 fn write_manifest_file(path: &std::path::Path, manifest: &Manifest) -> Result<()> {
+    let body = serde_json::to_vec_pretty(manifest).context("serializing the container manifest")?;
+    write_manifest_bytes(path, &body)?;
+    write_manifest_bytes(&manifest_backup_path(path), &body)
+        .context("writing the container manifest backup")?;
+    Ok(())
+}
+
+fn write_manifest_bytes(path: &std::path::Path, body: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let body = serde_json::to_vec_pretty(manifest).context("serializing the container manifest")?;
+    let temporary = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "manifest".into()),
+        std::process::id()
+    ));
     let mut created = false;
     let result = (|| -> Result<()> {
         let mut file = crate::util::create_private(&temporary)?;
         created = true;
-        file.write_all(&body)
+        file.write_all(body)
             .with_context(|| format!("writing {}", temporary.display()))?;
         file.sync_all()
             .with_context(|| format!("flushing {}", temporary.display()))?;
@@ -314,6 +367,12 @@ fn write_manifest_file(path: &std::path::Path, manifest: &Manifest) -> Result<()
 }
 
 pub(crate) fn read_manifest(paths: &Paths, id: &str) -> Result<Manifest> {
+    read_manifest_at(&manifest(paths, id), id)
+}
+
+/// Reads and validates a manifest at a specific path, for callers that must
+/// check an older layout before moving it.
+pub(crate) fn read_manifest_at(path: &Path, id: &str) -> Result<Manifest> {
     if id.is_empty()
         || id == "."
         || id == ".."
@@ -323,8 +382,27 @@ pub(crate) fn read_manifest(paths: &Paths, id: &str) -> Result<Manifest> {
     {
         anyhow::bail!("invalid container id: {id:?}");
     }
-    let path = manifest(paths, id);
-    let body = crate::util::read_regular_nofollow(&path)?;
+    let body = match crate::util::read_regular_nofollow(path) {
+        Ok(body) => body,
+        Err(error)
+            if error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            }) =>
+        {
+            let backup = manifest_backup_path(path);
+            crate::util::warn(format_args!(
+                "container manifest {} is missing; using backup {}",
+                path.display(),
+                backup.display()
+            ));
+            crate::util::read_regular_nofollow(&backup).with_context(|| {
+                format!("reading container manifest backup {}", backup.display())
+            })?
+        }
+        Err(error) => return Err(error),
+    };
     let manifest: Manifest =
         serde_json::from_slice(&body).context("parsing the container manifest")?;
     if manifest.id != id {
@@ -394,13 +472,11 @@ mod tests {
         let paths = Paths::at("/tmp/portalis-layout-test");
         assert_eq!(
             containers(&paths),
-            PathBuf::from("/tmp/portalis-layout-test/var/lib/portalis/containers")
+            PathBuf::from("/tmp/portalis-layout-test/var/portalis/containers")
         );
         assert_eq!(
             root(&paths, "app-1-abcdef"),
-            PathBuf::from(
-                "/tmp/portalis-layout-test/var/lib/portalis/containers/app-1-abcdef/root"
-            )
+            PathBuf::from("/tmp/portalis-layout-test/var/portalis/containers/app-1-abcdef/root")
         );
     }
 
@@ -477,6 +553,41 @@ mod tests {
         damaged.plan.metadata.name = "../escape".into();
         std::fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
         assert!(read_manifest(&paths, &id).is_err());
+    }
+
+    #[test]
+    fn a_missing_manifest_uses_its_backup() {
+        use crate::container::plan::PackageMetadata;
+
+        let work = tempfile::tempdir().unwrap();
+        let paths = Paths::at(work.path());
+        let archive_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let id = container_id("app", "1", archive_sha256);
+        let plan = ContainerPlan {
+            metadata: PackageMetadata {
+                name: "app".into(),
+                version: "1".into(),
+                depends: Vec::new(),
+            },
+            packages: Vec::new(),
+            entries: Vec::new(),
+            missing: Vec::new(),
+        };
+        let path = manifest(&paths, &id);
+        write_manifest_at(&path, &id, archive_sha256.into(), None, &plan).unwrap();
+        let backup = manifest_backup_path(&path);
+        assert!(backup.is_file(), "the manifest backup was not written");
+        std::fs::remove_file(&path).unwrap();
+
+        let recovered = read_manifest(&paths, &id).unwrap();
+        assert_eq!(recovered.archive_sha256, archive_sha256);
+        assert_eq!(recovered.plan.metadata.name, "app");
+
+        std::fs::remove_file(&backup).unwrap();
+        assert!(
+            list_entries(&paths).is_err(),
+            "a container with neither manifest nor backup was silently hidden"
+        );
     }
 
     #[test]

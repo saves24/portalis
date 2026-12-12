@@ -401,6 +401,7 @@ install.prefix = /usr
             version: "1".into(),
             recipe_sha256: digest(),
             source_sha256: digest(),
+            archive_sha256: String::new(),
             cflags: String::new(),
             rustflags: String::new(),
             rpath: Vec::new(),

@@ -100,6 +100,35 @@ fn derived_recipe(
     Ok(recipe)
 }
 
+pub(crate) fn prebuilt_recipe_text(
+    derived: &Derived,
+    file_name: &str,
+    archive_sha256: &str,
+) -> String {
+    let package = &derived.recipe.package;
+    let install = &derived.recipe.install;
+    let mut text = format!(
+        "# Generated automatically by moirse install from {file_name} (prebuilt package).\n\
+         # source.sha256 is the archive pin; the payload digest is verified separately.\n\
+         package.name = {name}\n\
+         package.version = {version}\n\
+         source.kind = binary\n\
+         source.file = {file_name}\n\
+         source.sha256 = {archive_sha256}\n\
+         build.system = custom\n\
+         install.prefix = /\n",
+        name = package.name,
+        version = package.version,
+    );
+    if !install.setuid.is_empty() {
+        text.push_str(&format!("install.setuid = {}\n", install.setuid.join(", ")));
+    }
+    if !install.setgid.is_empty() {
+        text.push_str(&format!("install.setgid = {}\n", install.setgid.join(", ")));
+    }
+    text
+}
+
 pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Derived> {
     let file_name = archive
         .file_name()
@@ -150,15 +179,6 @@ pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Deriv
             split_name(stem)
         }
     });
-    let (name, version) = parsed.ok_or_else(|| {
-        anyhow::anyhow!(
-            "cannot read a package name and version from {file_name};\n  \
-             check whether a matching .port recipe exists and its source.file matches this file name,\n  \
-             or rename it to <name>-<version>-<arch>.tar.zst or <name>_<version>_<arch>.deb \
-             (for example thing-1.2.0-x86_64.tar.zst)"
-        )
-    })?;
-
     // the caller takes over the payload on success; anything registered in the
     // guard goes when this returns early
     let scan = privileged_modes(&payload, creds)?;
@@ -168,6 +188,25 @@ pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Deriv
              run install.sh to install Portalis, or add a .port recipe and a package layout"
         ));
     }
+    let (name, version) = match parsed {
+        Some(pair) => pair,
+        None if scan.source_like.is_some() => {
+            let name = super::naming::source_name(stem).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot read a package name from {file_name}; rename it to <name>.tar.zst or <name>-<version>.tar.gz"
+                )
+            })?;
+            (name, "0".to_string())
+        }
+        None => {
+            return Err(anyhow::anyhow!(
+                "cannot read a package name and version from {file_name};\n  \
+                 check whether a matching .port recipe exists and its source.file matches this file name,\n  \
+                 or rename it to <name>-<version>-<arch>.tar.zst or <name>_<version>_<arch>.deb \
+                 (for example thing-1.2.0-x86_64.tar.zst)"
+            ));
+        }
+    };
     refuse_privileged(&file_name, &scan.setuid, &scan.setgid, keep_privileged)?;
     let sha = crate::util::sha256_file(&payload)
         .with_context(|| format!("hashing {}", payload.display()))?;

@@ -14,7 +14,7 @@ fn unused_stores(paths: &Paths, db: &db::Db) -> Result<Vec<PathBuf>> {
     let (used, unreadable) = referenced_stores(paths, db)?;
     if unreadable > 0 {
         anyhow::bail!(
-            "cannot decide which stores are unreferenced: {unreadable} generation manifest(s) could not be read"
+            "cannot decide which stores are unreferenced: {unreadable} reference source(s) could not be read"
         );
     }
     for entry in std::fs::read_dir(paths.store())? {
@@ -83,7 +83,11 @@ fn stale_backups(paths: &Paths, db: &db::Db) -> Result<Vec<PathBuf>> {
         Err(error) => return Err(error.into()),
     }
     let mut adopted: std::collections::HashSet<PathBuf> = Default::default();
-    for recorded in db.adopted_backups()? {
+    for recorded in db
+        .adopted_backups()?
+        .into_iter()
+        .chain(db.generation_adopted_backups()?)
+    {
         match Path::new(&recorded).strip_prefix(&backup_root) {
             Ok(rel) => {
                 adopted.insert(rel.to_path_buf());

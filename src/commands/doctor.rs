@@ -81,8 +81,14 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
 
 fn check_layout(paths: &Paths, report: &mut Report) {
     let directories = [
+        ("data root", paths.data_root()),
         ("state", paths.state_dir()),
         ("database", paths.db_dir()),
+        ("backup", paths.backup_root()),
+        ("containers", paths.containers_dir()),
+        ("host dependencies", paths.host_deps_dir()),
+        ("journals", paths.journals_dir()),
+        ("build logs", paths.logs()),
         ("store", paths.store()),
         ("recipes", paths.recipes()),
         ("trusted keys", paths.trusted_keys()),
@@ -202,27 +208,42 @@ fn check_database(db: &Db, paths: &Paths, report: &mut Report) {
         Ok(paths) => report.warn("staged records", paths.len()),
         Err(error) => report.fail("staged records", format!("{error:#}")),
     }
-    check_recovery(&paths.state_dir(), report);
+    check_recovery(paths, report);
 }
 
-fn check_recovery(dir: &Path, report: &mut Report) {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
+fn check_recovery(paths: &Paths, report: &mut Report) {
     let mut journals = 0usize;
     let mut markers = 0usize;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == "operation" || name == "activating" {
-            markers += 1;
-        } else if name.starts_with("activation-journal-")
-            || name.starts_with("operation-journal-")
-            || name.starts_with("rollback-adopted-")
-        {
-            journals += 1;
+    let mut count = |dir: &Path, journal_prefixes: &[&str], marker: bool| {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) => return,
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if marker {
+                if name == "operation" || name == "activating" {
+                    markers += 1;
+                }
+            } else if journal_prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+                && (name.ends_with(".jsonl") || name.ends_with(".json"))
+            {
+                journals += 1;
+            }
         }
-    }
+    };
+    count(&paths.state_dir(), &[], true);
+    count(
+        &paths.journals_dir(),
+        &[
+            crate::paths::ACTIVATION_JOURNAL_PREFIX,
+            crate::paths::OPERATION_JOURNAL_PREFIX,
+            crate::paths::ROLLBACK_JOURNAL_PREFIX,
+        ],
+        false,
+    );
     if journals == 0 && markers == 0 {
         report.ok("recovery records", "none");
     } else {
@@ -281,7 +302,7 @@ fn check_stores(paths: &Paths, db: &Db, report: &mut Report) {
             if unreadable > 0 {
                 report.warn(
                     "store references",
-                    format!("{unreadable} unreadable generation(s)"),
+                    format!("{unreadable} unreadable reference source(s)"),
                 );
             } else {
                 let unreferenced = dirs.saturating_sub(used.len());

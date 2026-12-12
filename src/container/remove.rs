@@ -12,6 +12,7 @@ use super::layout::{self, ContainerEntry};
 use crate::paths::Paths;
 
 const TRANSACTION_PREFIX: &str = ".remove-tx-";
+const STAGING_PREFIX: &str = ".tmp";
 const JOURNAL_NAME: &str = "journal.json";
 const JOURNAL_TEMP: &str = "journal.json.tmp";
 static TRANSACTION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -121,16 +122,36 @@ pub(crate) fn remove_entries(paths: &Paths, entries: &[ContainerEntry]) -> Resul
         let short = layout::short_id(&entry.id);
         let qualified = layout::qualified_launcher(paths, name, short);
         let bare = layout::bare_launcher(paths, name);
+        let qualified_body = super::install::read_optional_entry(&qualified)?;
+        if qualified_body
+            .as_deref()
+            .is_some_and(|body| !super::install::is_portalis_launcher(body))
+        {
+            bail!(
+                "refusing to remove {}; it is not a Portalis launcher",
+                qualified.display()
+            );
+        }
+        let bare_body = if removes_bare {
+            super::install::read_optional_entry(&bare)?
+        } else {
+            None
+        };
+        if bare_body
+            .as_deref()
+            .is_some_and(|body| !super::install::is_portalis_launcher(body))
+        {
+            bail!(
+                "refusing to remove {}; it is not a Portalis launcher",
+                bare.display()
+            );
+        }
         records.push(RemovalRecord {
             id: entry.id.clone(),
             name: name.clone(),
-            qualified: super::install::read_optional_entry(&qualified)?,
+            qualified: qualified_body,
             removes_bare,
-            bare: if removes_bare {
-                super::install::read_optional_entry(&bare)?
-            } else {
-                None
-            },
+            bare: bare_body,
         });
     }
 
@@ -185,32 +206,167 @@ pub(crate) fn remove_entries(paths: &Paths, entries: &[ContainerEntry]) -> Resul
     cleanup_committed_transaction(paths, &transaction, &journal).with_context(|| {
         "container removal committed, but finalizing transaction cleanup failed; recovery will retry"
     })?;
+    if let Err(error) = super::cas::gc(paths) {
+        crate::util::warn(format_args!("CAS entries were not reclaimed: {error:#}"));
+    }
     Ok(())
 }
 
 /// Restores or finishes any transaction interrupted by a process or system failure.
 pub(crate) fn recover_pending(paths: &Paths) -> Result<()> {
+    crate::install::operations::recover_container_operations(paths)?;
     let directory = layout::containers(paths);
-    let entries = match fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    let mut transactions = Vec::new();
+    let mut staging = Vec::new();
+    let mut containers = Vec::new();
+    match fs::read_dir(&directory) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if name.starts_with(TRANSACTION_PREFIX) {
+                    transactions.push(entry.path());
+                } else if name.starts_with(STAGING_PREFIX) {
+                    staging.push(entry.path());
+                } else if !name.starts_with('.') {
+                    containers.push(entry.path());
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(error).with_context(|| format!("reading {}", directory.display()))
-        }
-    };
-    let mut transactions = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if name.starts_with(TRANSACTION_PREFIX) {
-            transactions.push(entry.path());
         }
     }
     transactions.sort();
     for transaction in transactions {
         recover_transaction(paths, &transaction)?;
+    }
+    super::install::recover_publish(paths)?;
+    staging.sort();
+    for staging in staging {
+        remove_stale_staging(&staging)?;
+    }
+    containers.sort();
+    for container in containers {
+        cleanup_container_temporaries(&container)?;
+    }
+    if let Ok(entries) = layout::list_entries(paths) {
+        let mut launchers = BTreeSet::new();
+        for entry in entries {
+            let name = &entry.manifest.plan.metadata.name;
+            launchers.insert(layout::bare_launcher(paths, name));
+            launchers.insert(layout::qualified_launcher(
+                paths,
+                name,
+                layout::short_id(&entry.id),
+            ));
+        }
+        for launcher in launchers {
+            cleanup_launcher_temporaries(&launcher)?;
+        }
+    }
+    super::cas::cleanup_temporaries(&layout::cas(paths))?;
+    crate::util::cleanup_private_dirs();
+    Ok(())
+}
+
+fn remove_stale_staging(path: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("inspecting {}", path.display())),
+    };
+    if !metadata.file_type().is_dir() {
+        return Ok(());
+    }
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+fn cleanup_container_temporaries(container: &Path) -> Result<()> {
+    let entries = match fs::read_dir(container) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", container.display()))
+        }
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(pid) = name
+            .strip_prefix("manifest.json.")
+            .and_then(|name| name.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspecting {}", path.display()))
+            }
+        };
+        if metadata.file_type().is_file() {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cleanup_launcher_temporaries(launcher: &Path) -> Result<()> {
+    let Some(parent) = launcher.parent() else {
+        return Ok(());
+    };
+    let Some(stem) = launcher.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let prefix = format!("{stem}.");
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", parent.display())),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(pid) = suffix
+            .strip_suffix(".tmp")
+            .or_else(|| suffix.strip_suffix(".rollback"))
+        else {
+            continue;
+        };
+        if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspecting {}", path.display()))
+            }
+        };
+        if metadata.file_type().is_file() {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
     }
     Ok(())
 }

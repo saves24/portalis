@@ -1,4 +1,6 @@
-use super::{copy_into_live, remove_in_live, safe_symlink, writable_parents};
+use super::{
+    copy_into_live, remove_in_live, remove_stale_staging_links, safe_symlink, writable_parents,
+};
 use std::fs;
 use std::path::Path;
 
@@ -40,9 +42,10 @@ fn a_shared_parent_without_the_sticky_bit_is_reported() {
     );
 
     fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).unwrap();
-    assert!(
-        super::writable_parents(&root, "/srv/app/bin").is_empty(),
-        "a sticky directory was reported"
+    assert_eq!(
+        super::writable_parents(&root, "/srv/app/bin"),
+        vec!["/srv".to_string()],
+        "a sticky shared directory was treated as safe"
     );
 
     fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
@@ -138,6 +141,17 @@ fn a_link_cannot_be_placed_through_a_symlinked_parent() {
 }
 
 #[test]
+fn try_live_path_rejects_parent_components() {
+    let root = scratch("live-path-parent");
+    assert!(super::try_live_path(&root, "/usr/../etc").is_err());
+    assert_eq!(
+        super::try_live_path(&root, "/usr/bin").expect("normal path"),
+        root.join("usr/bin")
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_missing_package_symlink_is_recreated_from_its_record() {
     let root = scratch("symlink-repair");
     let paths = crate::paths::Paths::at(root.clone());
@@ -179,5 +193,47 @@ fn a_missing_package_symlink_is_recreated_from_its_record() {
         )
         .expect("recorded target");
     assert_eq!(recorded, "real", "the record was rewritten as a store path");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_crash_between_staging_and_rename_is_cleaned_without_touching_normal_files() {
+    let root = scratch("staging-crash");
+    let dir = root.join("usr/bin");
+    fs::create_dir_all(&dir).unwrap();
+
+    super::CRASH_AFTER_STAGING.with(|flag| flag.set(true));
+    assert!(
+        safe_symlink(&root, "/usr/bin/tool", "/store/tool").is_err(),
+        "the injected crash did not interrupt the link"
+    );
+
+    let staging = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".portalis-link-"))
+        })
+        .expect("the crash left no staging link");
+    assert!(staging.file_type().unwrap().is_symlink());
+
+    fs::write(dir.join(".portalis-link-999-1"), b"keep").unwrap();
+    std::os::unix::fs::symlink("/store/other", dir.join(".portalis-link-123-4")).unwrap();
+    std::os::unix::fs::symlink("/store/other", dir.join(".portalis-link-123-abc")).unwrap();
+
+    let removed = remove_stale_staging_links(&dir).expect("clean staging links");
+    assert_eq!(removed, 2, "the wrong number of staging links was removed");
+    assert!(!staging.path().exists(), "the crash staging link survived");
+    assert!(
+        dir.join(".portalis-link-999-1").exists(),
+        "a normal file with the staging prefix was removed"
+    );
+    assert!(
+        dir.join(".portalis-link-123-abc").is_symlink(),
+        "a non-matching link was removed"
+    );
     let _ = fs::remove_dir_all(&root);
 }

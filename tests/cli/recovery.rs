@@ -8,7 +8,7 @@ fn discard_recovery_is_not_run_before_a_query() {
     let sb = Sandbox::new();
     let journal = sb
         .root
-        .join("var/lib/portalis/activation-journal-kept.jsonl");
+        .join("var/portalis/journals/activation-journal-kept.jsonl");
     fs::create_dir_all(journal.parent().expect("state dir")).expect("state dir");
     fs::write(&journal, "{}\n").expect("journal");
 
@@ -50,7 +50,7 @@ fn a_killed_remove_is_repaired_by_the_next_write_command() {
     assert!(live.exists(), "the install left no link");
 
     // the state a kill leaves: the marker is on disk and one link is gone
-    let marker = sb.root.join("var/lib/portalis/operation");
+    let marker = sb.root.join("var/portalis/state/operation");
     fs::write(&marker, "remove of killed\n").expect("marker");
     fs::remove_file(&live).expect("unlink");
 
@@ -101,12 +101,13 @@ fn an_operation_journal_restores_a_link_the_ledger_does_not_know() {
     let target_text = target.to_string_lossy().to_string();
     fs::remove_file(&live).expect("remove probe link");
 
-    let state = sb.root.join("var/lib/portalis");
+    let state = sb.root.join("var/portalis/state");
+    let journals = sb.root.join("var/portalis/journals");
     let entry = serde_json::json!({
         "path": "/usr/bin/operation-journal-probe",
         "previous": { "kind": "symlink", "target": target_text },
     });
-    let journal = state.join("operation-journal-remove-of-probe.jsonl");
+    let journal = journals.join("operation-journal-remove-of-probe.jsonl");
     fs::write(&journal, format!("# operation remove of probe\n{entry}\n"))
         .expect("operation journal");
     fs::write(state.join("operation"), "remove of probe\n").expect("operation marker");
@@ -144,7 +145,7 @@ fn a_damaged_journal_stops_write_commands() {
     );
     let journal = sb
         .root
-        .join("var/lib/portalis/activation-journal-blocked.jsonl");
+        .join("var/portalis/journals/activation-journal-blocked.jsonl");
     fs::create_dir_all(journal.parent().expect("state dir")).expect("state dir");
     // a record that is complete on disk and still cannot be read
     fs::write(&journal, "{\"path\":123}\n").expect("damaged journal");
@@ -245,7 +246,7 @@ fn a_kill_during_recovery_still_converges() {
     // stop the second run while it replays the record
     let journal = sb
         .root
-        .join("var/lib/portalis/activation-journal-bulk.jsonl");
+        .join("var/portalis/journals/activation-journal-bulk.jsonl");
     assert!(
         journal.exists(),
         "the interrupted activation left no journal"
@@ -272,12 +273,12 @@ fn a_kill_during_recovery_still_converges() {
     sb.ok(&["--verify"]);
     assert!(
         !sb.root
-            .join("var/lib/portalis/activation-journal-bulk.jsonl")
+            .join("var/portalis/journals/activation-journal-bulk.jsonl")
             .exists(),
         "the journal survived the activation that finished"
     );
     assert!(
-        !sb.root.join("var/lib/portalis/activating").exists(),
+        !sb.root.join("var/portalis/state/activating").exists(),
         "the marker survived the activation that finished"
     );
 }
@@ -319,7 +320,7 @@ fn a_journal_for_a_finished_activation_is_dropped() {
     let store = store_dir_of(&sb, "window");
     let journal = sb
         .root
-        .join("var/lib/portalis/activation-journal-window.jsonl");
+        .join("var/portalis/journals/activation-journal-window.jsonl");
     fs::write(
         &journal,
         format!(
@@ -368,7 +369,7 @@ fn a_journal_with_a_commit_line_is_dropped() {
 
     let journal = sb
         .root
-        .join("var/lib/portalis/activation-journal-commit.jsonl");
+        .join("var/portalis/journals/activation-journal-commit.jsonl");
     fs::write(
         &journal,
         "# commit 1.0 /nonexistent-store\n\
@@ -471,7 +472,7 @@ fn an_activation_that_cannot_write_its_record_leaves_the_tree_alone() {
     );
     let journal = sb
         .root
-        .join("var/lib/portalis/activation-journal-record.jsonl");
+        .join("var/portalis/journals/activation-journal-record.jsonl");
     fs::create_dir_all(&journal).expect("occupy the journal path");
 
     let blocked = sb.run(&["install", archive.to_str().unwrap()]);
@@ -531,13 +532,13 @@ fn killing_an_install_mid_activation_is_reported_and_retried() {
         "the activation finished before it could be interrupted"
     );
 
-    let marker = sb.root.join("var/lib/portalis/activating");
+    let marker = sb.root.join("var/portalis/state/activating");
     assert!(marker.exists(), "a killed activation left no marker");
 
     // the plan of the moves reaches the disk before the first move
     let journal = sb
         .root
-        .join("var/lib/portalis")
+        .join("var/portalis/journals")
         .join("activation-journal-bulk.jsonl");
     assert!(
         journal.exists(),
@@ -628,7 +629,7 @@ fn an_operator_can_drop_a_blocking_record() {
     );
     let journal = sb
         .root
-        .join("var/lib/portalis/activation-journal-outlet.jsonl");
+        .join("var/portalis/journals/activation-journal-outlet.jsonl");
     fs::create_dir_all(journal.parent().expect("state dir")).expect("state dir");
     fs::write(&journal, "{\"path\":123}\n").expect("damaged journal");
 
@@ -647,4 +648,98 @@ fn an_operator_can_drop_a_blocking_record() {
 
     sb.ok(&["install", archive.to_str().expect("archive")]);
     sb.ok(&["--verify"]);
+}
+
+/// A crash between staging a link and renaming it leaves a temporary symlink.
+/// The next write command replays the journal and removes it before continuing.
+#[test]
+fn a_stale_staging_link_is_removed_by_recovery_replay() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = fixture(
+        &sb,
+        "staging-recovery",
+        "1.0",
+        "/usr",
+        "mkdir -p $DESTDIR$PREFIX/bin && cp payload.txt $DESTDIR$PREFIX/bin/staging-recovery",
+    );
+    let live_dir = sb.root.join("usr/share/stale");
+    fs::create_dir_all(&live_dir).expect("live directory");
+    let staging = live_dir.join(".portalis-link-123-4");
+    std::os::unix::fs::symlink("/usr/portalis/packages/orphan", &staging)
+        .expect("stale staging link");
+    let normal = live_dir.join(".portalis-link-999-1");
+    fs::write(&normal, b"keep").expect("normal file");
+
+    let state = sb.root.join("var/lib/portalis");
+    fs::create_dir_all(&state).expect("state directory");
+    let entry = serde_json::json!({
+        "path": "/usr/share/stale/old",
+        "previous": { "kind": "missing" },
+    });
+    let journal = state.join("activation-journal-stale.jsonl");
+    fs::write(
+        &journal,
+        format!("# journal activation stale 1.0 /tmp/store\n{entry}\n"),
+    )
+    .expect("activation journal");
+
+    sb.ok(&["install", archive.to_str().expect("archive")]);
+    assert!(
+        fs::symlink_metadata(&staging).is_err(),
+        "recovery left the crash staging link behind"
+    );
+    assert!(normal.exists(), "recovery removed a normal file");
+    assert!(!journal.exists(), "the replayed journal survived");
+}
+
+/// If the stale-link cleanup cannot inspect a recorded live directory, recovery
+/// blocks instead of reporting a successful repair.
+#[test]
+fn a_staging_cleanup_failure_blocks_recovery() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = fixture(
+        &sb,
+        "staging-blocked",
+        "1.0",
+        "/usr",
+        "mkdir -p $DESTDIR$PREFIX/bin && cp payload.txt $DESTDIR$PREFIX/bin/staging-blocked",
+    );
+    let live_dir = sb.root.join("usr/share/stale");
+    fs::create_dir_all(&live_dir).expect("live directory");
+    fs::write(live_dir.join("not-a-directory"), b"x").expect("blocking file");
+
+    let state = sb.root.join("var/lib/portalis");
+    fs::create_dir_all(&state).expect("state directory");
+    let entry = serde_json::json!({
+        "path": "/usr/share/stale/not-a-directory/child",
+        "previous": { "kind": "missing" },
+    });
+    let journal = state.join("activation-journal-blocked-cleanup.jsonl");
+    fs::write(
+        &journal,
+        format!("# journal activation cleanup 1.0 /tmp/store\n{entry}\n"),
+    )
+    .expect("activation journal");
+
+    let out = sb.events(&["install", archive.to_str().expect("archive")]);
+    assert!(
+        !out.status.success(),
+        "a write command ran after staging cleanup failed"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let event: serde_json::Value =
+        serde_json::from_str(stdout.lines().last().expect("an event")).expect("an event");
+    assert_eq!(
+        event["code"], "RECOVERY_BLOCKED",
+        "the cleanup failure did not block recovery: {stdout}"
+    );
+    assert!(journal.exists(), "the unreplayed journal was dropped");
 }

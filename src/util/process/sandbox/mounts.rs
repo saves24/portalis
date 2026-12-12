@@ -57,18 +57,13 @@ fn policy_mounts(policy: Option<&SandboxPolicy>) -> Vec<String> {
     bind
 }
 
-fn path_mounts(store: &str) -> Vec<String> {
+fn path_mounts() -> Vec<String> {
     let mut bind: Vec<String> = Vec::new();
-    if std::path::Path::new(store).exists() {
-        bind.push("--ro-bind".into());
-        bind.push(store.to_string());
-        bind.push(store.to_string());
-    }
     if std::path::Path::new(crate::paths::ETC_DIR).exists() {
         bind.push("--tmpfs".into());
         bind.push(crate::paths::ETC_DIR.into());
     }
-    for hidden in ["root", "home", "var/lib/portalis"] {
+    for hidden in ["root", "home", "var/portalis", "usr/portalis"] {
         let hidden = format!("/{hidden}");
         if std::path::Path::new(&hidden).exists() {
             bind.push("--tmpfs".into());
@@ -86,12 +81,6 @@ fn path_mounts(store: &str) -> Vec<String> {
 }
 
 pub(super) fn mount_arguments(policy: Option<&SandboxPolicy>) -> Vec<String> {
-    let store_path = policy
-        .and_then(|policy| policy.store.as_ref())
-        .cloned()
-        .unwrap_or_else(|| crate::paths::Paths::new().store());
-    let store = store_path.to_string_lossy().to_string();
-
     let mut bind = host_mounts();
     bind.extend(policy_mounts(policy));
     for value in [
@@ -99,7 +88,7 @@ pub(super) fn mount_arguments(policy: Option<&SandboxPolicy>) -> Vec<String> {
     ] {
         bind.push(value.into());
     }
-    bind.extend(path_mounts(&store));
+    bind.extend(path_mounts());
     bind
 }
 
@@ -183,7 +172,6 @@ mod tests {
             read: Vec::new(),
             deps: Vec::new(),
             workspace: Some(work.clone()),
-            store: None,
         };
         let arguments = workspace_arguments(&source, Some(&policy), None).expect("arguments");
         let work_text = work.to_string_lossy().to_string();

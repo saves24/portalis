@@ -32,6 +32,10 @@ use std::path::{Path, PathBuf};
 use validate::{validate_read, validate_writable};
 
 /// Stops what a build left running when the build returns.
+///
+/// The normal paths also stop descendants explicitly. This fallback covers
+/// early returns and unwinding; a panic abort skips it, so the next write
+/// command kills builders found in stale `build-*` workspaces.
 struct BuildDescendants;
 
 impl Drop for BuildDescendants {
@@ -150,10 +154,11 @@ fn prepare_build(
     log: &mut fs::File,
     paths: &Paths,
 ) -> Result<PreparedBuild> {
+    let _paths = paths;
     validate_writable(recipe)?;
     validate_read(recipe)?;
     let deps = dependency_mounts(recipe, dep_stores)?;
-    let sandbox_policy = sandbox_policy(recipe, work, &deps, &paths.store());
+    let sandbox_policy = sandbox_policy(recipe, work, &deps);
     let creds = build_user();
     // Unpacking and patching write the source tree with the lower privileges.
     let fs_creds = unpack_user();
@@ -177,7 +182,7 @@ fn execute_build(
     rpath: &[String],
     log: &mut fs::File,
 ) -> Result<()> {
-    run_build_steps(crate::steps::BuildStep {
+    let built = run_build_steps(crate::steps::BuildStep {
         recipe,
         srcdir: &prepared.srcdir,
         stage_s: prepared.stage.to_string_lossy().to_string(),
@@ -187,15 +192,28 @@ fn execute_build(
         creds: prepared.creds,
         policy: &prepared.sandbox_policy,
         log,
-    })?;
+    });
+    // Stop descendants even when the step failed or replaced the stage with a
+    // symlink; do not leave the safety-critical stop to `BuildDescendants` drop.
+    let stopped = build_user().map(|(uid, _gid)| util::stop_build_descendants(uid));
+    if let Err(error) = built {
+        if let Some(Err(stop_error)) = &stopped {
+            crate::util::warn(format_args!(
+                "a process the build left behind was not stopped: {stop_error:#}"
+            ));
+        }
+        return Err(error);
+    }
+    if let Some(stopped) = stopped {
+        stopped?;
+    }
     if fs::symlink_metadata(&prepared.stage)?
         .file_type()
         .is_symlink()
     {
         bail!("build stage was replaced by a symlink; refusing to package it");
     }
-    if let Some((uid, _gid)) = build_user() {
-        util::stop_build_descendants(uid)?;
+    if build_user().is_some() {
         // Hand the workspace root back to root before packaging; the build
         // account must not replace the stage directory.
         if let Some(work) = prepared.stage.parent() {
@@ -221,9 +239,14 @@ struct Workspace {
 }
 
 fn open_workspace(paths: &Paths, log_path: &Path, log: &mut std::fs::File) -> Result<Workspace> {
+    let parent = if crate::cli::install_flags().dry_run {
+        std::env::temp_dir()
+    } else {
+        paths.state_dir()
+    };
     let dir = tempfile::Builder::new()
         .prefix("build-")
-        .tempdir_in(paths.state_dir())
+        .tempdir_in(parent)
         .context("creating build directory")?;
     let (scrub_paths, scrub_map, scrub) = scrub_logger(paths, dir.path(), log_path);
     let descendants = BuildDescendants;
@@ -247,6 +270,7 @@ pub(crate) struct BuildRequest<'a> {
     pub(crate) recipe_path: &'a Path,
     pub(crate) paths: &'a Paths,
     pub(crate) source_path: &'a Path,
+    pub(crate) archive_sha256: &'a str,
     pub(crate) dep_stores: &'a [PathBuf],
     pub(crate) local: Option<&'a LocalFlags>,
     pub(crate) allow_path_leak: bool,
@@ -259,6 +283,7 @@ pub(crate) fn build(request: BuildRequest<'_>) -> Result<BuildOutcome> {
         recipe_path,
         paths,
         source_path,
+        archive_sha256,
         dep_stores,
         local,
         allow_path_leak,
@@ -271,6 +296,7 @@ pub(crate) fn build(request: BuildRequest<'_>) -> Result<BuildOutcome> {
         recipe_path,
         paths,
         source_path,
+        archive_sha256,
         dep_stores,
         local,
         db,
@@ -297,6 +323,7 @@ pub(crate) fn build(request: BuildRequest<'_>) -> Result<BuildOutcome> {
             source_sha: &source_sha,
             recipe_sha: &recipe_sha,
             source_path,
+            archive_sha256,
             paths,
             log_path: &log_path,
             work: workspace.dir.path(),
@@ -343,6 +370,7 @@ pub(crate) fn build(request: BuildRequest<'_>) -> Result<BuildOutcome> {
             stage: &prepared.stage,
             store_path: &planned_store,
             source_sha: &source_sha,
+            archive_sha256,
             recipe_sha: &recipe_sha,
             rpath: &rpath_entries,
             patches: &prepared.patches,
@@ -499,7 +527,7 @@ mod tests {
     fn scrub_stage_rewrites_text_and_reports_binaries() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = Paths::at(root.path());
-        let work = root.path().join("var/lib/portalis/build-STAGE");
+        let work = paths.state_dir().join("build-STAGE");
         let stage = work.join("stage");
         std::fs::create_dir_all(stage.join("usr/share")).expect("stage dir");
         let mappings = scrub_mappings(&work, &paths);
@@ -525,7 +553,7 @@ mod tests {
     fn a_store_runpath_is_not_a_builder_path() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = Paths::at(root.path());
-        let work = root.path().join("var/lib/portalis/build-RPATH");
+        let work = paths.state_dir().join("build-RPATH");
         let stage = work.join("stage");
         std::fs::create_dir_all(stage.join("usr/bin")).expect("stage dir");
         let store = root.path().join("usr/portalis/packages/git-1.0");
@@ -544,7 +572,7 @@ mod tests {
     fn scrub_file_replaces_builder_paths() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = Paths::at(root.path());
-        let work = root.path().join("var/lib/portalis/build-ABC123");
+        let work = paths.state_dir().join("build-ABC123");
         std::fs::create_dir_all(&work).expect("work dir");
         let log = root.path().join("build.log");
         std::fs::write(
@@ -569,7 +597,7 @@ mod tests {
     fn source_scrub_respects_the_path_leak_override() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = Paths::at(root.path());
-        let work = root.path().join("var/lib/portalis/build-ABC123");
+        let work = paths.state_dir().join("build-ABC123");
         let stage = work.join("stage");
         std::fs::create_dir_all(stage.join("usr/bin")).expect("stage dir");
         let file = stage.join("usr/bin/tool");
@@ -588,7 +616,7 @@ mod tests {
     fn scrub_mappings_replace_the_most_specific_prefix() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = Paths::at(root.path());
-        let work = root.path().join("var/lib/portalis/build-XYZ");
+        let work = paths.state_dir().join("build-XYZ");
         let mappings = scrub_mappings(&work, &paths);
         assert_eq!(mappings[0].0, work.to_string_lossy());
         assert_eq!(mappings[0].1, "/build");

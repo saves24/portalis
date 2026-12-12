@@ -3,7 +3,7 @@ use std::fs;
 
 fn scratch_db(_tag: &str) -> (tempfile::TempDir, Paths, Db) {
     let root = tempfile::tempdir().expect("database tempdir");
-    fs::create_dir_all(root.path().join("var/db/portalis")).unwrap();
+    fs::create_dir_all(root.path().join("var/portalis/db")).unwrap();
     let paths = Paths::at(root.path().to_path_buf());
     let db = Db::open(&paths, Access::Write).unwrap();
     (root, paths, db)
@@ -21,15 +21,21 @@ fn insert_package(db: &Db, name: &str, store: &str) {
 }
 
 #[test]
+fn stale_protected_scopes_from_two_crashed_imports_are_cleared() {
+    let (_root, _paths, db) = scratch_db("protected-scopes");
+    db.set_protected_scope("alpha", true).unwrap();
+    db.set_protected_scope("beta", true).unwrap();
+    assert_eq!(db.clear_protected_scopes().unwrap(), 2);
+    assert!(!db.protected_scope("alpha").unwrap());
+    assert!(!db.protected_scope("beta").unwrap());
+}
+
+#[test]
 fn a_generation_carries_the_adoptions_it_took_over() {
     let (_root, _paths, mut db) = scratch_db("adopted");
     insert_package(&db, "foo", "/usr/portalis/packages/foo-1.0-aaa");
-    db.set_adopted(
-        "foo",
-        "/usr/bin/tool",
-        "/var/lib/portalis/backup/usr/bin/tool",
-    )
-    .unwrap();
+    db.set_adopted("foo", "/usr/bin/tool", "/var/portalis/backup/usr/bin/tool")
+        .unwrap();
     let id = db.snapshot("adopt foo").unwrap();
     db.clear_adopted_path("foo", "/usr/bin/tool").unwrap();
     assert!(db.adopted_of("foo").unwrap().is_empty(), "adoption stayed");
@@ -41,7 +47,7 @@ fn a_generation_carries_the_adoptions_it_took_over() {
         restored,
         vec![(
             "/usr/bin/tool".to_string(),
-            "/var/lib/portalis/backup/usr/bin/tool".to_string()
+            "/var/portalis/backup/usr/bin/tool".to_string()
         )],
         "the adoption did not come back with the generation"
     );
@@ -271,7 +277,7 @@ fn legacy_link_tables_are_rebuilt() {
 #[test]
 fn prune_keeps_boot_and_recovery_anchors() {
     let root = tempfile::tempdir().expect("prune database tempdir");
-    fs::create_dir_all(root.path().join("var/db/portalis")).unwrap();
+    fs::create_dir_all(root.path().join("var/portalis/db")).unwrap();
     let paths = Paths::at(root.path().to_path_buf());
     let db = Db::open(&paths, Access::Write).unwrap();
     for _ in 0..8 {

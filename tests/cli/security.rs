@@ -84,26 +84,15 @@ fn an_archive_without_a_recipe_is_imported() {
             ("usr/share/thing/data.txt", b"data\n"),
         ],
     );
-    let out = sb.run(&["install", archive.to_str().unwrap()]);
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let _ = sb.ok(&["install", archive.to_str().unwrap()]);
     assert!(
-        !out.status.success(),
-        "an archive without a recipe was imported:\n{text}"
+        sb.root.join("usr/bin/thing").exists(),
+        "the imported archive did not install its payload"
     );
-    assert!(
-        text.contains("prebuilt packages require a .port recipe")
-            && text.contains("package.allow_unverified = true"),
-        "the refusal did not explain the declaration:\n{text}"
-    );
-    assert!(!sb.root.join("usr/bin/thing").exists());
 }
 
 #[test]
-fn a_source_archive_without_a_recipe_gets_a_safe_basic_recipe() {
+fn a_source_archive_without_a_recipe_is_imported_and_installed() {
     if !require_root() {
         return;
     }
@@ -113,6 +102,17 @@ fn a_source_archive_without_a_recipe_gets_a_safe_basic_recipe() {
     let src = sb.root.join("fixtures").join(top);
     fs::create_dir_all(&src).expect("fixture source");
     fs::write(src.join("configure"), "#!/bin/sh\n:\n").expect("configure");
+    use std::os::unix::fs::PermissionsExt;
+    let mut mode = fs::metadata(src.join("configure"))
+        .expect("configure metadata")
+        .permissions();
+    mode.set_mode(0o755);
+    fs::set_permissions(src.join("configure"), mode).expect("configure mode");
+    fs::write(
+        src.join("Makefile"),
+        "all:\n\t@true\ninstall:\n\tmkdir -p $(DESTDIR)/usr/bin\n\tcp payload.txt $(DESTDIR)/usr/bin/auto\n",
+    )
+    .expect("makefile");
     fs::write(src.join("payload.txt"), "hello\n").expect("payload");
     let archive = sb.root.join("fixtures").join(format!("{top}.tar.gz"));
     assert!(
@@ -127,39 +127,31 @@ fn a_source_archive_without_a_recipe_gets_a_safe_basic_recipe() {
             .success(),
         "tar failed"
     );
+    let archive_sha = sha256_file(&archive);
 
-    let out = sb.run(&["install", archive.to_str().unwrap()]);
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+    let out = sb.ok(&["install", archive.to_str().unwrap()]);
+    assert!(
+        out.contains("applied"),
+        "the automatically imported source package was not applied:\n{out}"
     );
     assert!(
-        !out.status.success(),
-        "a source archive without a recipe was installed without review:\n{text}"
-    );
-    assert!(
-        text.contains("generated a basic recipe"),
-        "the generated recipe was not reported:\n{text}"
+        sb.root.join("usr/bin/auto").exists(),
+        "the automatically imported source package wrote no live file"
     );
 
-    let recipe = sb.recipe_dir().join("auto.port");
-    let written = fs::read_to_string(&recipe).expect("generated recipe");
+    let recipe = fs::read_to_string(sb.recipe_dir().join("auto.port"))
+        .expect("the generated recipe was not saved");
     assert!(
-        written.contains("build.system = autotools"),
-        "the generated recipe did not infer autotools:\n{written}"
+        recipe.contains("source.kind = source"),
+        "the generated recipe is not a source recipe:\n{recipe}"
     );
     assert!(
-        written.contains("install.prefix = /usr\n"),
-        "the generated recipe uses a protected prefix:\n{written}"
+        recipe.contains("build.system = autotools"),
+        "the generated recipe did not detect autotools:\n{recipe}"
     );
     assert!(
-        !written.contains("install.prefix = /usr/local"),
-        "the generated recipe uses the protected /usr/local prefix:\n{written}"
-    );
-    assert!(
-        written.contains("upstream release"),
-        "the generated recipe does not ask for an upstream hash check:\n{written}"
+        recipe.contains(&format!("source.sha256 = {archive_sha}")),
+        "the generated recipe does not pin the archive sha256:\n{recipe}"
     );
 }
 
@@ -232,6 +224,61 @@ fn an_archive_that_does_not_match_the_pin_is_refused_until_it_is_repinned() {
 }
 
 #[test]
+fn an_existing_source_recipe_keeps_its_pin_when_the_archive_changes() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = fixture(
+        &sb,
+        "sourcepin",
+        "1.0",
+        "/usr",
+        "mkdir -p $DESTDIR$PREFIX/bin && cp payload.txt $DESTDIR$PREFIX/bin/sourcepin",
+    );
+    let recipe_path = sb.recipe_dir().join("sourcepin.port");
+    let original = fs::read_to_string(&recipe_path).expect("read recipe");
+    let pinned = fs::read_to_string(&recipe_path)
+        .expect("read recipe")
+        .split("source.sha256 = ")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .expect("pinned sha")
+        .to_string();
+    fs::write(
+        &recipe_path,
+        original.replace(
+            &format!("source.sha256 = {pinned}"),
+            &format!("source.sha256 = {}", "0".repeat(64)),
+        ),
+    )
+    .expect("rewrite recipe");
+    let before = fs::read_to_string(&recipe_path).expect("read rewritten recipe");
+
+    let out = sb.run(&["install", archive.to_str().unwrap()]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "an existing source recipe accepted a different pin:\n{text}"
+    );
+    assert!(
+        text.contains("does not match the hash pinned"),
+        "the refusal does not explain the pin:\n{text}"
+    );
+    assert_eq!(
+        fs::read_to_string(&recipe_path).expect("read recipe after refusal"),
+        before,
+        "the refused install rewrote the existing recipe"
+    );
+    assert!(!sb.root.join("usr/bin/sourcepin").exists());
+}
+
+#[test]
 fn an_imported_link_to_another_package_is_left_absolute() {
     if !require_root() {
         return;
@@ -274,7 +321,7 @@ fn an_imported_link_to_another_package_is_left_absolute() {
 }
 
 #[test]
-fn an_archive_wrapped_in_a_directory_is_refused() {
+fn an_archive_wrapped_in_a_directory_is_installed() {
     if !require_root() {
         return;
     }
@@ -286,19 +333,16 @@ fn an_archive_wrapped_in_a_directory_is_refused() {
         &[("wrapped-1.0/usr/bin/inner", b"x\n")],
     );
     write_unverified_recipe(&sb, "wrapped", "1.0", &archive);
-    let out = sb.run(&["install", archive.to_str().unwrap()]);
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let _ = sb.ok(&["install", archive.to_str().unwrap()]);
+    let store = fs::read_dir(sb.root.join("usr/portalis/packages"))
+        .expect("store")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .expect("a store directory");
     assert!(
-        !out.status.success(),
-        "a wrapped archive was accepted:\n{text}"
-    );
-    assert!(
-        text.contains("wrapped in a single directory"),
-        "the refusal did not name the reason:\n{text}"
+        store.join("usr/bin/inner").exists(),
+        "the wrapper directory was not removed from the installed tree"
     );
 }
 

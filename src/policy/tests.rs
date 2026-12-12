@@ -21,6 +21,7 @@ fn outcome(file: ManifestFile) -> BuildOutcome {
             version: "1".into(),
             recipe_sha256: "0".repeat(64),
             source_sha256: "0".repeat(64),
+            archive_sha256: String::new(),
             cflags: String::new(),
             rustflags: String::new(),
             rpath: Vec::new(),
@@ -229,10 +230,28 @@ fn an_init_script_is_protected() {
 }
 
 #[test]
-fn a_prebuilt_package_may_write_the_chrome_cron_file() {
+fn a_prebuilt_package_may_install_chrome_cron() {
     let _scope = allow_protected_for_prebuilt();
     validate(&recipe(""), &outcome(file("/etc/cron.daily/google-chrome")))
-        .expect("prebuilt cron file");
+        .expect("prebuilt Chrome cron entry was refused");
+}
+
+#[test]
+fn a_manifest_cannot_own_a_host_helper_name() {
+    let _scope = allow_protected_for_prebuilt();
+    for path in [
+        "/usr/bin/apk",
+        "/bin/ldconfig",
+        "/usr/sbin/dpkg-query",
+        "/sbin/systemd-run",
+    ] {
+        let error =
+            validate(&recipe(""), &outcome(file(path))).expect_err("host helper name accepted");
+        assert!(
+            format!("{error}").contains("reserved host helper"),
+            "{path}: {error:#}"
+        );
+    }
 }
 
 #[test]

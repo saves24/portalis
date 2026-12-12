@@ -11,6 +11,19 @@ pub const DEFAULT_BUILD_SYSTEM: &str = "autotools";
 pub const ETC_DIR: &str = "/etc/portalis";
 /// Store directory on the live system.
 pub const STORE_PATH: &str = "/usr/portalis/packages";
+/// Root of every persistent file Portalis owns below `/var`.
+pub const VAR_ROOT: &str = "/var/portalis";
+pub const DB_DIR: &str = "/var/portalis/db";
+pub const STATE_DIR: &str = "/var/portalis/state";
+pub const BACKUP_DIR: &str = "/var/portalis/backup";
+pub const CONTAINERS_DIR: &str = "/var/portalis/containers";
+pub const HOST_DEPS_DIR: &str = "/var/portalis/host-deps";
+pub const JOURNALS_DIR: &str = "/var/portalis/journals";
+pub const BUILDS_DIR: &str = "/var/portalis/builds";
+/// Prefixes of the journal files kept below [`JOURNALS_DIR`].
+pub const ACTIVATION_JOURNAL_PREFIX: &str = "activation-journal-";
+pub const OPERATION_JOURNAL_PREFIX: &str = "operation-journal-";
+pub const ROLLBACK_JOURNAL_PREFIX: &str = "rollback-adopted-";
 /// The operation marker file name in the state directory.
 pub const OPERATION_MARKER: &str = "operation";
 /// The activation marker file name in the state directory.
@@ -168,7 +181,15 @@ impl Paths {
     }
 
     pub fn state_dir(&self) -> PathBuf {
-        self.under("/var/lib/portalis")
+        self.under(STATE_DIR)
+    }
+
+    pub fn journals_dir(&self) -> PathBuf {
+        self.under(JOURNALS_DIR)
+    }
+
+    pub fn data_root(&self) -> PathBuf {
+        self.under(VAR_ROOT)
     }
 
     pub fn shutdown_unit(&self) -> PathBuf {
@@ -181,12 +202,47 @@ impl Paths {
         self.state_dir().join("last-good.json")
     }
 
+    pub fn lock_file(&self) -> PathBuf {
+        self.state_dir().join("lock")
+    }
+
+    pub fn activation_marker(&self) -> PathBuf {
+        self.state_dir().join(ACTIVATING_MARKER)
+    }
+
+    pub fn operation_marker(&self) -> PathBuf {
+        self.state_dir().join(OPERATION_MARKER)
+    }
+
     pub fn backup_root(&self) -> PathBuf {
-        self.state_dir().join("backup")
+        self.under(BACKUP_DIR)
+    }
+
+    pub fn containers_dir(&self) -> PathBuf {
+        self.under(CONTAINERS_DIR)
+    }
+
+    pub fn host_deps_dir(&self) -> PathBuf {
+        self.under(HOST_DEPS_DIR)
+    }
+
+    pub fn activation_journal(&self, pkg: &str) -> PathBuf {
+        self.journals_dir()
+            .join(format!("{ACTIVATION_JOURNAL_PREFIX}{pkg}.jsonl"))
+    }
+
+    pub fn operation_journal(&self, label: &str) -> PathBuf {
+        self.journals_dir()
+            .join(format!("{OPERATION_JOURNAL_PREFIX}{label}.jsonl"))
+    }
+
+    pub fn rollback_journal(&self, id: i64) -> PathBuf {
+        self.journals_dir()
+            .join(format!("{ROLLBACK_JOURNAL_PREFIX}{id}.json"))
     }
 
     pub fn db_dir(&self) -> PathBuf {
-        self.under("/var/db/portalis")
+        self.under(DB_DIR)
     }
 
     pub fn db_file(&self) -> PathBuf {
@@ -206,12 +262,55 @@ impl Paths {
     }
 
     pub fn logs(&self) -> PathBuf {
-        self.under("/var/log/portalis/builds")
+        self.under(BUILDS_DIR)
     }
 
     /// Target root where packages get activated (symlink farm).
     pub fn target_root(&self) -> PathBuf {
         self.under("/")
+    }
+
+    pub(crate) fn ensure_data_root(&self) -> Result<()> {
+        ensure_directory(&self.data_root())?;
+        close_directory(&self.data_root(), 0o751)
+    }
+
+    pub(crate) fn ensure_data_layout(&self) -> Result<()> {
+        self.ensure_data_root()?;
+        for dir in [
+            self.data_root(),
+            self.db_dir(),
+            self.state_dir(),
+            self.containers_dir(),
+            self.host_deps_dir(),
+            self.journals_dir(),
+            self.logs(),
+        ] {
+            ensure_directory(&dir)?;
+        }
+        // `clean --backups` reports a symlinked backup root and leaves the
+        // target alone; the write paths reject it when they try to traverse it.
+        let backup_is_symlink = std::fs::symlink_metadata(self.backup_root())
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !backup_is_symlink {
+            ensure_directory(&self.backup_root())?;
+        }
+        for (dir, mode) in [
+            (self.data_root(), 0o751),
+            (self.db_dir(), 0o751),
+            (self.state_dir(), 0o751),
+            (self.containers_dir(), 0o755),
+            (self.host_deps_dir(), 0o755),
+            (self.journals_dir(), 0o750),
+            (self.logs(), 0o750),
+        ] {
+            close_directory(&dir, mode)?;
+        }
+        if !backup_is_symlink {
+            close_directory(&self.backup_root(), 0o700)?;
+        }
+        Ok(())
     }
 
     pub fn ensure_layout(&self) -> Result<()> {
@@ -223,23 +322,19 @@ impl Paths {
             self.etc(),
             self.recipes(),
             self.trusted_keys(),
-            self.db_dir(),
-            self.state_dir(),
             self.store(),
             self.store_etc(),
-            self.logs(),
             self.appconfig(),
         ] {
             ensure_directory(&dir)?;
         }
-        // Recipe and trusted-key directories 0750; the ledger directory 0750;
-        // the state directory 0751.
+        self.ensure_data_layout()?;
+        // Recipe and trusted-key directories 0750; the data directories are
+        // closed by ensure_data_layout.
         for (dir, mode) in [
             (self.etc(), 0o750),
             (self.recipes(), 0o750),
             (self.trusted_keys(), 0o750),
-            (self.db_dir(), 0o750),
-            (self.state_dir(), 0o751),
         ] {
             close_directory(&dir, mode)?;
         }
@@ -247,7 +342,7 @@ impl Paths {
     }
 
     pub fn package_store_path(&self, name: &str, version: &str, recipe_sha: &str) -> PathBuf {
-        let short = &recipe_sha[..12.min(recipe_sha.len())];
+        let short = recipe_sha.get(..12).unwrap_or(recipe_sha);
         self.store().join(format!("{name}-{version}-{short}"))
     }
 }
@@ -276,6 +371,35 @@ pub(crate) fn location_id(path: &Path) -> Option<(u64, u64, std::ffi::OsString)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_paths_share_the_new_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::at(dir.path());
+        paths.ensure_layout().expect("layout");
+        let root = dir.path().join("var/portalis");
+        for path in [
+            paths.data_root(),
+            paths.db_dir(),
+            paths.state_dir(),
+            paths.backup_root(),
+            paths.containers_dir(),
+            paths.host_deps_dir(),
+            paths.journals_dir(),
+            paths.logs(),
+        ] {
+            assert!(
+                path.starts_with(&root),
+                "{} is outside {}",
+                path.display(),
+                root.display()
+            );
+            assert!(path.is_dir(), "{} was not created", path.display());
+        }
+        assert!(!dir.path().join("var/lib/portalis").exists());
+        assert!(!dir.path().join("var/db/portalis").exists());
+        assert!(!dir.path().join("var/log/portalis").exists());
+    }
 
     #[test]
     fn an_empty_root_setting_means_the_real_root() {

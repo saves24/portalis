@@ -92,6 +92,84 @@ impl Db {
         Ok((out, unreadable))
     }
 
+    /// Every file target recorded by the readable generations, as
+    /// `(path, target, is_symlink)`.
+    ///
+    /// A regular file records the store path it was linked from and a non-empty
+    /// SHA-256. A symlink records its link target and an empty SHA-256. Both are
+    /// store references and both are returned. Duplicate rows across generations
+    /// are removed here; unreadable manifests are counted by
+    /// `generation_entries` and contribute no references.
+    pub fn generation_link_targets(&self) -> Result<Vec<(String, String, bool)>> {
+        let mut stmt = self.conn.prepare("SELECT manifest FROM generations")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = std::collections::BTreeSet::new();
+        for row in rows {
+            let Ok(state) = serde_json::from_str::<State>(&row?) else {
+                continue;
+            };
+            for file in state.files {
+                if !file.link_target.is_empty() {
+                    let is_symlink = file.sha256.is_empty();
+                    out.insert((file.path, file.link_target, is_symlink));
+                }
+            }
+        }
+        Ok(out.into_iter().collect::<Vec<_>>())
+    }
+
+    /// Backup paths named by the retained generation snapshots.
+    pub fn generation_adopted_backups(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT manifest FROM generations")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = std::collections::BTreeSet::new();
+        for row in rows {
+            let Ok(state) = serde_json::from_str::<State>(&row?) else {
+                continue;
+            };
+            for (_, _, backup) in state.adopted {
+                out.insert(backup);
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// Records that a prebuilt activation for `pkg` may use protected paths
+    /// even when the thread-local import scope is no longer present.
+    pub fn set_protected_scope(&self, pkg: &str, allowed: bool) -> Result<()> {
+        let key = format!("protected-scope:{pkg}");
+        if allowed {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
+                params![key],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        }
+        Ok(())
+    }
+
+    pub fn protected_scope(&self, pkg: &str) -> Result<bool> {
+        let key = format!("protected-scope:{pkg}");
+        let mut stmt = self.conn.prepare("SELECT value FROM meta WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        let value: String = row.get(0)?;
+        Ok(value == "1")
+    }
+
+    /// Drops prebuilt-package scopes left by a crashed command. This is only
+    /// called after journal recovery while the global state lock is held; a
+    /// fresh command has not set a scope yet, so every remaining row is stale.
+    pub fn clear_protected_scopes(&self) -> Result<usize> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM meta WHERE key LIKE 'protected-scope:%'", [])?)
+    }
+
     pub fn adopted_of(&self, pkg: &str) -> Result<Vec<(String, String)>> {
         let mut stmt = self
             .conn
@@ -113,6 +191,26 @@ impl Db {
             Some(row) => Ok(Some(row.get(0)?)),
             None => Ok(None),
         }
+    }
+
+    /// Restores only a manifest row that is currently absent. Recovery never
+    /// replaces a row when both copies disagree.
+    pub fn insert_recovered_manifest(&self, pkg: &str, canonical: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "INSERT INTO manifests (pkg, canonical)
+             SELECT ?1, ?2
+             WHERE NOT EXISTS (SELECT 1 FROM manifests WHERE pkg = ?1)",
+            params![pkg, canonical],
+        )?)
+    }
+
+    /// Fills a package's manifest digest only when the current value is empty.
+    pub fn set_recovered_manifest_digest(&self, pkg: &str, digest: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE packages SET manifest_digest = ?2
+             WHERE name = ?1 AND manifest_digest = ''",
+            params![pkg, digest],
+        )?)
     }
 }
 
@@ -178,6 +276,31 @@ impl Db {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
             ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Every target recorded in the live ledger, as
+    /// `(path, target, is_symlink)`.
+    ///
+    /// A regular file records the store path it was linked from and a non-empty
+    /// SHA-256. A symlink records its link target and an empty SHA-256. Both are
+    /// store references: a regular file's target is its own store path, so
+    /// filtering this to symlinks would drop live store protection.
+    pub fn link_files(&self) -> Result<Vec<(String, String, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT path, link_target, sha256 FROM files \
+             WHERE link_target != '' ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let path: String = row.get(0)?;
+            let target: String = row.get(1)?;
+            let sha256: String = row.get(2)?;
+            Ok((path, target, sha256.is_empty()))
         })?;
         let mut out = Vec::new();
         for row in rows {

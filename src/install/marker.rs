@@ -47,6 +47,11 @@ impl RecoveryMarker {
 
 impl Drop for RecoveryMarker {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // A panic has to leave the marker (and the journal it labels) for
+            // recovery on the next write, whether the build unwinds or aborts.
+            return;
+        }
         if !self.keep_on_drop {
             self.clear();
         }
@@ -73,5 +78,39 @@ impl ActivationMarker {
 
     pub(crate) fn finish(self) {
         self.0.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> (tempfile::TempDir, Paths) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = Paths::at(dir.path());
+        paths.ensure_layout().expect("layout");
+        (dir, paths)
+    }
+
+    #[test]
+    fn a_finished_activation_removes_its_marker() {
+        let (_dir, paths) = scratch();
+        let path = paths.activation_marker();
+        let marker = ActivationMarker::start(&paths, "app", "1.0").expect("marker");
+        assert!(path.exists(), "the activation marker was not created");
+        marker.finish();
+        assert!(!path.exists(), "the activation marker was not removed");
+    }
+
+    #[test]
+    fn a_panicking_activation_keeps_its_marker() {
+        let (_dir, paths) = scratch();
+        let path = paths.activation_marker();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _marker = ActivationMarker::start(&paths, "app", "1.0").expect("marker");
+            panic!("simulated");
+        }));
+        assert!(result.is_err(), "the simulated panic did not unwind");
+        assert!(path.exists(), "a panic removed the recovery marker");
     }
 }

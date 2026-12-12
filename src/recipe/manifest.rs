@@ -13,6 +13,9 @@ pub struct BuildManifest {
     pub version: String,
     pub recipe_sha256: String,
     pub source_sha256: String,
+    /// Digest of the original archive, before a DEB payload is unpacked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub archive_sha256: String,
     pub cflags: String,
     pub rustflags: String,
     #[serde(default)]
@@ -77,6 +80,7 @@ impl BuildManifest {
             version: recipe.package.version.clone(),
             recipe_sha256: recipe_sha.to_string(),
             source_sha256: source_sha.to_string(),
+            archive_sha256: String::new(),
             cflags: recipe.build.cflags.clone().unwrap_or_default(),
             rustflags: recipe.build.rustflags.clone().unwrap_or_default(),
             rpath: Vec::new(),
@@ -110,6 +114,7 @@ impl BuildManifest {
             version: recipe.package.version.clone(),
             recipe_sha256: recipe_sha.to_string(),
             source_sha256: source_sha.to_string(),
+            archive_sha256: String::new(),
             cflags: "prebuilt".into(),
             rustflags: "prebuilt".into(),
             rpath: Vec::new(),
@@ -128,6 +133,11 @@ impl BuildManifest {
 
     pub(crate) fn with_rpath(mut self, rpath: Vec<String>) -> Self {
         self.rpath = rpath;
+        self
+    }
+
+    pub(crate) fn with_archive_sha256(mut self, archive_sha256: &str) -> Self {
+        self.archive_sha256 = archive_sha256.to_string();
         self
     }
 

@@ -178,7 +178,7 @@ fn unlink_files(
                 }
             },
             Ok(_) => {
-                if adopted.contains_key(path) {
+                if adopted.contains_key(path) && !force {
                     bail!(
                         "refusing to remove {path}: the live path is not this package's link, \
                          but its adopted backup is still pending"
@@ -215,13 +215,37 @@ fn unlink_files(
     Ok((removed, kept, restored))
 }
 
-/// Removes the package's `/usr/portalis/etc` link when it still names this package.
+/// Removes the package's `/usr/portalis/etc` link when it still names this
+/// package's store.
+pub(super) fn remove_etc_link_for_store(paths: &Paths, name: &str, store: &Path) -> Result<()> {
+    let link = paths.store_etc().join(name);
+    let expected = store.file_name();
+    match fs::read_link(&link) {
+        Ok(target) => {
+            let text = target.to_string_lossy();
+            let linked = Path::new(text.as_ref()).parent().and_then(Path::file_name);
+            if linked == expected {
+                fs::remove_file(&link).with_context(|| format!("removing {}", link.display()))?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("reading {}", link.display())),
+    }
+    Ok(())
+}
+
+/// Removes a `/usr/portalis/etc` link that names this package, when the exact
+/// store is not available (a rollback that dropped the package row).
 pub(super) fn remove_etc_link(paths: &Paths, name: &str) -> Result<()> {
     let link = paths.store_etc().join(name);
     match fs::read_link(&link) {
         Ok(target) => {
             let text = target.to_string_lossy();
-            if text.starts_with(&format!("../packages/{name}-")) {
+            let linked = Path::new(text.as_ref())
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str());
+            if linked.is_some_and(|store| store.starts_with(&format!("{name}-"))) {
                 fs::remove_file(&link).with_context(|| format!("removing {}", link.display()))?;
             }
         }
@@ -284,10 +308,10 @@ fn purge_store(
             ));
             store_kept = true;
         }
-        None if still_in_generations(paths, db, &store) => {
+        None if !force && still_in_generations(paths, db, &store) => {
             crate::util::warn(format_args!(
                 "{} was unlinked, but a retained generation still refers to {}; \
-                 the store was kept",
+                 the store was kept (pass --force to purge it)",
                 pkg.name, pkg.store_path
             ));
             store_kept = true;
@@ -379,6 +403,15 @@ pub fn remove(name: &str, db: &Db, paths: &Paths, purge: bool, force: bool) -> R
         &format!("remove of {name} {}", pkg.store_path),
         std::slice::from_ref(&pkg.store_path),
     )?);
+    let protected_paths = db
+        .files_of(name)?
+        .iter()
+        .any(|(path, _, _, _)| crate::policy::is_protected_path(path));
+    if db.protected_scope(name)? || protected_paths {
+        if let Some(journal) = record.as_mut() {
+            journal.allow_protected()?;
+        }
+    }
     if let Some(journal) = record.as_mut() {
         journal.target(&target_digest)?;
     }
@@ -432,10 +465,15 @@ pub fn remove(name: &str, db: &Db, paths: &Paths, purge: bool, force: bool) -> R
             "removing {name} failed while updating the database; {relinked} link(s) recreated"
         )));
     }
+    if let Err(error) = db.set_protected_scope(name, false) {
+        crate::util::warn(format_args!(
+            "the protected-path scope for {name} was not cleared: {error:#}"
+        ));
+    }
     if let Some(journal) = record.take() {
         journal.commit()?;
     }
-    if let Err(error) = remove_etc_link(paths, name) {
+    if let Err(error) = remove_etc_link_for_store(paths, name, Path::new(&pkg.store_path)) {
         crate::util::warn(format_args!(
             "the etc link for {name} was not removed: {error:#}"
         ));

@@ -15,6 +15,8 @@ use crate::paths::Paths;
 pub(crate) enum Previous {
     /// Nothing was there; the activation creates the path.
     Missing,
+    /// Nothing was there; a regular launcher is created at the path.
+    MissingFile,
     /// A link was there, and this is where it pointed.
     Symlink { target: String },
     /// A regular file was moved here.
@@ -25,7 +27,7 @@ pub(crate) enum Previous {
 
 /// One live path the activation will touch.
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
     pub path: String,
     pub previous: Previous,
 }
@@ -80,7 +82,7 @@ impl JournalFile {
         Ok(())
     }
 
-    /// Writes the common commit line.
+    /// Writes the common commit line and syncs it.
     pub(super) fn commit(&mut self) -> Result<()> {
         self.write_line(COMMIT)?;
         self.sync()
@@ -100,11 +102,11 @@ impl JournalFile {
     }
 }
 
-pub(super) const PREFIX: &str = "activation-journal-";
+pub(super) const PREFIX: &str = crate::paths::ACTIVATION_JOURNAL_PREFIX;
 /// Prefix of an operation journal.
-pub(super) const OPERATION_PREFIX: &str = "operation-journal-";
+pub(super) const OPERATION_PREFIX: &str = crate::paths::OPERATION_JOURNAL_PREFIX;
 /// Prefix of a saved rollback adoption map.
-pub(super) const ROLLBACK_PREFIX: &str = "rollback-adopted-";
+pub(super) const ROLLBACK_PREFIX: &str = crate::paths::ROLLBACK_JOURNAL_PREFIX;
 /// The common journal header prefix.
 pub(super) const JOURNAL: &str = "# journal ";
 /// A line saying the activation reached the database.
@@ -117,6 +119,8 @@ pub(super) const TARGET: &str = "# target ";
 pub(super) const OPERATION: &str = "# operation ";
 /// A store path an operation journal touches.
 pub(super) const STORE: &str = "# store ";
+/// An operation journal that may restore manager-owned protected paths.
+pub(super) const ALLOW_PROTECTED: &str = "# allow-protected";
 
 /// The label of an operation journal header.
 pub(super) fn operation_label(text: &str) -> &str {
@@ -151,16 +155,17 @@ impl Journal {
         store: &str,
         db: Option<&crate::db::Db>,
     ) -> Result<Self> {
-        let path = paths.state_dir().join(format!("{PREFIX}{pkg}.jsonl"));
+        let path = paths.activation_journal(pkg);
         // a record left by an earlier attempt is undone before this one starts;
         // one that cannot be undone is not overwritten
         if path.exists() {
-            replay_file(&path, &paths.target_root(), db, false).with_context(|| {
-                format!(
-                    "an earlier activation record for {pkg} could not be undone: {}",
-                    path.display()
-                )
-            })?;
+            replay_file(&path, &paths.target_root(), &paths.backup_root(), db, false)
+                .with_context(|| {
+                    format!(
+                        "an earlier activation record for {pkg} could not be undone: {}",
+                        path.display()
+                    )
+                })?;
         }
         // Writes the digest of the state before the first move.
         let start_digest = db.map(|db| db.state_digest()).transpose()?;
@@ -176,6 +181,13 @@ impl Journal {
     /// Records that the activation reached the database.
     pub(super) fn commit(&mut self) -> Result<()> {
         self.file.commit()
+    }
+
+    /// Marks this record as allowed to restore paths below manager-owned
+    /// protected locations.
+    pub(super) fn allow_protected(&mut self) -> Result<()> {
+        self.file.write_line(ALLOW_PROTECTED)?;
+        self.file.sync()
     }
 
     /// Writes the whole plan and puts it on disk before anything moves.
@@ -205,7 +217,9 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("portalis-journal-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("var/lib/portalis")).unwrap();
+        fs::create_dir_all(root.join("var/portalis/state")).unwrap();
+        fs::create_dir_all(root.join("var/portalis/journals")).unwrap();
+        fs::create_dir_all(root.join("var/portalis/backup")).unwrap();
         fs::create_dir_all(root.join("usr/bin")).unwrap();
         root
     }
@@ -221,7 +235,7 @@ mod tests {
         let root = scratch("displaced");
         let paths = Paths::at(&root);
         fs::write(root.join("usr/bin/tool"), "original\n").unwrap();
-        let backup = root.join("var/lib/portalis/backup/usr/bin/tool");
+        let backup = root.join("var/portalis/backup/usr/bin/tool");
         fs::create_dir_all(backup.parent().unwrap()).unwrap();
         fs::rename(root.join("usr/bin/tool"), &backup).unwrap();
         // the activation got as far as placing its own file
@@ -245,7 +259,7 @@ mod tests {
             "the original did not come back"
         );
         assert!(!root
-            .join("var/lib/portalis/activation-journal-tool.jsonl")
+            .join("var/portalis/journals/activation-journal-tool.jsonl")
             .exists());
         let _ = fs::remove_dir_all(&root);
     }
@@ -309,10 +323,7 @@ mod tests {
             "the link a committed activation made was removed"
         );
         assert!(
-            !paths
-                .state_dir()
-                .join(format!("{PREFIX}tool.jsonl"))
-                .exists(),
+            !paths.activation_journal("tool").exists(),
             "the committed record was left behind"
         );
         let _ = fs::remove_dir_all(&root);
@@ -393,7 +404,7 @@ mod tests {
     fn a_lost_backup_without_the_restored_file_blocks_the_next_write() {
         let root = scratch("lost");
         let paths = Paths::at(&root);
-        let backup = paths.state_dir().join("backup/usr/bin/tool");
+        let backup = paths.backup_root().join("usr/bin/tool");
         let mut journal = journal_for(&paths, "/usr/portalis/packages/tool-1.0-aaa");
         journal
             .write_plan(&[Entry {
@@ -412,10 +423,7 @@ mod tests {
             crate::error::Code::RecoveryBlocked
         );
         assert!(
-            paths
-                .state_dir()
-                .join(format!("{PREFIX}tool.jsonl"))
-                .exists(),
+            paths.activation_journal("tool").exists(),
             "the record of a lost backup was dropped"
         );
         let _ = fs::remove_dir_all(&root);
@@ -426,7 +434,7 @@ mod tests {
         let root = scratch("done");
         let paths = Paths::at(&root);
         fs::write(root.join("usr/bin/tool"), "original\n").unwrap();
-        let backup = paths.state_dir().join("backup/usr/bin/tool");
+        let backup = paths.backup_root().join("usr/bin/tool");
         let mut journal = journal_for(&paths, "/usr/portalis/packages/tool-1.0-aaa");
         journal
             .write_plan(&[Entry {
@@ -440,10 +448,7 @@ mod tests {
 
         assert_eq!(replay(&paths, &root, None).unwrap(), 0);
         assert!(
-            !paths
-                .state_dir()
-                .join(format!("{PREFIX}tool.jsonl"))
-                .exists(),
+            !paths.activation_journal("tool").exists(),
             "the finished record was kept"
         );
         let _ = fs::remove_dir_all(&root);
@@ -453,7 +458,7 @@ mod tests {
     fn a_header_naming_another_store_is_not_committed_against_the_ledger() {
         let root = scratch("landed");
         let paths = Paths::at(&root);
-        fs::create_dir_all(root.join("var/db/portalis")).unwrap();
+        fs::create_dir_all(root.join("var/portalis/db")).unwrap();
         let db = crate::db::Db::open(&paths, crate::db::Access::Write).unwrap();
         db.conn
             .execute(
@@ -493,7 +498,7 @@ mod tests {
         // the ledger names the first store while the activation installs the second
         let root = scratch("rebuild");
         let paths = Paths::at(&root);
-        fs::create_dir_all(root.join("var/db/portalis")).unwrap();
+        fs::create_dir_all(root.join("var/portalis/db")).unwrap();
         let old = root.join("usr/portalis/packages/tool-1.0-old");
         let new = root.join("usr/portalis/packages/tool-1.0-new");
         for store in [&old, &new] {
@@ -548,7 +553,7 @@ mod tests {
         std::os::unix::fs::symlink(store.join("usr/bin/tool"), root.join("usr/bin/tool")).unwrap();
         std::os::unix::fs::symlink(store.join("usr/bin/tool"), root.join("usr/bin/other")).unwrap();
 
-        let journal_path = paths.state_dir().join(format!("{PREFIX}tool.jsonl"));
+        let journal_path = paths.activation_journal("tool");
         let good = serde_json::to_string(&Entry {
             path: "/usr/bin/tool".to_string(),
             previous: Previous::Missing,
@@ -586,7 +591,7 @@ mod tests {
     fn a_restored_file_goes_back_to_its_backup_last_first() {
         let root = scratch("restored");
         let paths = Paths::at(&root);
-        let backup = paths.state_dir().join("backup/usr/bin/tool");
+        let backup = paths.backup_root().join("usr/bin/tool");
         fs::create_dir_all(backup.parent().unwrap()).unwrap();
         fs::write(&backup, "original\n").unwrap();
         let store = root.join("usr/portalis/packages/tool-1.0/usr/bin/tool");
@@ -596,9 +601,7 @@ mod tests {
         // the remove dropped the link, then put the original back at the live path
         fs::remove_file(&backup).unwrap();
         fs::write(root.join("usr/bin/tool"), "original\n").unwrap();
-        let journal_path = paths
-            .state_dir()
-            .join("operation-journal-remove-of-tool.jsonl");
+        let journal_path = paths.operation_journal("remove-of-tool");
         let link = serde_json::to_string(&Entry {
             path: "/usr/bin/tool".to_string(),
             previous: Previous::Symlink {
@@ -619,7 +622,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(replay_record(&journal_path, &root, None).unwrap(), 2);
+        assert_eq!(
+            replay_record(&journal_path, &root, &paths.backup_root(), None).unwrap(),
+            2
+        );
         assert_eq!(
             fs::read_to_string(&backup).unwrap(),
             "original\n",
@@ -643,7 +649,7 @@ mod tests {
         fs::write(store.join("usr/bin/tool"), "payload\n").unwrap();
         std::os::unix::fs::symlink(store.join("usr/bin/tool"), root.join("usr/bin/tool")).unwrap();
 
-        let journal_path = paths.state_dir().join(format!("{PREFIX}tool.jsonl"));
+        let journal_path = paths.activation_journal("tool");
         let good = serde_json::to_string(&Entry {
             path: "/usr/bin/tool".to_string(),
             previous: Previous::Missing,
@@ -690,14 +696,15 @@ mod tests {
     fn a_truncated_last_record_does_not_block_a_reverse_replay() {
         let root = scratch("truncated");
         let paths = Paths::at(&root);
-        let journal = paths.state_dir().join("activation-journal-tool.jsonl");
+        let journal = paths.activation_journal("tool");
         fs::write(
             &journal,
             "# tool 1.0 /store\n{\"path\":\"/usr/bin/missing\",\"previous\":{\"kind\":\"missing\"}}\n{\"path\":\"/usr/bin/cut\",\"previous\":{\"kind\":",
         )
         .unwrap();
 
-        replay_record(&journal, &root, None).expect("a cut last record is not damage");
+        replay_record(&journal, &root, &paths.backup_root(), None)
+            .expect("a cut last record is not damage");
         assert!(!journal.exists(), "the clean journal was kept");
         let _ = fs::remove_dir_all(&root);
     }

@@ -155,6 +155,7 @@ const PROTECTED_TARGETS: &[&str] = &[
     "/var/lib/portalis",
     "/var/db/portalis",
     "/var/log/portalis",
+    crate::paths::VAR_ROOT,
     "/usr/portalis",
     "/usr/lib/portalis",
     "/usr/lib/systemd",
@@ -162,6 +163,69 @@ const PROTECTED_TARGETS: &[&str] = &[
     "/usr/bin/moirse",
     "/usr/bin/portalis",
 ];
+
+const HELPER_NAMES: &[&str] = &[
+    "apk",
+    "ar",
+    "autoconf",
+    "automake",
+    "bash",
+    "bwrap",
+    "bzip2",
+    "c++",
+    "cargo",
+    "cc",
+    "chroot",
+    "clang",
+    "clang++",
+    "cmake",
+    "dpkg",
+    "dpkg-deb",
+    "dpkg-query",
+    "g++",
+    "gcc",
+    "gpg",
+    "gzip",
+    "gtk-update-icon-cache",
+    "ld",
+    "ldconfig",
+    "ldd",
+    "make",
+    "meson",
+    "mount",
+    "ninja",
+    "pacman",
+    "patch",
+    "pkg-config",
+    "prlimit",
+    "rpm",
+    "rpmkeys",
+    "rustc",
+    "sh",
+    "systemctl",
+    "systemd-run",
+    "tar",
+    "umount",
+    "uname",
+    "vercmp",
+    "xz",
+    "zstd",
+];
+
+const HELPER_DIRS: &[&str] = &["usr/bin", "bin", "usr/sbin", "sbin"];
+
+/// True when a path names a host helper that the manager executes as root.
+pub(super) fn is_reserved_helper(path: &str) -> bool {
+    let normalized = normalize(path);
+    let helper = Path::new(&normalized);
+    let Some(parent) = helper.parent().and_then(|parent| parent.to_str()) else {
+        return false;
+    };
+    let Some(name) = helper.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    HELPER_DIRS.contains(&parent) && HELPER_NAMES.contains(&name)
+}
 
 /// True when the operator accepts protected host paths for this command.
 pub(crate) fn allow_protected_paths() -> bool {
@@ -179,11 +243,16 @@ pub(crate) fn allow_protected_for_prebuilt_active() -> bool {
 /// privilege-management paths stay closed.
 pub(crate) fn prebuilt_forbidden_path(path: &str) -> bool {
     let normalized = normalize(path);
+    if is_reserved_helper(path) {
+        return true;
+    }
     if normalized == "etc/cron.daily" {
         return false;
     }
     if let Some(name) = normalized.strip_prefix("etc/cron.daily/") {
-        return name != "google-chrome" && name != "google-chrome-stable";
+        if name == "google-chrome" || name == "google-chrome-stable" {
+            return false;
+        }
     }
     SENSITIVE_TARGETS
         .iter()
@@ -254,6 +323,9 @@ pub(crate) fn is_protected_link_target(
 /// Rejects manifest paths that land on host-sensitive locations.
 pub(super) fn validate_sensitive_path(path: &str) -> Result<()> {
     let normalized = normalize(path);
+    if is_reserved_helper(path) {
+        bail!("manifest path is a reserved host helper: {path}");
+    }
     if RESERVED_TARGETS.iter().any(|reserved| {
         let reserved = reserved.trim_start_matches('/');
         normalized == reserved
@@ -263,10 +335,7 @@ pub(super) fn validate_sensitive_path(path: &str) -> Result<()> {
     if !allow_protected_paths() && is_protected_path(path) {
         bail!("manifest path points at a host-sensitive path: {path}");
     }
-    if allow_protected_for_prebuilt_active()
-        && !crate::util::root_env_flag("PORTALIS_ALLOW_PROTECTED_PATHS")
-        && prebuilt_forbidden_path(path)
-    {
+    if allow_protected_for_prebuilt_active() && prebuilt_forbidden_path(path) {
         bail!("prebuilt package path is reserved for the host or manager: {path}");
     }
     Ok(())

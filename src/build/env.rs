@@ -268,7 +268,6 @@ pub(super) fn sandbox_policy(
     recipe: &Recipe,
     work: &Path,
     deps: &[(String, PathBuf)],
-    store: &Path,
 ) -> util::SandboxPolicy {
     let mut writable = recipe.build.writable.clone();
     writable.push(work.to_string_lossy().to_string());
@@ -278,7 +277,6 @@ pub(super) fn sandbox_policy(
         read: recipe.build.read.clone(),
         deps: deps.to_vec(),
         workspace: Some(work.to_path_buf()),
-        store: Some(store.to_path_buf()),
     }
 }
 

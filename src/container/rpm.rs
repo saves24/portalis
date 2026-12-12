@@ -12,31 +12,50 @@ use std::process::{Command, Stdio};
 
 use super::host::HostIndex;
 use super::install::Installed;
+use super::plan::PackageMetadata;
 use crate::paths::Paths;
 
 pub(crate) fn is_rpm(archive: &Path) -> bool {
     crate::distro::rpm::is_package(archive)
 }
 
-pub(crate) fn install(paths: &Paths, archive: &Path, host: &dyn HostIndex) -> Result<Installed> {
-    let input = crate::distro::copy_package(archive, "package.rpm", false)?;
-    let archive = input.archive.as_path();
-    let archive_sha256 = crate::util::sha256_file(archive)
-        .with_context(|| format!("hashing {}", archive.display()))?;
-    crate::util::set_limits(crate::util::default_limits(&paths.state_dir()));
-    crate::distro::rpm::verify_signature(archive)?;
-    let package = crate::distro::rpm::read_package(archive)?;
+pub(crate) fn install(
+    paths: &Paths,
+    archive: &Path,
+    archive_sha256: &str,
+    host: &dyn HostIndex,
+) -> Result<Installed> {
+    let (package, input) = read_package(archive)?;
     let metadata = package.metadata.clone();
     let package_root = tempfile::TempDir::new().with_context(|| "creating a package directory")?;
-    extract_payload(archive, &package, package_root.path())?;
+    extract_payload(input.archive.as_path(), &package, package_root.path())?;
     super::install::finish_plan(
         paths,
         &metadata,
-        archive_sha256,
+        archive_sha256.to_string(),
         host,
         package_root.path(),
         |_| Ok(()),
     )
+}
+
+pub(crate) fn read_metadata(archive: &Path) -> Result<PackageMetadata> {
+    let (package, _input) = read_package(archive)?;
+    Ok(package.metadata)
+}
+
+fn read_package(
+    archive: &Path,
+) -> Result<(crate::distro::rpm::RpmPackage, crate::distro::PackageCopy)> {
+    let input = crate::distro::copy_package(archive, "package.rpm", false)?;
+    let copied = input.archive.as_path();
+    crate::util::set_limits(crate::util::default_limits(&std::env::temp_dir()));
+    let _ = crate::distro::rpm::verify_signature(copied)?;
+    let package = crate::distro::rpm::read_package(copied)?;
+    // Keep the private copy used for RPM parsing alive until the caller has
+    // extracted its payload. The caller's mutable path is never read after
+    // this point.
+    Ok((package, input))
 }
 
 fn extract_payload(
@@ -116,21 +135,33 @@ fn extract_payload(
         })
     });
     let result = crate::archive::extract_cpio(&mut stdout, destination);
-    if result.is_ok() {
-        // Drain trailing cpio padding before waiting for the decompressor.
-        let _ = std::io::copy(
-            &mut stdout.by_ref().take(16 * 1024 * 1024),
-            &mut std::io::sink(),
-        );
+    let tail_error = if result.is_ok() {
+        match drain_decompressor_tail(&mut stdout) {
+            Ok(()) => None,
+            Err(error) => {
+                // The decompressor may still be writing into a full pipe. Kill
+                // it before waiting, or the child and parent can wait forever.
+                let _ = child.kill();
+                Some(error)
+            }
+        }
     } else {
         let _ = child.kill();
-    }
+        None
+    };
     let status = child
         .wait()
         .with_context(|| "waiting for the RPM payload decompressor")?;
     let stderr = stderr_thread
         .and_then(|thread| thread.join().ok())
         .unwrap_or_default();
+    if let Some(error) = tail_error {
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            return Err(error);
+        }
+        return Err(error).context(detail.to_string());
+    }
     result?;
     if !status.success() {
         let detail = stderr.trim();
@@ -140,4 +171,37 @@ fn extract_payload(
         bail!("the RPM payload decompressor failed with {status}: {detail}");
     }
     Ok(())
+}
+
+/// Reads at most the allowed amount of cpio trailer padding from the
+/// decompressor. More output after the cpio stream means a malformed or
+/// hostile package; stop before waiting on a child blocked by a full pipe.
+fn drain_decompressor_tail(stream: &mut impl Read) -> Result<()> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let mut sink = std::io::sink();
+    let copied = std::io::copy(&mut stream.take(LIMIT + 1), &mut sink)
+        .context("reading the RPM payload trailer")?;
+    if copied > LIMIT {
+        bail!("the RPM payload has more than {LIMIT} bytes of trailing data");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drain_decompressor_tail;
+    use std::io::Read;
+
+    #[test]
+    fn a_short_trailer_is_accepted() {
+        let mut stream = std::io::repeat(0u8).take(4096);
+        drain_decompressor_tail(&mut stream).expect("short trailer");
+    }
+
+    #[test]
+    fn a_trailer_over_the_limit_is_rejected() {
+        let limit = 16 * 1024 * 1024;
+        let mut stream = std::io::repeat(0u8).take(limit + 1);
+        assert!(drain_decompressor_tail(&mut stream).is_err());
+    }
 }

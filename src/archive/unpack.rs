@@ -202,7 +202,7 @@ pub(crate) fn unpack(source: &mut std::fs::File, dest: &Path) -> Result<()> {
             // the same ceiling the compressed path applies: only padding may
             // follow the end-of-archive marker
             if let Err(error) = drain_tail(source, MAX_TAIL_BYTES) {
-                if error.kind() == std::io::ErrorKind::InvalidData {
+                if error.to_string() == "trailing data" {
                     bail!(
                         "archive carries more than {MAX_TAIL_BYTES} bytes after the \
                          end-of-archive marker"
@@ -242,7 +242,7 @@ pub(crate) fn unpack(source: &mut std::fs::File, dest: &Path) -> Result<()> {
             if let Err(error) = drain_tail(&mut stream, MAX_TAIL_BYTES) {
                 let _ = child.kill();
                 let _ = child.wait();
-                if error.kind() == std::io::ErrorKind::InvalidData {
+                if error.to_string() == "trailing data" {
                     bail!(
                         "archive carries more than {MAX_TAIL_BYTES} bytes after the \
                          end-of-archive marker"

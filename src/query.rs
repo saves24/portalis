@@ -200,9 +200,7 @@ pub(crate) struct Orphans {
 pub(crate) fn find_orphans(paths: &Paths, db: &db::Db) -> Result<Orphans> {
     let (used, unreadable) = referenced_stores(paths, db)?;
     if unreadable > 0 {
-        anyhow::bail!(
-            "cannot audit orphans: {unreadable} generation manifest(s) could not be read"
-        );
+        anyhow::bail!("cannot audit orphans: {unreadable} reference source(s) could not be read");
     }
     let mut stores: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(paths.store()) {

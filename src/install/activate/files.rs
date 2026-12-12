@@ -22,8 +22,12 @@ pub(super) fn apply_entries(
     plan: &[crate::install::journal::Entry],
     created: &mut Vec<(String, Previous)>,
 ) -> Result<usize> {
+    let planned: std::collections::BTreeMap<&str, &crate::install::journal::Entry> = plan
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
     let mut kept = 0usize;
-    for (entry, planned) in entries.iter().zip(plan.iter()) {
+    for entry in entries {
         let path = entry.path.clone();
         let config = entry.kind == crate::install::KIND_CONFIG;
         let kept_before = kept;
@@ -31,6 +35,9 @@ pub(super) fn apply_entries(
         // a path the step left alone (an unmanaged file it skipped) is not
         // something a rollback may touch
         if !config && kept == kept_before {
+            let planned = planned
+                .get(path.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing activation plan for {path}"))?;
             created.push((path, planned.previous.clone()));
         }
     }
@@ -46,10 +53,14 @@ pub(super) fn apply_directories(
         return Ok(Vec::new());
     };
     let mut created = Vec::new();
+    let persisted_scope = db.protected_scope(&pkg.name)?;
     for dir in &manifest.dirs {
         crate::policy::validate_directory_path(&dir.path)?;
         let (protected, resolved) = resolved_activation_path(target_root, &dir.path)?;
-        if !crate::policy::allow_protected_paths() && crate::policy::is_protected_path(&protected) {
+        if !crate::policy::allow_protected_paths()
+            && !persisted_scope
+            && crate::policy::is_protected_path(&protected)
+        {
             remove_directories(target_root, &created);
             bail!(
                 "refusing to create {}: it resolves to protected path {}",
@@ -57,8 +68,7 @@ pub(super) fn apply_directories(
                 resolved.display()
             );
         }
-        if crate::policy::allow_protected_for_prebuilt_active()
-            && !crate::util::root_env_flag("PORTALIS_ALLOW_PROTECTED_PATHS")
+        if (crate::policy::allow_protected_for_prebuilt_active() || persisted_scope)
             && crate::policy::prebuilt_forbidden_path(&protected)
         {
             remove_directories(target_root, &created);
@@ -94,10 +104,20 @@ pub(super) fn remove_directories(target_root: &Path, directories: &[String]) {
     }
 }
 
-pub(super) fn ensure_private_dir(root: &Path, path: &Path) -> Result<()> {
+pub(crate) fn ensure_private_dir(root: &Path, path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    fs::create_dir_all(root)?;
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("refusing to use symlinked backup root {}", root.display())
+        }
+        Ok(meta) if !meta.is_dir() => bail!("{} is not a directory", root.display()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(root)?;
+        }
+        Err(error) => return Err(error).with_context(|| format!("reading {}", root.display())),
+    }
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     let relative = path.strip_prefix(root)?;
     let mut current = root.to_path_buf();
@@ -138,8 +158,29 @@ pub(super) fn drop_unshipped_files(
     let mut dropped = 0usize;
     let adopted: std::collections::HashMap<String, String> =
         db.adopted_of(pkg)?.into_iter().collect();
+    let persisted_scope = db.protected_scope(pkg)?;
     for (path, _sha, link_target, _mode) in db.files_of(pkg)? {
         if shipped.contains(&path) {
+            continue;
+        }
+        let (protected, resolved) = resolved_activation_path(target_root, &path)?;
+        if !crate::policy::allow_protected_paths()
+            && !persisted_scope
+            && crate::policy::is_protected_path(&protected)
+        {
+            crate::util::warn(format_args!(
+                "leaving {path} in place: it resolves to protected path {}",
+                resolved.display()
+            ));
+            continue;
+        }
+        if (crate::policy::allow_protected_for_prebuilt_active() || persisted_scope)
+            && crate::policy::prebuilt_forbidden_path(&protected)
+        {
+            crate::util::warn(format_args!(
+                "leaving {path} in place: prebuilt packages may not remove manager path {}",
+                resolved.display()
+            ));
             continue;
         }
         // Removes the live entry, then its ownership row.
@@ -148,11 +189,11 @@ pub(super) fn drop_unshipped_files(
         if let Ok(meta) = fs::symlink_metadata(&live) {
             if meta.file_type().is_symlink() {
                 if let Ok(current) = fs::read_link(&live) {
-                    if current.to_string_lossy() == link_target {
+                    if current.as_os_str() == std::ffi::OsStr::new(&link_target) {
                         record.record(&Entry {
                             path: path.clone(),
                             previous: Previous::Symlink {
-                                target: current.to_string_lossy().to_string(),
+                                target: link_target.clone(),
                             },
                         })?;
                         crate::links::remove_in_live(target_root, &path)?;
@@ -211,15 +252,18 @@ pub(crate) fn apply_pending_file(
     let mode = entry.mode;
     let kind = entry.kind;
     let live = live_path(target_root, &path);
+    let persisted_scope = db.protected_scope(&pkg.name)?;
     let (protected, resolved) = resolved_activation_path(target_root, &path)?;
-    if !crate::policy::allow_protected_paths() && crate::policy::is_protected_path(&protected) {
+    if !crate::policy::allow_protected_paths()
+        && !persisted_scope
+        && crate::policy::is_protected_path(&protected)
+    {
         bail!(
             "refusing to activate {path}: it resolves to protected path {}",
             resolved.display()
         );
     }
-    if crate::policy::allow_protected_for_prebuilt_active()
-        && !crate::util::root_env_flag("PORTALIS_ALLOW_PROTECTED_PATHS")
+    if (crate::policy::allow_protected_for_prebuilt_active() || persisted_scope)
         && crate::policy::prebuilt_forbidden_path(&protected)
     {
         bail!(
@@ -274,7 +318,10 @@ pub(crate) fn apply_pending_file(
                 );
             }
             match backup_existing(db, paths, pkg, &path, &live, kept)? {
-                Backup::Kept => return Ok(()),
+                Backup::Kept => bail!(
+                    "refusing to replace {path}: an earlier adoption backup already exists; \
+                     remove the stale backup before forcing this file"
+                ),
                 Backup::Moved(moved) => backup = Some(moved),
             }
         } else {
@@ -369,4 +416,21 @@ fn apply_config_file(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_private_dir;
+
+    #[test]
+    fn a_symlinked_backup_root_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let work = tempfile::tempdir().expect("tempdir");
+        let outside = work.path().join("outside");
+        std::fs::create_dir(&outside).expect("outside");
+        let root = work.path().join("backup");
+        symlink(&outside, &root).expect("symlink");
+        assert!(ensure_private_dir(&root, &root.join("usr/bin")).is_err());
+    }
 }

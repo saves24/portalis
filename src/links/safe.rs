@@ -34,6 +34,56 @@ pub(crate) fn safe_symlink(root: &Path, rel: &str, target: &str) -> Result<()> {
     safe_symlink_inner(root, rel, target).with_context(|| format!("linking {rel}"))
 }
 
+/// Removes links left behind when a process died between creating the staging
+/// name and renaming it into place. Only symlinks with the exact
+/// `.portalis-link-<pid>-<sequence>` shape are removed.
+pub(crate) fn remove_stale_staging_links(dir: &Path) -> Result<usize> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", dir.display()));
+        }
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_staging_link_name(&name) {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("inspecting {}", entry.path().display()))?;
+        if !file_type.is_symlink() {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("removing {}", entry.path().display()));
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn is_staging_link_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".portalis-link-") else {
+        return false;
+    };
+    let Some((pid, sequence)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !sequence.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && sequence.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn safe_symlink_inner(root: &Path, rel: &str, target: &str) -> Result<()> {
     #[cfg(test)]
     if FAIL_NEXT_LINK.with(|flag| flag.replace(false)) {
@@ -85,6 +135,10 @@ fn safe_symlink_inner(root: &Path, rel: &str, target: &str) -> Result<()> {
     let rc = unsafe { libc::symlinkat(target.as_ptr(), dir.as_raw_fd(), staging.as_ptr()) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
+    }
+    #[cfg(test)]
+    if super::CRASH_AFTER_STAGING.with(|flag| flag.replace(false)) {
+        bail!("injected crash after staging link creation");
     }
     // Re-checks the destination immediately before the rename.
     // Safety: a zeroed stat is a valid buffer for the call that fills it in.

@@ -4,7 +4,7 @@ use super::is_preserved;
 use super::manifest::SignedFile;
 use crate::db::Db;
 use crate::elf::{elf_info, is_elf, runpath_is_isolated};
-use crate::links::live_path;
+use crate::links::try_live_path;
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ pub(super) fn file_problems(
 ) -> Result<usize> {
     let (rows, mut problems) = collect_problems(db, pkg, signed, preserve)?;
     for (path, sha, link_target, mode) in rows {
-        let live = live_path(target_root, &path);
+        let live = try_live_path(target_root, &path)?;
         let target = PathBuf::from(&link_target);
         if sha.is_empty() {
             problems += link_problems(
@@ -262,7 +262,7 @@ pub(super) fn directory_problems(
     let mut problems = 0usize;
     for directory in manifest.dirs {
         use std::os::unix::fs::PermissionsExt;
-        let live = live_path(target_root, &directory.path);
+        let live = try_live_path(target_root, &directory.path)?;
         match fs::symlink_metadata(&live) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 say!("DIR      {} is a symlink", directory.path);

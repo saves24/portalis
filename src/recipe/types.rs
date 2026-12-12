@@ -25,7 +25,8 @@ pub struct PackageInfo {
     /// A recipe that marks itself held is not removed without `--force`.
     #[serde(default, skip_serializing)]
     pub hold: bool,
-    /// Allow importing a prebuilt package without an upstream signature.
+    /// A prebuilt archive that the user has reviewed. It suppresses the
+    /// unverified-archive warning; it is not a second installation gate.
     #[serde(default, skip_serializing)]
     pub allow_unverified: bool,
     #[serde(default)]

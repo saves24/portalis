@@ -167,7 +167,28 @@ pub(super) fn sandbox_arguments(
 
 /// The work a child does between fork and exec: limits, credentials, Landlock,
 /// and the socket filter for offline steps.
-pub(super) fn sandbox_child_setup(
+/// The work an old alcove launcher's Landlock fallback does in its child.
+/// It deliberately omits build limits and session setup so the fallback keeps
+/// the behaviour of the launcher it replaces.
+pub(crate) fn landlock_child_setup(
+    landlock_fd: Option<i32>,
+    mut socket_filter: Option<Vec<libc::sock_filter>>,
+) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
+    move || {
+        // Safety: called between fork and exec; only the child is touched.
+        unsafe {
+            if let Some(fd) = landlock_fd {
+                crate::landlock::restrict(fd)?;
+            }
+            if let Some(filter) = socket_filter.as_mut() {
+                install_socket_filter(filter)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn sandbox_child_setup(
     credentials: Option<(u32, u32)>,
     landlock_fd: Option<i32>,
     socket_filter: Option<Vec<libc::sock_filter>>,

@@ -362,15 +362,24 @@ pub(super) fn finish_target_validation(
     if resolved == Path::new("/") {
         bail!("link target points at the live root");
     }
+    let relative = resolved.strip_prefix(target_root).unwrap_or(&resolved);
+    let text = format!("/{}", relative.display())
+        .trim_end_matches('/')
+        .to_string();
+    let text = text.as_str();
+    let inside_own_store = store
+        .map(|path| resolved.starts_with(path))
+        .unwrap_or(false);
+    if !inside_own_store
+        && crate::policy::allow_protected_for_prebuilt_active()
+        && crate::policy::prebuilt_forbidden_path(text)
+    {
+        bail!(
+            "link target is reserved for the host or manager: {}",
+            resolved.display()
+        );
+    }
     if !crate::policy::allow_protected_links() {
-        let relative = resolved.strip_prefix(target_root).unwrap_or(&resolved);
-        let text = format!("/{}", relative.display())
-            .trim_end_matches('/')
-            .to_string();
-        let text = text.as_str();
-        let inside_own_store = store
-            .map(|path| resolved.starts_with(path))
-            .unwrap_or(false);
         if !inside_own_store && is_protected_path(text) {
             bail!(
                 "link target points at a protected host path: {}",

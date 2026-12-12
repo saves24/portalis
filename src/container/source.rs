@@ -1,7 +1,6 @@
 //! Assembles a container from a source build's store output.
 
 use anyhow::{bail, Result};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use super::cas::CasStore;
@@ -38,10 +37,12 @@ pub(crate) fn install(
             })
             .collect(),
     };
-    let archive_sha256 = outcome.manifest.source_sha256.clone();
+    let archive_sha256 = if outcome.manifest.archive_sha256.is_empty() {
+        outcome.manifest.source_sha256.clone()
+    } else {
+        outcome.manifest.archive_sha256.clone()
+    };
     let id = layout::container_id(&metadata.name, &metadata.version, &archive_sha256);
-    let entry_path = paths.under_path(Path::new(&format!("/usr/local/bin/{}", metadata.name)));
-    let entry_exists = super::install::read_optional_entry(&entry_path)?.is_some();
     std::fs::create_dir_all(layout::containers(paths))?;
     let staging = tempfile::TempDir::new_in(layout::containers(paths))?;
     let cas = CasStore::new(layout::cas(paths));
@@ -63,44 +64,12 @@ pub(crate) fn install(
     }
     root::assemble(&plan, &cas, &staging.path().join("root"))?;
     let entry = find_entry(&plan);
-    layout::write_manifest_at(
-        &staging.path().join("manifest.json"),
-        &id,
-        archive_sha256,
-        entry.clone(),
-        &plan,
-    )?;
-    std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o755))?;
-    let destination = layout::directory(paths, &id);
-    super::install::ensure_container_destination_absent(&destination)?;
-    std::fs::rename(staging.path(), &destination)?;
-    if let Err(error) = crate::util::sync_dir(&layout::containers(paths)) {
-        return Err(super::install::rollback_published_error(
-            paths,
-            &destination,
-            error.into(),
-        ));
+    let installed =
+        super::install::publish_container(paths, &staging, id, archive_sha256, plan, entry)?;
+    if let Err(error) = super::cas::gc(paths) {
+        crate::util::warn(format_args!("CAS entries were not reclaimed: {error:#}"));
     }
-    if let Some(target) = &entry {
-        let short = layout::short_id(&id);
-        let qualified = layout::qualified_launcher(paths, &plan.metadata.name, short);
-        if let Err(error) = super::install::write_entry_pair(
-            &qualified,
-            &entry_path,
-            &plan.metadata.name,
-            &layout::root(paths, &id),
-            target,
-            &super::policy::Policy::default(),
-            !entry_exists,
-        ) {
-            return Err(super::install::rollback_published_error(
-                paths,
-                &destination,
-                error,
-            ));
-        }
-    }
-    Ok(Installed { id, plan, entry })
+    Ok(installed)
 }
 
 fn add_store_entries(

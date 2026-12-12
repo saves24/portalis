@@ -293,7 +293,10 @@ impl Db {
     }
 
     pub fn commit(&self) -> Result<()> {
-        self.conn.execute_batch("COMMIT")?;
+        if let Err(error) = self.conn.execute_batch("COMMIT") {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            return Err(error).context("committing the transaction");
+        }
         Ok(())
     }
 }

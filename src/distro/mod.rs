@@ -43,6 +43,16 @@ fn copy_regular(source: &Path, destination: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Copies an auxiliary file only when its directory entry exists. A dangling
+/// symlink is a real entry and must be rejected, not treated as absent.
+fn copy_optional_regular(source: &Path, destination: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(source) {
+        Ok(_) => copy_regular(source, destination),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", source.display())),
+    }
+}
+
 /// Copies an archive and, when requested, its detached `.sig` file into a
 /// private directory with fixed names.  The returned copy is the only input
 /// callers should verify, hash, parse or unpack.
@@ -53,15 +63,21 @@ pub(crate) fn copy_package(
 ) -> anyhow::Result<PackageCopy> {
     let directory = tempfile::tempdir().with_context(|| "creating a private package copy")?;
     let copied = directory.path().join(name);
-    copy_regular(archive, &copied)?;
+    // A caller may use a stable symlink such as latest.tar; resolve it once,
+    // then copy the regular target. The sidecars still come from the path the
+    // caller named.
+    let source = std::fs::canonicalize(archive)
+        .with_context(|| format!("resolving {}", archive.display()))?;
+    copy_regular(&source, &copied)?;
+    let mut sidecar = archive.as_os_str().to_os_string();
+    sidecar.push(".sha256");
+    let sidecar = PathBuf::from(sidecar);
+    copy_optional_regular(&sidecar, &directory.path().join(format!("{name}.sha256")))?;
     if copy_signature {
         let mut source = archive.as_os_str().to_os_string();
         source.push(".sig");
         let source = PathBuf::from(source);
-        if source.exists() {
-            let copied_signature = directory.path().join(format!("{name}.sig"));
-            copy_regular(&source, &copied_signature)?;
-        }
+        copy_optional_regular(&source, &directory.path().join(format!("{name}.sig")))?;
     }
     Ok(PackageCopy {
         _directory: directory,
@@ -172,6 +188,31 @@ fn os_release_ids(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_copy_keeps_the_checksum_sidecar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("app.deb");
+        std::fs::write(&archive, b"archive").expect("archive");
+        let pin = "a".repeat(64);
+        std::fs::write(archive.with_extension("deb.sha256"), &pin).expect("sidecar");
+        let copy = copy_package(&archive, "package.deb", false).expect("copy");
+        let sidecar = copy.archive.with_extension("deb.sha256");
+        assert_eq!(
+            std::fs::read_to_string(sidecar).expect("copied sidecar"),
+            pin
+        );
+    }
+
+    #[test]
+    fn a_dangling_sidecar_symlink_is_not_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("app.deb");
+        std::fs::write(&archive, b"archive").expect("archive");
+        std::os::unix::fs::symlink("missing.sha256", archive.with_extension("deb.sha256"))
+            .expect("sidecar symlink");
+        assert!(copy_package(&archive, "package.deb", false).is_err());
+    }
 
     #[test]
     fn reads_id_and_id_like() {

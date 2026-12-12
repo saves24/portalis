@@ -7,7 +7,7 @@ use std::fs;
 fn scratch(tag: &str) -> (std::path::PathBuf, Paths, Db) {
     let root = std::env::temp_dir().join(format!("portalis-verify-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(root.join("var/db/portalis")).unwrap();
+    fs::create_dir_all(root.join("var/portalis/db")).unwrap();
     let paths = Paths::at(root.clone());
     fs::create_dir_all(paths.state_dir()).unwrap();
     let db = Db::open(&paths, Access::Write).unwrap();

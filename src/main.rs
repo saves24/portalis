@@ -17,8 +17,11 @@ mod elf;
 mod error;
 mod host_abi;
 mod install;
+mod integrity;
 mod landlock;
+mod landlock_compat;
 mod links;
+mod migration;
 mod paths;
 mod policy;
 mod proc;
@@ -35,7 +38,9 @@ mod verify;
 
 use crate::cli::{Cli, Commands, PermissionAction};
 use crate::commands::clean_cmd;
-use crate::commands::install::{install_dispatch, remove_dispatch, RemoveOptions};
+use crate::commands::install::{
+    install_dispatch, remove_dispatch, upgrade_dispatch, RemoveOptions,
+};
 use crate::query::{query_cmd, QueryArgs};
 use anyhow::{bail, Result};
 use clap::Parser;
@@ -139,8 +144,11 @@ fn run_query(args: QueryArgs, paths: &Paths, db: &mut db::Db) -> Result<()> {
 
 fn dispatch(command: Commands, paths: &Paths, db: &mut db::Db) -> Result<()> {
     match command {
-        Commands::Install { target, container } => {
-            install_dispatch(target, container, paths, db)?;
+        Commands::Install { targets, container } => {
+            install_dispatch(targets, container, paths, db)?;
+        }
+        Commands::Upgrade { targets, container } => {
+            upgrade_dispatch(targets, container, paths, db)?;
         }
         Commands::Remove {
             name,
@@ -215,6 +223,9 @@ fn dispatch(command: Commands, paths: &Paths, db: &mut db::Db) -> Result<()> {
         }
         Commands::Doctor => {
             crate::commands::doctor(paths)?;
+        }
+        Commands::LandlockExec { .. } => {
+            bail!("the internal Landlock command cannot run through dispatch")
         }
         Commands::Config { .. } => {
             bail!("config commands run before the package database is opened")
@@ -301,7 +312,7 @@ fn dispatch_container_command(command: Option<&Commands>, paths: &Paths) -> Resu
             if !container {
                 bail!("switch requires --container");
             }
-            let _lock = util::lock_state(&paths.state_dir())?;
+            let _lock = util::lock_state(paths)?;
             crate::container::remove::recover_pending(paths)?;
             let selector = crate::container::switch::switch(paths, selector)?;
             say!("container {selector}");
@@ -321,7 +332,7 @@ fn dispatch_container_command(command: Option<&Commands>, paths: &Paths) -> Resu
             let _lock = if read_only {
                 None
             } else {
-                Some(util::lock_state(&paths.state_dir())?)
+                Some(util::lock_state(paths)?)
             };
             if !read_only {
                 crate::container::remove::recover_pending(paths)?;
@@ -343,10 +354,88 @@ fn dispatch_container_command(command: Option<&Commands>, paths: &Paths) -> Resu
             if *logs || *store || *backups {
                 bail!("--container does not combine with --logs, --store or --backups");
             }
-            paths.ensure_layout()?;
-            let _lock = util::lock_state(&paths.state_dir())?;
-            crate::container::remove::recover_pending(paths)?;
+            if *yes {
+                paths.ensure_layout()?;
+                let _lock = util::lock_state(paths)?;
+                crate::container::remove::recover_pending(paths)?;
+            }
             crate::container::clean::clean(paths, *yes)?;
+            Ok(true)
+        }
+        Some(Commands::Install {
+            targets,
+            container: true,
+        }) => {
+            // Source-built containers still need the package database to
+            // resolve dependencies; prebuilt formats do not.
+            if !targets.iter().all(|target| {
+                crate::commands::install::is_container_archive(std::path::Path::new(
+                    target.as_str(),
+                ))
+            }) {
+                return Ok(false);
+            }
+            if crate::cli::install_flags().dry_run {
+                bail!("--dry-run is not supported with --container");
+            }
+            paths.ensure_layout()?;
+            let _lock = util::lock_state(paths)?;
+            crate::container::remove::recover_pending(paths)?;
+            crate::commands::install::install_container_archives(paths, targets.clone())?;
+            Ok(true)
+        }
+        Some(Commands::Upgrade {
+            targets,
+            container: true,
+        }) => {
+            if !targets.iter().all(|target| {
+                crate::commands::install::is_container_archive(std::path::Path::new(
+                    target.as_str(),
+                ))
+            }) {
+                return Ok(false);
+            }
+            if crate::cli::install_flags().dry_run {
+                bail!("--dry-run is not supported with --container");
+            }
+            paths.ensure_layout()?;
+            let _lock = util::lock_state(paths)?;
+            crate::container::remove::recover_pending(paths)?;
+            crate::commands::install::upgrade_container_archives(paths, targets.clone())?;
+            Ok(true)
+        }
+        Some(Commands::Rollback {
+            target,
+            version,
+            container: true,
+        }) => {
+            let Some(version) = version else {
+                bail!("rollback --container needs a version");
+            };
+            paths.ensure_layout()?;
+            let _lock = util::lock_state(paths)?;
+            crate::container::remove::recover_pending(paths)?;
+            let selector = crate::container::switch::rollback_version(paths, target, version)?;
+            say!("switched {selector}");
+            Ok(true)
+        }
+        Some(Commands::Remove {
+            name,
+            purge,
+            pending_only,
+            force,
+            container: true,
+        }) => {
+            let options = RemoveOptions {
+                purge: *purge,
+                pending_only: *pending_only,
+                force: *force,
+                container: true,
+            };
+            paths.ensure_layout()?;
+            let _lock = util::lock_state(paths)?;
+            crate::container::remove::recover_pending(paths)?;
+            crate::commands::install::container_remove(name, &options, paths)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -358,6 +447,15 @@ fn run() -> Result<()> {
     util::set_quiet(cli.quiet);
     util::report_security_overrides();
     json::enable(util::env_flag("PORTALIS_JSON"));
+    if let Some(Commands::LandlockExec {
+        root,
+        package,
+        target,
+        args,
+    }) = &cli.command
+    {
+        return crate::landlock_compat::exec(root, package, target, args);
+    }
     check_listing(&cli)?;
     if util::env_flag("PORTALIS_APPLY_PENDING") && query_requested(&cli) {
         bail!(
@@ -377,12 +475,30 @@ fn run() -> Result<()> {
     let paths = Paths::new();
     paths.validate()?;
     if dispatch_container_command(cli.command.as_ref(), &paths)? {
+        json::done(serde_json::json!({ "kind": "container" }));
         return Ok(());
+    }
+    let dry_run = crate::cli::install_flags().dry_run;
+    let clean_preview = matches!(&cli.command, Some(Commands::Clean { yes: false, .. }));
+    let read_only = query_requested(&cli) || cli.command.is_none() || clean_preview || dry_run;
+    let migration_needed = crate::migration::needs_migration(&paths)?;
+    if migration_needed {
+        if dry_run {
+            bail!("dry-run cannot migrate legacy Portalis data; run a write command first");
+        }
+        if read_only {
+            bail!(
+                "legacy Portalis data must be migrated by a write command first; \
+                 run `moirse install` or `moirse upgrade` before a read-only command"
+            );
+        }
+        if crate::migration::migrate(&paths)?.moved {
+            say!("migrated Portalis data to {}", paths.data_root().display());
+        }
     }
     if matches!(&cli.command, Some(Commands::Doctor)) {
         return crate::commands::doctor(&paths);
     }
-    let clean_preview = matches!(&cli.command, Some(Commands::Clean { yes: false, .. }));
     if cli.discard_recovery && clean_preview {
         bail!("--discard-recovery cannot be combined with a clean preview");
     }
@@ -394,9 +510,10 @@ fn run() -> Result<()> {
             ..
         })
     );
-    let reading = (cli.command.is_none() || clean_preview || list_command || which_command)
-        && !util::env_flag("PORTALIS_APPLY_PENDING")
-        && !cli.discard_recovery;
+    let reading =
+        (dry_run || cli.command.is_none() || clean_preview || list_command || which_command)
+            && !util::env_flag("PORTALIS_APPLY_PENDING")
+            && !cli.discard_recovery;
     if reading && !paths.db_file().exists() {
         if clean_preview {
             say!("nothing  to clean");
@@ -407,6 +524,16 @@ fn run() -> Result<()> {
         }
         if let Some(name) = cli.logs.as_deref() {
             return query::print_logs(&paths, name, cli.tail);
+        }
+        if cli.verify {
+            // Container manifests are independent of the host package
+            // database. A container-only root still has files worth checking.
+            let problems = crate::container::verify::verify(&paths)?;
+            if problems != 0 {
+                anyhow::bail!("{problems} problems found");
+            }
+            say!("verified 0 packages: clean");
+            return Ok(());
         }
         let plain_list =
             cli.show.is_none() && cli.file.is_none() && !cli.history && !cli.orphans && !cli.verify;
@@ -425,7 +552,7 @@ fn run() -> Result<()> {
     let _lock = if reading {
         None
     } else {
-        Some(util::lock_state(&paths.state_dir())?)
+        Some(util::lock_state(&paths)?)
     };
     if !reading {
         crate::container::remove::recover_pending(&paths)?;
@@ -484,7 +611,7 @@ mod target_tests {
     fn orphans_are_reported_by_category() {
         let root = std::env::temp_dir().join(format!("portalis-orphans-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("var/db/portalis")).unwrap();
+        std::fs::create_dir_all(root.join("var/portalis/db")).unwrap();
         let paths = Paths::at(root.clone());
         let db = db::Db::open(&paths, db::Access::Write).unwrap();
 
@@ -546,7 +673,7 @@ mod target_tests {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::at(root.path());
         std::fs::create_dir_all(paths.state_dir().join("build-AB12CD")).unwrap();
-        std::fs::create_dir_all(paths.state_dir().join("backup")).unwrap();
+        std::fs::create_dir_all(paths.backup_root()).unwrap();
         std::fs::write(paths.state_dir().join("build-not-a-dir"), b"x").unwrap();
 
         let stale = crate::commands::stale_build_dirs(&paths).unwrap();

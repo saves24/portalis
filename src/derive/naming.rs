@@ -86,8 +86,19 @@ pub(crate) fn split_name(stem: &str) -> Option<(String, String)> {
     Some((name, version))
 }
 
+/// A source archive downloaded from a branch often has no version component:
+/// `thing-main.tar.gz` or `thing.tar.gz`. Keep the repository name and use the
+/// documented `0` placeholder until a recipe or release supplies the version.
+pub(crate) fn source_name(stem: &str) -> Option<String> {
+    let name = ["-main", "-master", "-develop", "-trunk", "-HEAD"]
+        .iter()
+        .find_map(|suffix| stem.strip_suffix(suffix))
+        .unwrap_or(stem);
+    plain(name).then(|| name.to_string())
+}
+
 /// dpkg names a package `name_version_arch`, with the architecture optional.
-pub(super) fn split_deb_name(stem: &str) -> Option<(String, String)> {
+pub(crate) fn split_deb_name(stem: &str) -> Option<(String, String)> {
     let mut parts = stem.split('_').filter(|part| !part.is_empty());
     let name = parts.next()?;
     let version = parts.next()?;

@@ -74,9 +74,6 @@ pub(crate) fn store_in_use_in(proc_root: &Path, store: &Path) -> Result<bool> {
     Ok(!processes_using_in(proc_root, store)?.is_empty())
 }
 
-/// The same scan over a given proc filesystem. A pid that cannot be inspected
-/// for a reason other than having exited makes this an error: "cannot tell" has
-/// to reach the caller as "in use".
 /// Looks through one process for a path under `needle`; the second value says
 /// a source could not be read.
 fn process_uses(proc_dir: &Path, needle: &str) -> (bool, bool) {
@@ -142,6 +139,9 @@ fn process_uses(proc_dir: &Path, needle: &str) -> (bool, bool) {
     (hit, unreadable)
 }
 
+/// The same scan over a given proc filesystem. A pid that cannot be inspected
+/// for a reason other than having exited makes this an error: "cannot tell" has
+/// to reach the caller as "in use".
 fn processes_using_in(proc_root: &Path, store: &Path) -> Result<Vec<(u32, String)>> {
     let store = store.canonicalize().unwrap_or_else(|_| store.to_path_buf());
     let needle = clean(&store.to_string_lossy());

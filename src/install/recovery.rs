@@ -21,13 +21,167 @@ pub(crate) fn recover_before_write(paths: &Paths, db: &Db, discard: bool) -> Res
     clear_stale_build_dirs(paths);
     let restored = super::journal::replay(paths, &paths.target_root(), Some(db))
         .map_err(|error| blocked("activation", error))?;
-    if restored > 0 {
-        say!("recovered {restored} path(s) from an activation that did not finish");
-    }
     clear_activation_marker(paths)?;
     super::operations::recover_operations(db, paths)
         .map_err(|error| blocked("operation", error))?;
+    recover_integrity_records(db).map_err(|error| blocked("integrity record", error))?;
+    db.clear_protected_scopes()
+        .map_err(|error| blocked("protected scope cleanup", error))?;
+    if restored > 0 {
+        say!("recovered {restored} path(s) from an activation that did not finish");
+    }
     Ok(restored)
+}
+
+/// Restores only the database copies of a manifest or file ledger when a
+/// retained generation still carries the same package and the same digest.
+/// Current store contents are deliberately not used as a replacement baseline:
+/// a changed file must not become its own new trust record.
+fn recover_integrity_records(db: &Db) -> Result<usize> {
+    let packages = db.packages()?;
+    if packages.is_empty() {
+        return Ok(0);
+    }
+    let generations: Vec<i64> = db.generations()?.into_iter().map(|(id, _, _)| id).collect();
+    let mut restored = 0usize;
+    db.begin()?;
+    let result = (|| -> Result<usize> {
+        for pkg in &packages {
+            let manifest = db.manifest_of(&pkg.name)?;
+            let files = db.files_of(&pkg.name)?;
+            if manifest.is_some() && !files.is_empty() {
+                continue;
+            }
+            let manifest_missing = manifest.is_none();
+            let selected = match manifest.as_deref() {
+                Some(canonical) => {
+                    let Some(manifest) = parse_recoverable_manifest(pkg, canonical) else {
+                        crate::util::warn(format_args!(
+                            "the recorded manifest for {} is not usable; its file ledger was not reconstructed",
+                            pkg.name
+                        ));
+                        continue;
+                    };
+                    Some((manifest, canonical.to_string()))
+                }
+                None => generation_manifest(db, pkg, &generations)?,
+            };
+            let Some((manifest, canonical)) = selected else {
+                crate::util::warn(format_args!(
+                    "no trusted generation carries an integrity record for {} {}; \
+                     its integrity state is unknown, but the installed files remain usable",
+                    pkg.name, pkg.version
+                ));
+                continue;
+            };
+            let digest = crate::util::sha256_bytes(canonical.as_bytes());
+            if !pkg.manifest_digest.is_empty() && digest != pkg.manifest_digest {
+                crate::util::warn(format_args!(
+                    "the recovered manifest for {} hashes to {digest}, not {}; it was not used",
+                    pkg.name, pkg.manifest_digest
+                ));
+                continue;
+            }
+            if manifest_missing && db.insert_recovered_manifest(&pkg.name, &canonical)? > 0 {
+                crate::util::warn(format_args!(
+                    "recovered the integrity manifest for {} {} from a retained generation",
+                    pkg.name, pkg.version
+                ));
+                restored += 1;
+            }
+            if pkg.manifest_digest.is_empty()
+                && db.set_recovered_manifest_digest(&pkg.name, &digest)? > 0
+            {
+                restored += 1;
+            }
+            if files.is_empty() {
+                for file in &manifest.files {
+                    let target = match file.link.as_deref() {
+                        Some(link) => link.to_string(),
+                        None => {
+                            pkg.store_path.trim_end_matches('/').to_string()
+                                + "/"
+                                + file.path.trim_start_matches('/')
+                        }
+                    };
+                    db.insert_file(&pkg.name, file, &target)?;
+                    restored += 1;
+                }
+                if !manifest.files.is_empty() {
+                    crate::util::warn(format_args!(
+                        "recovered the file ledger for {} {} from a retained manifest",
+                        pkg.name, pkg.version
+                    ));
+                }
+            }
+        }
+        Ok(restored)
+    })();
+    match result {
+        Ok(restored) => {
+            db.commit()?;
+            Ok(restored)
+        }
+        Err(error) => {
+            db.abort();
+            Err(error)
+        }
+    }
+}
+
+fn parse_recoverable_manifest(
+    pkg: &crate::db::PackageRow,
+    canonical: &str,
+) -> Option<crate::recipe::BuildManifest> {
+    let manifest = serde_json::from_str::<crate::recipe::BuildManifest>(canonical).ok()?;
+    if manifest.name != pkg.name
+        || manifest.version != pkg.version
+        || manifest.recipe_sha256 != pkg.recipe_sha256
+    {
+        return None;
+    }
+    Some(manifest)
+}
+
+fn generation_manifest(
+    db: &Db,
+    pkg: &crate::db::PackageRow,
+    generations: &[i64],
+) -> Result<Option<(crate::recipe::BuildManifest, String)>> {
+    for id in generations.iter().rev() {
+        let state = match db.state_of(*id) {
+            Ok(Some(state)) => state,
+            Ok(None) => continue,
+            Err(error) => {
+                crate::util::warn(format_args!(
+                    "retained generation {id} could not be read for integrity recovery: {error:#}"
+                ));
+                continue;
+            }
+        };
+        let Some(previous) = state.packages.iter().find(|row| row.name == pkg.name) else {
+            continue;
+        };
+        if previous.version != pkg.version
+            || previous.store_path != pkg.store_path
+            || previous.recipe_sha256 != pkg.recipe_sha256
+        {
+            continue;
+        }
+        let Some((_, canonical)) = state.manifests.iter().find(|(name, _)| name == &pkg.name)
+        else {
+            continue;
+        };
+        let Some(manifest) = parse_recoverable_manifest(pkg, canonical) else {
+            continue;
+        };
+        let digest = crate::util::sha256_bytes(canonical.as_bytes());
+        if !pkg.manifest_digest.is_empty() && digest != pkg.manifest_digest {
+            continue;
+        }
+        return Ok(Some((manifest, canonical.clone())));
+    }
+    Ok(None)
 }
 
 fn blocked(stage: &str, error: anyhow::Error) -> anyhow::Error {
@@ -42,7 +196,7 @@ fn blocked(stage: &str, error: anyhow::Error) -> anyhow::Error {
 
 /// Removes the marker once the activation record has been replayed.
 fn clear_activation_marker(paths: &Paths) -> Result<()> {
-    let marker = paths.state_dir().join(crate::paths::ACTIVATING_MARKER);
+    let marker = paths.activation_marker();
     match fs::remove_file(&marker) {
         Ok(()) => {
             if let Some(parent) = marker.parent() {
@@ -113,10 +267,10 @@ fn kill_builders_in(workspaces: &[PathBuf]) {
 /// Drops the activation and operation records a write command refuses to run past.
 pub(crate) fn discard_recovery(paths: &Paths) -> Result<usize> {
     let mut dropped = 0usize;
-    let dir = paths.state_dir();
-    if let Ok(entries) = fs::read_dir(&dir) {
+    let journals = paths.journals_dir();
+    if let Ok(entries) = fs::read_dir(&journals) {
         for entry in entries {
-            let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+            let entry = entry.with_context(|| format!("reading {}", journals.display()))?;
             let name = entry.file_name().to_string_lossy().to_string();
             let journal = (name.starts_with(PREFIX) || name.starts_with(OPERATION_PREFIX))
                 && name.ends_with(".jsonl")
@@ -130,11 +284,12 @@ pub(crate) fn discard_recovery(paths: &Paths) -> Result<usize> {
             }
         }
     }
+    let state = paths.state_dir();
     for name in [
         crate::paths::OPERATION_MARKER,
         crate::paths::ACTIVATING_MARKER,
     ] {
-        let marker = dir.join(name);
+        let marker = state.join(name);
         if fs::remove_file(&marker).is_ok() {
             say!("dropped  {}", marker.display());
             dropped += 1;

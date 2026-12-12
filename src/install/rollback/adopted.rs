@@ -36,9 +36,7 @@ struct AdoptedRecovery {
 }
 
 pub(super) fn recovery_path(paths: &Paths, id: i64) -> PathBuf {
-    paths
-        .state_dir()
-        .join(format!("{ROLLBACK_PREFIX}{id}.json"))
+    paths.rollback_journal(id)
 }
 
 pub(super) fn recovery_signature(state: &crate::db::State) -> Result<String> {
@@ -97,7 +95,7 @@ fn restore_entry(db: &Db, target_root: &Path, pkg: &str, path: &str, backup: &Pa
 
 /// Completes an adopted-file restore that a rollback could not finish.
 pub(crate) fn recover_adopted(db: &Db, paths: &Paths) -> Result<()> {
-    let entries = match fs::read_dir(paths.state_dir()) {
+    let entries = match fs::read_dir(paths.journals_dir()) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),

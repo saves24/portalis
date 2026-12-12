@@ -110,3 +110,74 @@ fn finishes_cleanup_for_a_committed_removal() {
     assert!(!layout::directory(&paths, &id).exists());
     assert!(!transaction.exists());
 }
+
+#[test]
+fn recovery_removes_crash_temporaries_and_keeps_finished_entries() {
+    let work = tempfile::tempdir().unwrap();
+    let paths = Paths::at(work.path());
+    paths.ensure_layout().unwrap();
+    let containers = layout::containers(&paths);
+    fs::create_dir_all(&containers).unwrap();
+
+    let staging = containers.join(".tmpstale");
+    fs::create_dir_all(staging.join("root")).unwrap();
+    fs::write(staging.join("root").join("payload"), b"partial").unwrap();
+
+    let archive_sha = "0".repeat(64);
+    let id = layout::container_id("app", "1", &archive_sha);
+    let directory = layout::directory(&paths, &id);
+    fs::create_dir_all(&directory).unwrap();
+    let plan = ContainerPlan {
+        metadata: PackageMetadata {
+            name: "app".into(),
+            version: "1".into(),
+            depends: Vec::new(),
+        },
+        packages: Vec::new(),
+        entries: Vec::new(),
+        missing: Vec::new(),
+    };
+    layout::write_manifest_at(
+        &layout::manifest(&paths, &id),
+        &id,
+        archive_sha,
+        None,
+        &plan,
+    )
+    .unwrap();
+    let manifest_temporary = directory.join(format!("manifest.json.{}.tmp", std::process::id()));
+    fs::write(&manifest_temporary, b"partial").unwrap();
+
+    let cas = layout::cas(&paths);
+    fs::create_dir_all(&cas).unwrap();
+    let cas_temporary = cas.join(format!(".{}.0.tmp", std::process::id()));
+    let cas_entry = cas.join("deadbeef");
+    fs::write(&cas_temporary, b"partial").unwrap();
+    fs::write(&cas_entry, b"complete").unwrap();
+
+    let launcher = layout::bare_launcher(&paths, "app");
+    fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    let launcher_temporary = launcher.with_extension("4242.tmp");
+    let launcher_kept = launcher.with_extension("keep.tmp");
+    fs::write(&launcher_temporary, b"partial").unwrap();
+    fs::write(&launcher_kept, b"not ours").unwrap();
+
+    recover_pending(&paths).unwrap();
+
+    assert!(!staging.exists(), "stale staging directory survived");
+    assert!(
+        !manifest_temporary.exists(),
+        "stale manifest temporary survived"
+    );
+    assert!(!cas_temporary.exists(), "stale CAS temporary survived");
+    assert!(
+        !launcher_temporary.exists(),
+        "stale launcher temporary survived"
+    );
+    assert!(cas_entry.is_file(), "a finished CAS entry was removed");
+    assert!(
+        launcher_kept.is_file(),
+        "an unrelated launcher file was removed"
+    );
+    assert!(layout::read_manifest(&paths, &id).is_ok());
+}

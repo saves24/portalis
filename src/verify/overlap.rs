@@ -6,7 +6,7 @@ use crate::elf::{
     elf_interpreter, elf_needed, file_provides_soname, is_elf, is_vdso, ldconfig_libraries,
     store_path_for,
 };
-use crate::links::live_path;
+use crate::links::try_live_path;
 use crate::paths::Paths;
 use crate::recipe::Recipe;
 use anyhow::{Context, Result};
@@ -124,7 +124,7 @@ fn overlap_scan(
         if is_preserved(&recipe.files.preserve, &file.path) {
             continue;
         }
-        let live = live_path(target_root, &file.path);
+        let live = try_live_path(target_root, &file.path)?;
         match fs::symlink_metadata(&live) {
             Err(_) => found.fresh += 1,
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -184,7 +184,10 @@ fn orphan_candidates(
     let mut stems: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for file in &outcome.manifest.files {
         if let Some(parent) = std::path::Path::new(&file.path).parent() {
-            dirs.insert(live_path(target_root, &parent.to_string_lossy()));
+            dirs.insert(try_live_path(
+                target_root,
+                parent.to_str().context("manifest path is not UTF-8")?,
+            )?);
         }
         let base = std::path::Path::new(&file.path)
             .file_name()
@@ -201,13 +204,14 @@ fn orphan_candidates(
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                let name = entry.file_name().to_string_lossy().to_string();
-                let live_rel = format!(
-                    "/{}",
-                    path.strip_prefix(target_root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                );
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let Some(relative) = path.strip_prefix(target_root).ok().and_then(|p| p.to_str())
+                else {
+                    continue;
+                };
+                let live_rel = format!("/{relative}");
                 if manifest_paths.contains(&live_rel) {
                     continue;
                 }
@@ -251,7 +255,7 @@ pub(crate) fn overlap_report(
 /// and records whose owner is gone.
 pub(super) fn leftover_problems(db: &Db, paths: &Paths) -> Result<Vec<String>> {
     let mut found = Vec::new();
-    let marker = paths.state_dir().join(crate::paths::ACTIVATING_MARKER);
+    let marker = paths.activation_marker();
     match fs::read_to_string(&marker) {
         Ok(staged) => found.push(format!(
             "INCOMPLETE {} never finished activating; reinstall it",

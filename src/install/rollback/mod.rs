@@ -142,6 +142,15 @@ pub fn rollback(id: i64, db: &mut Db, paths: &Paths) -> Result<()> {
         &format!("rollback to generation {id}"),
         &stores,
     )?);
+    if state
+        .files
+        .iter()
+        .any(|file| crate::policy::is_protected_path(&file.path))
+    {
+        if let Some(journal) = record.as_mut() {
+            journal.allow_protected()?;
+        }
+    }
     let target_digest = crate::util::sha256_bytes(&serde_json::to_vec(&state)?);
     if let Some(journal) = record.as_mut() {
         journal.target(&target_digest)?;
@@ -246,6 +255,10 @@ fn reapply_links(
     current: &[crate::db::FileRow],
     record: &mut Option<super::operations::OperationJournal>,
 ) -> Result<(usize, usize)> {
+    let current_targets: std::collections::BTreeMap<&str, &str> = current
+        .iter()
+        .map(|file| (file.path.as_str(), file.link_target.as_str()))
+        .collect();
     let mut unlinked: Vec<(String, String)> = Vec::new();
     for file in current {
         if desired.contains_key(&file.path) {
@@ -254,13 +267,19 @@ fn reapply_links(
         let live = live_path(target_root, &file.path);
         if let Ok(meta) = fs::symlink_metadata(&live) {
             if meta.file_type().is_symlink() {
+                let current_target = fs::read_link(&live)
+                    .map(|target| target.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if current_target.as_str() != file.link_target.as_str() {
+                    say!("skip     {} (user owned symlink)", file.path);
+                    continue;
+                }
                 if let Some(journal) = record.as_mut() {
-                    let target = fs::read_link(&live)
-                        .map(|t| t.to_string_lossy().to_string())
-                        .unwrap_or_else(|_| file.link_target.clone());
                     journal.record(&super::journal::Entry {
                         path: file.path.clone(),
-                        previous: super::journal::Previous::Symlink { target },
+                        previous: super::journal::Previous::Symlink {
+                            target: current_target,
+                        },
                     })?;
                 }
                 crate::links::remove_in_live(target_root, &file.path)?;
@@ -276,6 +295,15 @@ fn reapply_links(
             if !meta.file_type().is_symlink() {
                 say!("skip     {path} (user owned file)");
                 continue;
+            }
+            let current_target = fs::read_link(&live)
+                .map(|target| target.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if let Some(expected) = current_targets.get(path.as_str()) {
+                if current_target.as_str() != *expected {
+                    say!("skip     {path} (user owned symlink)");
+                    continue;
+                }
             }
         }
         if let Some(journal) = record.as_mut() {

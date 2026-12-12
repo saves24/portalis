@@ -164,6 +164,15 @@ fn validate_link(path: &str, target: &str, target_root: &Path, store_path: &Path
     if target == "/" {
         bail!("manifest link points at the live root: {path}");
     }
+    let inside_own_store = Path::new(&target).starts_with(store_path);
+    if allow_protected_for_prebuilt_active()
+        && !inside_own_store
+        && prebuilt_forbidden_path(&target)
+    {
+        bail!(
+            "manifest link points at a path reserved for the host or manager: {path} -> {target}"
+        );
+    }
     if !allow_protected_links()
         && is_protected_path(&target)
         && !store_path

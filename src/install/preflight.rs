@@ -89,6 +89,7 @@ fn check_live_conflicts(
     opts: &InstallOptions,
     target_root: &Path,
 ) -> Result<()> {
+    let persisted_scope = db.protected_scope(&recipe.package.name)?;
     for file in &outcome.manifest.files {
         if is_preserved(&recipe.files.preserve, &file.path) {
             continue;
@@ -100,15 +101,17 @@ fn check_live_conflicts(
             .with_context(|| format!("resolving {}", target_root.display()))?;
         let relative = resolved.strip_prefix(&root_canonical).unwrap_or(&resolved);
         let protected = format!("/{}", relative.display()).replace("//", "/");
-        if !crate::policy::allow_protected_paths() && crate::policy::is_protected_path(&protected) {
+        if !crate::policy::allow_protected_paths()
+            && !persisted_scope
+            && crate::policy::is_protected_path(&protected)
+        {
             bail!(
                 "refusing to install {}: it resolves to protected path {}",
                 file.path,
                 resolved.display()
             );
         }
-        if crate::policy::allow_protected_for_prebuilt_active()
-            && !crate::util::root_env_flag("PORTALIS_ALLOW_PROTECTED_PATHS")
+        if (crate::policy::allow_protected_for_prebuilt_active() || persisted_scope)
             && crate::policy::prebuilt_forbidden_path(&protected)
         {
             bail!(

@@ -57,7 +57,7 @@ pub(crate) fn report_reclaimable_stores(paths: &Paths, db: &db::Db) {
     };
     if unreadable > 0 {
         say!(
-            "note     {unreadable} generation manifest(s) could not be read; store reclamation stays off"
+            "note     {unreadable} reference source(s) could not be read; store reclamation stays off"
         );
         return;
     }

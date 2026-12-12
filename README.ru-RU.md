@@ -22,19 +22,19 @@ Portalis не скачивает пакеты и не устанавливает
 Запустите официальный установщик от имени root:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh
 ```
 
 Явная установка последней версии:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh -s -- latest
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh -s -- latest
 ```
 
 Для установки конкретной версии передайте её номер:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh -s -- <version>
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh -s -- <version>
 ```
 
 Проверьте установленную версию:
@@ -49,9 +49,17 @@ moirse --version
 
 ```sh
 sudo moirse install ./app-1.0.tar.gz
+sudo moirse upgrade ./app-2.0.tar.gz
 ```
 
-Для архива исходников нужен подходящий recipe. Если recipe не найден, Portalis создаёт базовый recipe и останавливает установку, чтобы его можно было проверить и повторить установку. Для готового архива также нужен recipe, явно разрешающий установку.
+Обе команды принимают несколько архивов за один вызов, например
+`moirse upgrade ./app-2.0.tar.gz ./tool-3.0.deb`. Проверка независимых архивов
+может выполняться параллельно; транзакции, изменяющие состояние установки,
+по-прежнему проходят через существующую блокировку и базу данных.
+
+Архивы исходников поддерживают автоматическое создание базового Recipe и SHA-256 pin. Если Recipe уже существует, установка использует его конфигурацию; при несовпадении хеша установка отклоняется.
+
+Portalis поддерживает готовые архивы. Для строгой проверки подписи издателя включите `security.require_signature = true`. По умолчанию для готовых архивов без проверенной подписи издателя выводится явное предупреждение.
 
 Список установленных пакетов:
 
@@ -77,7 +85,7 @@ moirse --help
 - Официальный установщик проверяет подпись и контрольную сумму релиза.
 - Portalis устанавливает только предоставленные вами архивы и не скачивает пакеты или зависимости.
 - Файлы, используемые работающими процессами, могут быть заменены только при завершении работы системы.
-- Непроверенные готовые архивы отклоняются, если локальный recipe явно их не разрешает.
+- Для строгой проверки подписи издателя включите `security.require_signature = true`. По умолчанию для готовых архивов без проверенной подписи издателя выводится явное предупреждение.
 
 ## Лицензия
 

@@ -35,6 +35,7 @@ pub(crate) struct BinaryJob<'a> {
     pub(crate) source_sha: &'a str,
     pub(crate) recipe_sha: &'a str,
     pub(crate) source_path: &'a Path,
+    pub(crate) archive_sha256: &'a str,
     pub(crate) paths: &'a Paths,
     pub(crate) log_path: &'a Path,
     pub(crate) work: &'a Path,

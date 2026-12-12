@@ -8,18 +8,44 @@ mod sandbox;
 
 pub(crate) use run::BUILD_PATH;
 pub use run::{capture_unprivileged, run_logged_as, run_unprivileged};
+pub(crate) use sandbox::{landlock_child_setup, socket_filter};
 
 /// Resolves a host helper from a system directory with root ownership.
+///
+/// A package can create root-owned symlinks in these directories, so the final
+/// entry must itself be a regular file. The resolved path must also stay out of
+/// Portalis-managed storage.
 pub(crate) fn trusted_program(name: &str) -> Option<std::path::PathBuf> {
+    let directories = [
+        std::path::Path::new("/usr/bin"),
+        std::path::Path::new("/bin"),
+        std::path::Path::new("/usr/sbin"),
+        std::path::Path::new("/sbin"),
+    ];
+    trusted_program_in(&directories, name)
+}
+
+fn trusted_program_in(directories: &[&std::path::Path], name: &str) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::MetadataExt;
-    for directory in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
-        let path = std::path::Path::new(directory).join(name);
-        let Ok(meta) = std::fs::metadata(&path) else {
+    if name.is_empty() || name.contains('/') || name.contains('\0') {
+        return None;
+    }
+    for directory in directories {
+        let path = directory.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0 {
-            return Some(path);
+        if !meta.file_type().is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            continue;
         }
+        let Ok(canonical) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        let text = canonical.to_string_lossy();
+        if text.starts_with("/usr/portalis/") || text.starts_with("/var/portalis/") {
+            continue;
+        }
+        return Some(path);
     }
     None
 }
@@ -179,6 +205,20 @@ mod tree_tests {
 mod tests {
     use super::run::capture_unprivileged;
     use super::sandbox::prepare_workspace_dir;
+    use super::trusted_program_in;
+
+    #[test]
+    fn a_package_symlink_is_not_a_trusted_program() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let link = dir.path().join("true");
+        symlink("/usr/bin/true", &link).expect("symlink");
+        assert!(
+            trusted_program_in(&[dir.path()], "true").is_none(),
+            "a symlink shim was accepted as a trusted helper"
+        );
+    }
 
     #[test]
     fn a_workspace_link_is_refused_before_permissions_change() {

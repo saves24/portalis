@@ -14,7 +14,7 @@ use super::hooks::run_hooks;
 use super::operations::OperationJournal;
 use super::{prune_after_write, ActivationMarker, Previous};
 
-mod files;
+pub(crate) mod files;
 mod links;
 
 #[cfg(test)]
@@ -116,6 +116,7 @@ fn activation_plan(
 ) -> Vec<super::journal::Entry> {
     entries
         .iter()
+        .filter(|entry| entry.kind != crate::install::KIND_CONFIG)
         .map(|entry| {
             let path = entry.path.clone();
             let live = live_path(target_root, &path);
@@ -173,6 +174,7 @@ fn settle_after_commit(
     target_root: &Path,
     shipped: &std::collections::BTreeSet<String>,
 ) -> usize {
+    const FAILED: usize = usize::MAX;
     let label = format!("activation of {} {}", pkg.name, pkg.version);
     let mut record =
         match OperationJournal::begin(paths, &label, std::slice::from_ref(&pkg.store_path)) {
@@ -181,13 +183,34 @@ fn settle_after_commit(
                 crate::util::warn(format_args!(
                     "the activation journal did not start: {error:#}"
                 ));
-                return 0;
+                return FAILED;
             }
         };
     if let Err(error) = db.begin() {
         record.keep();
         crate::util::warn(format_args!("the removal phase did not start: {error:#}"));
-        return 0;
+        return FAILED;
+    }
+    let protected_scope = match db.protected_scope(&pkg.name) {
+        Ok(value) => value,
+        Err(error) => {
+            db.abort();
+            record.keep();
+            crate::util::warn(format_args!(
+                "the protected-path scope could not be read: {error:#}"
+            ));
+            return FAILED;
+        }
+    };
+    if crate::policy::allow_protected_for_prebuilt_active() || protected_scope {
+        if let Err(error) = record.allow_protected() {
+            db.abort();
+            record.keep();
+            crate::util::warn(format_args!(
+                "the removal record was not marked as protected: {error:#}"
+            ));
+            return FAILED;
+        }
     }
     let dropped = match drop_unshipped_files(db, target_root, &pkg.name, shipped, &mut record) {
         Ok(dropped) => {
@@ -199,7 +222,7 @@ fn settle_after_commit(
                     crate::util::warn(format_args!(
                         "the removal record was not stamped: {error:#}"
                     ));
-                    return 0;
+                    return FAILED;
                 }
             };
             if let Err(error) = record.target(&digest) {
@@ -208,20 +231,20 @@ fn settle_after_commit(
                 crate::util::warn(format_args!(
                     "the removal record was not stamped: {error:#}"
                 ));
-                return 0;
+                return FAILED;
             }
             if let Err(error) = db.commit() {
                 record.keep();
                 crate::util::warn(format_args!(
                     "files this version no longer ships were not removed: {error:#}"
                 ));
-                return 0;
+                return FAILED;
             }
             if let Err(error) = record.commit() {
                 crate::util::warn(format_args!(
                     "the removal record was not marked as committed: {error:#}"
                 ));
-                return dropped;
+                return FAILED;
             }
             dropped
         }
@@ -231,7 +254,7 @@ fn settle_after_commit(
             crate::util::warn(format_args!(
                 "files this version no longer ships were not removed: {error:#}"
             ));
-            0
+            return FAILED;
         }
     };
     if let Err(error) = db.snapshot(&format!("activate {} {}", pkg.name, pkg.version)) {
@@ -273,16 +296,32 @@ fn activate_one(
         entries.iter().map(|entry| entry.path.clone()).collect();
     // The plan is on disk before the first move; the header names the store this
     // activation installs.
-    let mut journal = super::journal::Journal::begin(
+    let mut journal = match super::journal::Journal::begin(
         paths,
         &pkg.name,
         &pkg.version,
         &pkg.store_path,
         Some(&*db),
-    )?;
+    ) {
+        Ok(journal) => journal,
+        Err(error) => {
+            // The marker is the crash record; keep it if a journal may exist.
+            marker.keep();
+            return Err(error);
+        }
+    };
     let plan = activation_plan(paths, target_root, &entries);
-    journal.write_plan(&plan)?;
-    db.begin()?;
+    if crate::policy::allow_protected_for_prebuilt_active() || db.protected_scope(&pkg.name)? {
+        journal.allow_protected()?;
+    }
+    if let Err(error) = journal.write_plan(&plan) {
+        marker.keep();
+        return Err(error);
+    }
+    if let Err(error) = db.begin() {
+        marker.keep();
+        return Err(error);
+    }
     let created_dirs = match apply_directories(db, pkg, target_root) {
         Ok(created) => created,
         Err(error) => {
@@ -326,6 +365,21 @@ fn activate_one(
         return Ok(false);
     }
     let dropped = match settle_activation(db, paths, pkg, target_root, &mut journal, &shipped) {
+        Ok(dropped) if dropped == usize::MAX => {
+            if let Err(error) = db.set_protected_scope(&pkg.name, false) {
+                crate::util::warn(format_args!(
+                    "the protected-path scope for {} was not cleared: {error:#}",
+                    pkg.name
+                ));
+            }
+            marker.finish();
+            journal.finish();
+            return Err(anyhow::anyhow!(
+                "{} {} is active, but post-activation cleanup failed; the next write command will retry cleanup",
+                pkg.name,
+                pkg.version
+            ));
+        }
         Ok(dropped) => dropped,
         Err(error) => {
             // the tree already carries the new links: put back what this attempt
@@ -344,6 +398,12 @@ fn activate_one(
     };
     if dropped > 0 {
         say!("removed  {} files this version no longer ships", dropped);
+    }
+    if let Err(error) = db.set_protected_scope(&pkg.name, false) {
+        crate::util::warn(format_args!(
+            "the protected-path scope for {} was not cleared: {error:#}",
+            pkg.name
+        ));
     }
     marker.finish();
     journal.finish();

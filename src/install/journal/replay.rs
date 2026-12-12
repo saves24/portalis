@@ -1,10 +1,12 @@
 //! Replaying and undoing activation and operation records.
 use super::{
-    drop_journal, Entry, Previous, COMMIT, JOURNAL, OPERATION, PREFIX, START, STORE, TARGET,
+    drop_journal, Entry, Previous, ALLOW_PROTECTED, COMMIT, JOURNAL, OPERATION, PREFIX, START,
+    STORE, TARGET,
 };
-use crate::links::{live_path, remove_in_live};
+use crate::links::{live_path, remove_in_live, try_live_path};
 use crate::paths::Paths;
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -13,9 +15,10 @@ use std::path::Path;
 pub(crate) fn replay_record(
     path: &Path,
     target_root: &Path,
+    backup_root: &Path,
     db: Option<&crate::db::Db>,
 ) -> Result<usize> {
-    replay_file(path, target_root, db, true)
+    replay_file(path, target_root, backup_root, db, true)
 }
 
 /// Undoes every activation a crash left half-applied, and answers how many
@@ -25,7 +28,8 @@ pub(crate) fn replay(
     target_root: &Path,
     db: Option<&crate::db::Db>,
 ) -> Result<usize> {
-    let dir = paths.state_dir();
+    let dir = paths.journals_dir();
+    let backup_root = paths.backup_root();
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -40,7 +44,7 @@ pub(crate) fn replay(
         if !name.starts_with(PREFIX) || !name.ends_with(".jsonl") {
             continue;
         }
-        restored += replay_file(&entry.path(), target_root, db, false)?;
+        restored += replay_file(&entry.path(), target_root, &backup_root, db, false)?;
     }
     Ok(restored)
 }
@@ -58,10 +62,36 @@ fn checked_journal(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Removes staging links a crash left in the live directories named by a
+/// journal. The journal plan is written before any link is created, so every
+/// interrupted activation has the directories recorded here.
+fn clean_stale_staging_links(text: &str, target_root: &Path) -> Result<()> {
+    let mut dirs = HashSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Ok(plan) = serde_json::from_str::<Entry>(line) else {
+            continue;
+        };
+        let live = live_path(target_root, &plan.path);
+        if let Some(parent) = live.parent() {
+            dirs.insert(parent.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        crate::links::remove_stale_staging_links(&dir)
+            .with_context(|| format!("cleaning stale staging links in {}", dir.display()))?;
+    }
+    Ok(())
+}
+
 /// Undoes one journal, and answers how many paths it put back.
 pub(super) fn replay_file(
     journal: &Path,
     target_root: &Path,
+    backup_root: &Path,
     db: Option<&crate::db::Db>,
     reverse: bool,
 ) -> Result<usize> {
@@ -70,6 +100,9 @@ pub(super) fn replay_file(
     {
         let text = fs::read_to_string(journal)
             .with_context(|| format!("reading {}", journal.display()))?;
+        let allow_protected = text.lines().any(|line| line.trim() == ALLOW_PROTECTED);
+        clean_stale_staging_links(&text, target_root)
+            .with_context(|| format!("cleaning staging links for {}", journal.display()))?;
         // A record whose store the database holds is only committed when the
         // database state actually moved past the digest written before the
         // first live-tree change.  Reinstalling into the same store leaves the
@@ -128,7 +161,8 @@ pub(super) fn replay_file(
                     continue;
                 }
             };
-            if !crate::policy::allow_protected_paths()
+            if !allow_protected
+                && !crate::policy::allow_protected_paths()
                 && crate::policy::is_protected_path(&plan.path)
             {
                 damaged = true;
@@ -138,7 +172,7 @@ pub(super) fn replay_file(
                 ));
                 continue;
             }
-            match undo(&plan, target_root, reverse, &stores, journal) {
+            match undo(&plan, target_root, backup_root, reverse, &stores) {
                 Ok(count) => restored += count,
                 Err(error) => {
                     failed = true;
@@ -257,32 +291,27 @@ pub(super) fn landed(db: Option<&crate::db::Db>, text: &str) -> Result<bool> {
 fn undo(
     plan: &Entry,
     target_root: &Path,
+    backup_root: &Path,
     recreate: bool,
     stores: &[String],
-    journal: &Path,
 ) -> Result<usize> {
-    let live = live_path(target_root, &plan.path);
+    let live = try_live_path(target_root, &plan.path)?;
     let installed = matches!(
         fs::symlink_metadata(&live).map(|meta| meta.file_type().is_symlink()),
         Ok(true)
     );
     match &plan.previous {
         Previous::Displaced { backup } => {
-            undo_displaced(target_root, plan, backup, &live, stores, journal)
+            undo_displaced(target_root, backup_root, plan, backup, &live, stores)
         }
         Previous::Restored { backup } => {
-            undo_restored(target_root, plan, backup, &live, journal, recreate)
+            undo_restored(target_root, backup_root, plan, backup, &live, recreate)
         }
-        Previous::Symlink { target } => undo_symlink(
-            target_root,
-            plan,
-            target,
-            &live,
-            installed,
-            recreate,
-            stores,
-        ),
+        Previous::Symlink { target } => {
+            undo_symlink(target_root, plan, target, &live, installed, stores)
+        }
         Previous::Missing => undo_missing(target_root, plan, installed, stores),
+        Previous::MissingFile => undo_missing_file(target_root, plan),
     }
 }
 
@@ -381,11 +410,8 @@ fn resolve_link_target(base: &Path, target: &Path) -> Option<std::path::PathBuf>
 }
 
 /// Resolves a backup path a journal records, refusing one outside the backup area.
-fn checked_backup(journal: &Path, backup: &str) -> Result<std::path::PathBuf> {
-    let root = journal
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("journal has no parent"))?
-        .join("backup");
+fn checked_backup(backup_root: &Path, backup: &str) -> Result<std::path::PathBuf> {
+    let root = backup_root;
     let candidate = std::path::PathBuf::from(backup);
     if !candidate.is_absolute()
         || candidate
@@ -394,7 +420,7 @@ fn checked_backup(journal: &Path, backup: &str) -> Result<std::path::PathBuf> {
     {
         bail!("journal backup path is not a plain absolute path: {backup}");
     }
-    if !candidate.starts_with(&root) {
+    if !candidate.starts_with(root) {
         bail!("journal backup path leaves the backup area: {backup}");
     }
     Ok(candidate)
@@ -403,13 +429,13 @@ fn checked_backup(journal: &Path, backup: &str) -> Result<std::path::PathBuf> {
 /// Puts back what a displaced live path held.
 fn undo_displaced(
     target_root: &Path,
+    backup_root: &Path,
     plan: &Entry,
     backup: &str,
     live: &Path,
     stores: &[String],
-    journal: &Path,
 ) -> Result<usize> {
-    let backup = checked_backup(journal, backup)?;
+    let backup = checked_backup(backup_root, backup)?;
     let backup = backup.as_path();
     if !backup.exists() {
         // a regular file at the live path is the restored one; anything
@@ -458,13 +484,13 @@ fn undo_displaced(
 /// Puts a restored original back into the backup area.
 fn undo_restored(
     target_root: &Path,
+    backup_root: &Path,
     plan: &Entry,
     backup: &str,
     live: &Path,
-    journal: &Path,
     recreate: bool,
 ) -> Result<usize> {
-    let backup = checked_backup(journal, backup)?;
+    let backup = checked_backup(backup_root, backup)?;
     let backup = backup.as_path();
     let meta = match fs::symlink_metadata(live) {
         Ok(meta) => meta,
@@ -546,12 +572,11 @@ fn undo_symlink(
     target: &str,
     live: &Path,
     installed: bool,
-    recreate: bool,
     stores: &[String],
 ) -> Result<usize> {
     // the path held a link before, and it goes back pointing where it did
     if !installed {
-        if recreate && fs::symlink_metadata(live).is_err() {
+        if fs::symlink_metadata(live).is_err() {
             crate::links::safe_symlink(target_root, &plan.path, target)?;
             return Ok(1);
         }
@@ -580,7 +605,7 @@ fn undo_missing(
     if !installed {
         return Ok(0);
     }
-    let live = live_path(target_root, &plan.path);
+    let live = try_live_path(target_root, &plan.path)?;
     if !still_ours(target_root, &live, stores) {
         crate::util::warn(format_args!(
             "{} was created after the interruption; it was left in place",
@@ -590,6 +615,38 @@ fn undo_missing(
     }
     remove_in_live(target_root, &plan.path).with_context(|| format!("clearing {}", plan.path))?;
     Ok(1)
+}
+
+/// Clears a regular launcher the interrupted mutation created.
+fn undo_missing_file(target_root: &Path, plan: &Entry) -> Result<usize> {
+    let live = try_live_path(target_root, &plan.path)?;
+    match fs::symlink_metadata(&live) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let body = match crate::util::read_regular_nofollow(&live) {
+                Ok(body) => body,
+                Err(error) => {
+                    crate::util::warn(format_args!(
+                        "{} was left in place: it could not be read for recovery ({error:#})",
+                        plan.path
+                    ));
+                    return Ok(0);
+                }
+            };
+            if !crate::container::install::is_portalis_launcher(&body) {
+                crate::util::warn(format_args!(
+                    "{} was left in place: it is no longer a Portalis launcher",
+                    plan.path
+                ));
+                return Ok(0);
+            }
+            remove_in_live(target_root, &plan.path)
+                .with_context(|| format!("clearing {}", plan.path))?;
+            Ok(1)
+        }
+        Ok(_) => Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error).with_context(|| format!("reading {}", live.display())),
+    }
 }
 
 #[cfg(test)]
@@ -606,16 +663,16 @@ mod tests {
     struct RestoredCase {
         _dir: tempfile::TempDir,
         target_root: PathBuf,
+        backup_root: PathBuf,
         backup: PathBuf,
         live: PathBuf,
         entry: Entry,
-        journal: PathBuf,
     }
 
     fn restored_case(live_kind: LiveKind) -> RestoredCase {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = dir.path().join("state");
-        let backup = state.join("backup/usr/bin/tool");
+        let backup_root = dir.path().join("backup");
+        let backup = backup_root.join("usr/bin/tool");
         std::fs::create_dir_all(backup.parent().expect("backup parent")).expect("backup dir");
         std::fs::write(&backup, b"original").expect("backup");
         let target_root = dir.path().join("root");
@@ -625,7 +682,6 @@ mod tests {
             LiveKind::File(content) => std::fs::write(&live, content).expect("live"),
             LiveKind::Symlink => std::os::unix::fs::symlink("/store/tool", &live).expect("link"),
         }
-        let journal = state.join("activation-journal-test");
         let entry = Entry {
             path: "/usr/bin/tool".to_string(),
             previous: Previous::Restored {
@@ -635,10 +691,10 @@ mod tests {
         RestoredCase {
             _dir: dir,
             target_root,
+            backup_root,
             backup,
             live,
             entry,
-            journal,
         }
     }
 
@@ -692,10 +748,10 @@ mod tests {
         assert_eq!(
             undo_restored(
                 &case.target_root,
+                &case.backup_root,
                 &case.entry,
                 &case.backup.display().to_string(),
                 &case.live,
-                &case.journal,
                 true,
             )
             .expect("undo"),
@@ -711,10 +767,10 @@ mod tests {
         assert_eq!(
             undo_restored(
                 &case.target_root,
+                &case.backup_root,
                 &case.entry,
                 &case.backup.display().to_string(),
                 &case.live,
-                &case.journal,
                 true,
             )
             .expect("undo"),
@@ -730,10 +786,10 @@ mod tests {
         assert_eq!(
             undo_restored(
                 &case.target_root,
+                &case.backup_root,
                 &case.entry,
                 &case.backup.display().to_string(),
                 &case.live,
-                &case.journal,
                 true,
             )
             .expect("undo"),
@@ -741,5 +797,39 @@ mod tests {
         );
         assert_eq!(std::fs::read(&case.live).expect("live"), b"user edit");
         assert_eq!(std::fs::read(&case.backup).expect("backup"), b"original");
+    }
+
+    #[test]
+    fn a_user_file_is_not_removed_by_missing_file_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        let live = root.join("usr/local/bin/tool");
+        std::fs::create_dir_all(live.parent().unwrap()).expect("parent");
+        std::fs::write(&live, b"#!/bin/sh\necho user\n").expect("user file");
+        let entry = Entry {
+            path: "/usr/local/bin/tool".to_string(),
+            previous: Previous::MissingFile,
+        };
+        assert_eq!(undo_missing_file(&root, &entry).expect("undo"), 0);
+        assert!(live.exists(), "the user file was removed");
+    }
+
+    #[test]
+    fn a_portalis_launcher_is_removed_by_missing_file_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        let live = root.join("usr/local/bin/tool");
+        std::fs::create_dir_all(live.parent().unwrap()).expect("parent");
+        std::fs::write(
+            &live,
+            b"#!/bin/sh\n# portalis-container-id=tool-0123456789ab\n",
+        )
+        .expect("launcher");
+        let entry = Entry {
+            path: "/usr/local/bin/tool".to_string(),
+            previous: Previous::MissingFile,
+        };
+        assert_eq!(undo_missing_file(&root, &entry).expect("undo"), 1);
+        assert!(!live.exists(), "the Portalis launcher was kept");
     }
 }

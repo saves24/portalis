@@ -1,4 +1,4 @@
-use super::naming::{one_line, split_deb_name, split_name, strip_epoch, suffix_of};
+use super::naming::{one_line, source_name, split_deb_name, split_name, strip_epoch, suffix_of};
 use crate::distro::deb::member_name;
 
 #[test]
@@ -92,6 +92,14 @@ fn drops_a_dpkg_epoch() {
     assert_eq!(strip_epoch("1:1.0.0.87"), "1.0.0.87");
     assert_eq!(strip_epoch("2:3.4"), "3.4");
     assert_eq!(strip_epoch("1.0.0"), "1.0.0");
+}
+
+#[test]
+fn a_branch_archive_name_becomes_a_source_name() {
+    assert_eq!(source_name("thing-main"), Some("thing".to_string()));
+    assert_eq!(source_name("thing-master"), Some("thing".to_string()));
+    assert_eq!(source_name("thing"), Some("thing".to_string()));
+    assert_eq!(source_name("thing-extra"), Some("thing-extra".to_string()));
 }
 
 #[test]

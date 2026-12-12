@@ -307,13 +307,9 @@ pub(crate) fn copy_into_live(
     }
     drop(out);
     let final_c = CString::new(final_name.clone())?;
-    // RENAME_NOREPLACE keeps an existing entry for the plain copy; a pacnew is
-    // meant to replace an older one.
-    let flags = if extension.is_some() {
-        0
-    } else {
-        libc::RENAME_NOREPLACE
-    };
+    // RENAME_NOREPLACE keeps an existing entry for both the plain copy and a
+    // .pacnew; a saved merge candidate must not be silently replaced.
+    let flags = libc::RENAME_NOREPLACE;
     // Safety: both names live in the directory the descriptor refers to.
     let rc = unsafe {
         libc::syscall(
@@ -335,7 +331,7 @@ pub(crate) fn copy_into_live(
         return Err(error.into());
     }
     sync_dir_fd(dir.as_raw_fd())?;
-    let parent = rel.trim_end_matches(name);
+    let parent = rel.strip_suffix(name).unwrap_or(rel);
     Ok(format!("{parent}{final_name}"))
 }
 
@@ -372,8 +368,7 @@ pub(crate) fn writable_parents(root: &Path, rel: &str) -> Vec<String> {
             };
             let mode = resolved.mode();
             let shared = mode & 0o022 != 0;
-            let sticky = mode & 0o1000 != 0;
-            if (shared || resolved.uid() != 0) && !sticky {
+            if shared || resolved.uid() != 0 {
                 bad.push(shown.clone());
             }
             continue;
@@ -383,8 +378,7 @@ pub(crate) fn writable_parents(root: &Path, rel: &str) -> Vec<String> {
         }
         let mode = meta.mode();
         let shared = mode & 0o022 != 0;
-        let sticky = mode & 0o1000 != 0;
-        if (shared || meta.uid() != 0) && !sticky {
+        if shared || meta.uid() != 0 {
             bad.push(shown.clone());
         }
     }
@@ -392,7 +386,19 @@ pub(crate) fn writable_parents(root: &Path, rel: &str) -> Vec<String> {
 }
 
 pub(crate) fn live_path(root: &Path, absolute: &str) -> PathBuf {
+    let path = Path::new(absolute);
+    if root != Path::new("/") && path.starts_with(root) {
+        return path.to_path_buf();
+    }
     root.join(absolute.trim_start_matches('/'))
+}
+
+/// The fallible form for paths read from journals, databases or the live tree.
+pub(crate) fn try_live_path(root: &Path, absolute: &str) -> Result<PathBuf> {
+    if absolute.split('/').any(|part| part == "..") {
+        bail!("live path contains a parent component: {absolute}");
+    }
+    Ok(live_path(root, absolute))
 }
 
 /// Resolves a live path's parent and appends its final name.

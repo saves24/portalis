@@ -22,19 +22,19 @@ Portalis 不下载软件包，也不自动安装依赖。软件包需要用户�
 以 root 身份运行官方安装脚本：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh
 ```
 
 显式安装最新版本：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh -s -- latest
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh -s -- latest
 ```
 
 安装指定版本时，传入版本号：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh -s -- <version>
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh -s -- <version>
 ```
 
 安装完成后检查版本：
@@ -49,9 +49,16 @@ moirse --version
 
 ```sh
 sudo moirse install ./app-1.0.tar.gz
+sudo moirse upgrade ./app-2.0.tar.gz
 ```
 
-源码归档需要匹配的 recipe。找不到 recipe 时，Portalis 会生成一份基础 recipe 并停止安装，便于检查后再次执行。预构建归档也需要 recipe 显式允许。
+两条命令都支持一次传入多个归档，例如
+`moirse upgrade ./app-2.0.tar.gz ./tool-3.0.deb`。独立归档的检查可以并行；
+真正修改安装状态的安装事务仍通过原有的锁和数据库执行。
+
+源码归档支持自动生成基础 Recipe 并记录 SHA-256 pin。已有 Recipe 时，安装将使用其配置；哈希不匹配则拒绝安装。
+
+Portalis 支持预构建归档。如需严格校验发布者签名，请启用 `security.require_signature = true`。默认情况下，未验证发布者签名的预构建归档会产生明确警告。
 
 列出已安装软件：
 
@@ -77,7 +84,7 @@ moirse --help
 - 官方安装脚本会在安装前校验发布签名和校验和。
 - Portalis 只安装用户提供的归档，不会自动获取软件包或依赖。
 - 运行中进程正在使用的文件，可能在系统关机时才完成替换。
-- 未验证的预构建归档默认拒绝，只有本地 recipe 明确允许时才会安装。
+- 如需严格校验发布者签名，请启用 `security.require_signature = true`。默认情况下，未验证发布者签名的预构建归档会产生明确警告。
 
 ## 许可证
 

@@ -132,6 +132,7 @@ pub(crate) fn verify(db: &Db, paths: &Paths) -> Result<()> {
     }
     problems += runpath_problems(db, &store, &host_dirs)?;
     problems += unrecorded_links(db, paths, &target_root)?;
+    problems += crate::container::verify::verify(paths)?;
     if problems == 0 {
         if crate::util::env_flag("PORTALIS_ALLOW_UNVERIFIED") {
             say!(
@@ -172,7 +173,10 @@ fn unrecorded_links(db: &Db, paths: &Paths, target_root: &Path) -> Result<usize>
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            if entry.path().starts_with(&store) || entry.path().starts_with(&store_etc) {
+            if entry.path().starts_with(paths.data_root())
+                || entry.path().starts_with(&store)
+                || entry.path().starts_with(&store_etc)
+            {
                 return false;
             }
             entry.depth() != 1

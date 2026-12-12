@@ -62,7 +62,8 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Held for the lifetime of a mutating command; serializes install, remove,
+/// Held for the lifetime of a mutating command; serializes install, upgrade,
+/// remove, rollback and the container mutations that share the state lock.
 pub struct StateLock {
     _file: std::fs::File,
 }
@@ -88,7 +89,8 @@ pub fn warn(arguments: std::fmt::Arguments<'_>) {
     eprintln!("warning: {arguments}");
 }
 
-/// Reads a switch from the environment: only 1/true/yes/on turn it on.
+/// Reads a switch from the environment. It is accepted only for real and
+/// effective uid zero; only 1/true/yes/on turn it on.
 pub fn root_env_flag(name: &str) -> bool {
     if !raw_env_flag(name) {
         return false;
@@ -146,6 +148,56 @@ pub(crate) fn private_dir() -> Result<std::path::PathBuf> {
         }
     }
     bail!("no free temporary directory name under {}", base.display())
+}
+
+/// Removes `portalis-<pid>-<attempt>` directories left by dead processes.
+pub(crate) fn cleanup_private_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let current = std::process::id();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some((pid, _)) = private_dir_name(&name) else {
+            continue;
+        };
+        if pid == current || process_is_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.file_type().is_dir() {
+            continue;
+        }
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
+fn private_dir_name(name: &str) -> Option<(u32, u32)> {
+    let rest = name.strip_prefix("portalis-")?;
+    let (pid, attempt) = rest.split_once('-')?;
+    if attempt.is_empty() || attempt.contains('-') {
+        return None;
+    }
+    Some((pid.parse().ok()?, attempt.parse().ok()?))
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    if unsafe { libc::kill(pid as i32, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 pub(crate) fn chown_tree(path: &Path, uid: u32, gid: u32) -> Result<()> {
@@ -398,11 +450,11 @@ pub(crate) fn open_private(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("opening {}", path.display()))
 }
 
-pub fn lock_state(state_dir: &Path) -> Result<StateLock> {
+pub fn lock_state(paths: &crate::paths::Paths) -> Result<StateLock> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
-    std::fs::create_dir_all(state_dir)?;
-    let path = state_dir.join("lock");
+    std::fs::create_dir_all(paths.state_dir())?;
+    let path = paths.lock_file();
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -663,8 +715,9 @@ quoted = \"keep # inside\"
     #[test]
     fn state_lock_creates_the_lock_file() {
         let dir = tempfile::tempdir().unwrap();
-        let _lock = lock_state(dir.path()).unwrap();
-        assert!(dir.path().join("lock").exists());
+        let paths = crate::paths::Paths::at(dir.path());
+        let _lock = lock_state(&paths).unwrap();
+        assert!(paths.lock_file().exists());
     }
 
     #[test]
@@ -681,7 +734,6 @@ quoted = \"keep # inside\"
             read: Vec::new(),
             deps: Vec::new(),
             workspace: None,
-            store: None,
         };
         let mut log = std::fs::File::create(dir.path().join("log")).unwrap();
         let target = writable.join("ok");
@@ -722,7 +774,6 @@ quoted = \"keep # inside\"
             read: Vec::new(),
             deps: Vec::new(),
             workspace: None,
-            store: None,
         };
         let allowed = run_logged_as(
             "sh",
@@ -744,10 +795,10 @@ quoted = \"keep # inside\"
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
-        let held = lock_state(&path).unwrap();
+        let held = lock_state(&crate::paths::Paths::at(&path)).unwrap();
         let started = Instant::now();
         let waiter = std::thread::spawn(move || {
-            let _lock = lock_state(&path).unwrap();
+            let _lock = lock_state(&crate::paths::Paths::at(&path)).unwrap();
             Instant::now()
         });
         std::thread::sleep(Duration::from_millis(200));
@@ -779,6 +830,15 @@ quoted = \"keep # inside\"
             result.is_ok(),
             "sandbox did not make /usr/bin read-only: {result:?}"
         );
+    }
+
+    #[test]
+    fn only_private_directory_names_are_recognized() {
+        assert_eq!(private_dir_name("portalis-123-0"), Some((123, 0)));
+        assert_eq!(private_dir_name("portalis-1-63"), Some((1, 63)));
+        assert_eq!(private_dir_name("portalis-proc-1"), None);
+        assert_eq!(private_dir_name("portalis-1-2-3"), None);
+        assert_eq!(private_dir_name("portalis-1-"), None);
     }
 
     #[test]

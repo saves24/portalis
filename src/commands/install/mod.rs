@@ -5,7 +5,6 @@ use crate::check;
 use crate::cli::{install_flags, InstallFlags};
 use crate::commands::{housekeeping, report_reclaimable_stores, store_in_use};
 use crate::db;
-use crate::derive;
 use crate::elf;
 use crate::install;
 use crate::json;
@@ -22,7 +21,7 @@ use std::collections::BTreeMap;
 
 mod remove;
 
-pub(crate) use remove::{remove_dispatch, RemoveOptions};
+pub(crate) use remove::{container_remove, remove_dispatch, RemoveOptions};
 
 type ResolvedInstall = (
     String,
@@ -32,6 +31,9 @@ type ResolvedInstall = (
     TempPayload,
     Option<build::LocalFlags>,
     Option<PendingRecipe>,
+    String,
+    Option<tempfile::TempDir>,
+    Option<crate::distro::PackageCopy>,
 );
 
 fn apply_pending_pin(
@@ -68,15 +70,104 @@ fn apply_pending_pin(
     Ok(())
 }
 
-fn resolve_install(paths: &Paths, target: &str, flags: &InstallFlags) -> Result<ResolvedInstall> {
-    let (name, mut derived, pending_recipe, sidecar) =
-        resolve_target(paths, target, flags.keep_privileged)?;
-    let archive_path =
-        std::fs::canonicalize(target).with_context(|| format!("resolving {target}"))?;
-    let is_deb = archive_path.extension().and_then(|ext| ext.to_str()) == Some("deb");
-    if derived.is_none() && sidecar.is_some() && is_deb {
-        derived = Some(derive::for_archive(&archive_path, true)?);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostMode {
+    Install,
+    Upgrade,
+    Container,
+}
+
+fn resolve_install(
+    paths: &Paths,
+    db: &db::Db,
+    target: &str,
+    flags: &InstallFlags,
+    mode: HostMode,
+) -> Result<ResolvedInstall> {
+    let archive_input = std::path::Path::new(target);
+    let (archive_sha256, archive_copy) = if archive_input.is_file() {
+        let file_name = archive_input
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("{} has no file name", archive_input.display()))?
+            .to_string_lossy()
+            .to_string();
+        let copy = crate::distro::copy_package(archive_input, &file_name, true)?;
+        let digest = crate::integrity::inspect_named(copy.archive.as_path(), archive_input)?;
+        (Some(digest), Some(copy))
+    } else {
+        (None, None)
+    };
+    let content = archive_copy
+        .as_ref()
+        .map(|copy| copy.archive.as_path())
+        .unwrap_or(archive_input);
+    let (name, derived, pending_recipe, sidecar, recipe_temporary) = if archive_copy.is_some() {
+        crate::resolve::resolve_target_from(paths, target, content, flags.keep_privileged)?
+    } else {
+        resolve_target(paths, target, flags.keep_privileged)?
+    };
+    let candidate_version = derived
+        .as_ref()
+        .map(|derived| derived.recipe.package.version.clone())
+        .or_else(|| {
+            pending_recipe
+                .as_ref()
+                .and_then(|pending| pending.version.clone())
+        })
+        .or_else(|| {
+            sidecar
+                .as_ref()
+                .map(|(recipe, _)| recipe.package.version.clone())
+        })
+        .unwrap_or_default();
+    let installed = db.package(&name)?;
+    match mode {
+        HostMode::Install => {
+            // Existing install semantics are intentionally preserved: a user
+            // may update or reinstall an installed package through install.
+            if let Some(existing) = &installed {
+                if crate::resolve::compare_versions(&candidate_version, &existing.version)
+                    == Some(std::cmp::Ordering::Less)
+                {
+                    crate::util::warn(format_args!(
+                        "{} {} is older than the installed {}; install will downgrade it",
+                        name, candidate_version, existing.version
+                    ));
+                }
+            }
+        }
+        HostMode::Upgrade => {
+            let Some(existing) = &installed else {
+                bail!("{name} is not installed; use `moirse install {target}` to install it");
+            };
+            if candidate_version.is_empty() {
+                bail!(
+                    "cannot determine the version of {target}; refusing to upgrade {}",
+                    existing.name
+                );
+            }
+            match crate::resolve::compare_versions(&candidate_version, &existing.version) {
+                Some(std::cmp::Ordering::Equal) => bail!(
+                    "{} is already at version {}; {target} is not a new version",
+                    existing.name,
+                    existing.version
+                ),
+                Some(std::cmp::Ordering::Less) => bail!(
+                    "{} {} would be a downgrade from {}; use `moirse rollback {} {}` instead",
+                    existing.name,
+                    candidate_version,
+                    existing.version,
+                    existing.name,
+                    candidate_version
+                ),
+                _ => {}
+            }
+        }
+        HostMode::Container => {}
     }
+    let archive_path = std::fs::canonicalize(content)
+        .with_context(|| format!("resolving {}", content.display()))?;
+    let is_deb = archive_path.extension().and_then(|ext| ext.to_str()) == Some("deb");
     // the payload is already unpacked; register it before the checks below
     let mut payload = TempPayload::default();
     if let Some(derived) = &derived {
@@ -142,6 +233,11 @@ fn resolve_install(paths: &Paths, target: &str, flags: &InstallFlags) -> Result<
         payload,
         local_flags,
         pending_recipe,
+        archive_sha256
+            .map(|digest| digest.sha256)
+            .unwrap_or_default(),
+        recipe_temporary,
+        archive_copy,
     ))
 }
 
@@ -149,9 +245,12 @@ fn dependency_stores(
     recipe: &crate::recipe::Recipe,
     paths: &Paths,
     db: &mut db::Db,
+    dry_run: bool,
 ) -> Result<Vec<std::path::PathBuf>> {
-    housekeeping(paths, db);
-    install::ensure_index(db, paths)?;
+    if !dry_run {
+        housekeeping(paths, db);
+        install::ensure_index(db, paths)?;
+    }
     let graph = dependency_graph(paths, db)?;
     let unreadable: Vec<&str> = recipe
         .package
@@ -315,9 +414,13 @@ fn report_install_plan(
     };
     let deferred = install::activation_blocked(paths, &outcome.manifest.files).unwrap_or(false);
     let trust = if recipe.source.kind == "binary" {
-        "prebuilt; not verified (allowed by recipe)"
+        if recipe.source.file.to_ascii_lowercase().ends_with(".deb") {
+            "prebuilt Debian package; structure checked, no publisher signature verified"
+        } else {
+            "prebuilt; not verified"
+        }
     } else {
-        "built here; signature checked"
+        "built here; local source hash pin (not a publisher signature)"
     };
     eprintln!(
         "Install plan\n  Package: {} {}\n  Source: {}\n  Will add: {} files\n  Will replace: {} existing files\n  Locations: {locations}\n  Verification: {trust}\n  Apply: {}",
@@ -433,40 +536,75 @@ fn finish_pending_recipe(pending: Option<&PendingRecipe>) {
 }
 
 pub(crate) fn install_cmd(paths: &Paths, db: &mut db::Db, target: String) -> Result<()> {
+    install_cmd_mode(paths, db, target, HostMode::Install)
+}
+
+pub(crate) fn upgrade_cmd(paths: &Paths, db: &mut db::Db, target: String) -> Result<()> {
+    install_cmd_mode(paths, db, target, HostMode::Upgrade)
+}
+
+fn require_prebuilt_trust(
+    paths: &Paths,
+    recipe: Option<&crate::recipe::Recipe>,
+    source_file: &str,
+    subject: &str,
+) -> Result<()> {
+    if require_signature(paths)? {
+        bail!(
+            "refusing {subject}: security.require_signature is enabled; \
+             prebuilt packages cannot be treated as unverified"
+        );
+    }
+    let label = subject.strip_prefix("prebuilt ").unwrap_or(subject);
+    let deb = source_file.to_ascii_lowercase().ends_with(".deb");
+    if deb {
+        crate::util::warn(format_args!(
+            "installing prebuilt Debian {label}\n  the archive structure was checked; no publisher signature was verified"
+        ));
+        return Ok(());
+    }
+    // A prebuilt tar is still a valid user-installed package. Keep the
+    // integrity and path checks, but do not turn `allow_unverified` into a
+    // second installation gate: it only suppresses this warning.
+    if !recipe.is_some_and(|recipe| recipe.package.allow_unverified) {
+        crate::util::warn(format_args!(
+            "installing prebuilt {label}\n  no publisher signature was verified"
+        ));
+    }
+    Ok(())
+}
+
+fn install_cmd_mode(paths: &Paths, db: &mut db::Db, target: String, mode: HostMode) -> Result<()> {
     // the command line only names the archive; every mode that changes what an
     // install accepts is set where the other internal switches live
     let flags = install_flags();
-    let (_name, recipe, recipe_path, source_path, _payload, local_flags, pending_recipe) =
-        resolve_install(paths, &target, &flags)?;
+    let (
+        _name,
+        recipe,
+        recipe_path,
+        source_path,
+        _payload,
+        local_flags,
+        pending_recipe,
+        archive_sha256,
+        _recipe_temporary,
+        _archive_copy,
+    ) = resolve_install(paths, db, &target, &flags, mode)?;
     if recipe.source.kind == "binary" {
-        // require_signature covers local Portalis manifests. A prebuilt
-        // archive has no local manifest, so this must refuse it rather than
-        // imply that an upstream package signature was verified.
-        if require_signature(paths)? {
-            bail!(
-                "refusing prebuilt package {} {}: security.require_signature is enabled; \
-                 prebuilt packages cannot be treated as unverified",
-                recipe.package.name,
-                recipe.package.version
-            );
-        }
-        if !recipe.package.allow_unverified {
-            bail!(
-                "refusing prebuilt package {} {}: the recipe does not allow unverified packages\n  \
-                 set package.allow_unverified = true after verifying the archive",
-                recipe.package.name,
-                recipe.package.version
-            );
-        }
-        crate::util::warn(format_args!(
-            "installing unverified prebuilt package {} {}\n  the local recipe explicitly allows this package",
-            recipe.package.name,
-            recipe.package.version
-        ));
+        require_prebuilt_trust(
+            paths,
+            Some(&recipe),
+            &recipe.source.file,
+            &format!(
+                "prebuilt package {} {}",
+                recipe.package.name, recipe.package.version
+            ),
+        )?;
     }
     let _protected_scope =
         (recipe.source.kind == "binary").then(policy::allow_protected_for_prebuilt);
-    let dep_stores = dependency_stores(&recipe, paths, db)?;
+    let store_root_existed = paths.store().exists();
+    let dep_stores = dependency_stores(&recipe, paths, db, flags.dry_run)?;
     let check_stores = transitive_dependency_stores(&recipe, paths, db)?;
     json::phase(
         if recipe.source.kind == "binary" {
@@ -493,6 +631,7 @@ pub(crate) fn install_cmd(paths: &Paths, db: &mut db::Db, target: String) -> Res
         recipe_path: &recipe_path,
         paths,
         source_path: &source_path,
+        archive_sha256: &archive_sha256,
         dep_stores: &dep_stores,
         local: local_flags.as_ref(),
         allow_path_leak: flags.allow_path_leak,
@@ -504,6 +643,13 @@ pub(crate) fn install_cmd(paths: &Paths, db: &mut db::Db, target: String) -> Res
         report_install_plan(&recipe, &recipe_path, &outcome, paths);
         if flags.dry_run {
             discard_unreferenced_store(db, paths, &outcome.store_path);
+            let _ = std::fs::remove_file(&outcome.log_path);
+            if !store_root_existed {
+                let _ = std::fs::remove_dir(paths.store());
+                if let Some(parent) = paths.store().parent() {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
             say!(
                 "store    {} (built and discarded; nothing was applied)",
                 outcome.store_path.display()
@@ -518,6 +664,9 @@ pub(crate) fn install_cmd(paths: &Paths, db: &mut db::Db, target: String) -> Res
             return Ok(());
         }
         let signature = sign_manifest(&recipe, &outcome, paths, flags.allow_unsigned)?;
+        if recipe.source.kind == "binary" {
+            db.set_protected_scope(&recipe.package.name, true)?;
+        }
         json::phase("activate", &recipe.package.name, &recipe.package.version);
         util::note(&format!(
             "applying {} {} ({} file(s))",
@@ -533,6 +682,13 @@ pub(crate) fn install_cmd(paths: &Paths, db: &mut db::Db, target: String) -> Res
             &install::InstallOptions { force: flags.force },
             signature.as_deref(),
         )?;
+        if recipe.source.kind == "binary"
+            && db
+                .package(&recipe.package.name)?
+                .is_some_and(|package| package.state == db::PackageState::Active)
+        {
+            db.set_protected_scope(&recipe.package.name, false)?;
+        }
         if let Err(error) =
             db.in_transaction(|db| db.set_depends(&recipe.package.name, &recipe.package.depends))
         {
@@ -543,6 +699,9 @@ pub(crate) fn install_cmd(paths: &Paths, db: &mut db::Db, target: String) -> Res
         Ok(())
     })();
     if result.is_err() {
+        if recipe.source.kind == "binary" {
+            let _ = db.set_protected_scope(&recipe.package.name, false);
+        }
         discard_unreferenced_store(db, paths, &outcome.store_path);
     }
     result
@@ -571,7 +730,6 @@ fn discard_unreferenced_store(db: &db::Db, paths: &Paths, store: &std::path::Pat
     let _ = std::fs::remove_dir_all(store);
 }
 
-/// Package name for a target argument.
 /// Removes an extracted payload when the command returns, however it returns.
 #[derive(Default)]
 struct TempPayload {
@@ -628,10 +786,52 @@ fn report_container(paths: &Paths, installed: &crate::container::install::Instal
 
 /// Builds a source archive in the build sandbox and turns the result into a container.
 fn install_source_container(paths: &Paths, db: &mut db::Db, target: String) -> Result<()> {
+    install_source_container_mode(paths, db, target, false)
+}
+
+fn upgrade_source_container(paths: &Paths, db: &mut db::Db, target: String) -> Result<()> {
+    install_source_container_mode(paths, db, target, true)
+}
+
+fn install_source_container_mode(
+    paths: &Paths,
+    db: &mut db::Db,
+    target: String,
+    upgrade: bool,
+) -> Result<()> {
     let flags = install_flags();
-    let (_name, recipe, recipe_path, source_path, _payload, local_flags, _pending) =
-        resolve_install(paths, &target, &flags)?;
-    let dep_stores = dependency_stores(&recipe, paths, db)?;
+    let (
+        _name,
+        recipe,
+        recipe_path,
+        source_path,
+        _payload,
+        local_flags,
+        _pending,
+        archive_sha256,
+        _recipe_temporary,
+        _archive_copy,
+    ) = resolve_install(paths, db, &target, &flags, HostMode::Container)?;
+    if recipe.source.kind == "binary" {
+        require_prebuilt_trust(
+            paths,
+            Some(&recipe),
+            &recipe.source.file,
+            &format!(
+                "prebuilt container {} {}",
+                recipe.package.name, recipe.package.version
+            ),
+        )?;
+    }
+    if upgrade {
+        ensure_container_upgrade(
+            paths,
+            &recipe.package.name,
+            &recipe.package.version,
+            &archive_sha256,
+        )?;
+    }
+    let dep_stores = dependency_stores(&recipe, paths, db, flags.dry_run)?;
     let check_stores = transitive_dependency_stores(&recipe, paths, db)?;
     json::phase("build", &recipe.package.name, &recipe.package.version);
     util::note(&format!(
@@ -643,6 +843,7 @@ fn install_source_container(paths: &Paths, db: &mut db::Db, target: String) -> R
         recipe_path: &recipe_path,
         paths,
         source_path: &source_path,
+        archive_sha256: &archive_sha256,
         dep_stores: &dep_stores,
         local: local_flags.as_ref(),
         allow_path_leak: flags.allow_path_leak,
@@ -651,13 +852,321 @@ fn install_source_container(paths: &Paths, db: &mut db::Db, target: String) -> R
     check::run(&recipe, &outcome, paths, &check_stores)?;
     let host = source_container_host();
     let installed = crate::container::source::install(paths, &recipe, &outcome, host.as_ref())?;
+    if upgrade {
+        let selector =
+            crate::container::layout::selector(&installed.plan.metadata.name, &installed.id);
+        crate::container::switch::switch(paths, &selector)?;
+    }
+    report_container(paths, &installed);
+    json::done(serde_json::json!({
+        "kind": "container",
+        "container": crate::container::layout::selector(&installed.plan.metadata.name, &installed.id),
+    }));
+    Ok(())
+}
+
+/// True when the archive is a package format a container can be built from
+/// without the host package database.
+pub(crate) fn is_container_archive(archive: &std::path::Path) -> bool {
+    crate::container::deb::is_deb(archive)
+        || crate::container::arch::is_arch(archive)
+        || crate::container::apk::is_apk(archive)
+        || crate::container::rpm::is_rpm(archive)
+}
+
+/// Takes the private copy that is inspected, hashed and then passed to the
+/// format installer. The caller's path is never used after this point.
+fn private_container_copy(archive: &std::path::Path) -> Result<crate::distro::PackageCopy> {
+    let name = if crate::container::rpm::is_rpm(archive) {
+        "package.rpm"
+    } else if crate::container::apk::is_apk(archive) {
+        "package.apk"
+    } else if crate::container::arch::is_arch(archive) {
+        "package.pkg.tar"
+    } else {
+        "package.deb"
+    };
+    crate::distro::copy_package(archive, name, true)
+}
+
+fn container_recipe_constraints(
+    archive: &std::path::Path,
+) -> Result<(Vec<String>, Option<String>, Option<crate::recipe::Recipe>)> {
+    let recipe = crate::resolve::sidecar_recipe_for(archive)?;
+    let expected_digest = recipe.as_ref().map(|recipe| recipe.source.sha256.clone());
+    if !crate::container::deb::is_deb(archive) {
+        return Ok((Vec::new(), expected_digest, recipe));
+    }
+    let Some(recipe) = recipe else {
+        return Ok((Vec::new(), None, None));
+    };
+    Ok((recipe.files.optional.clone(), expected_digest, Some(recipe)))
+}
+
+fn verify_container_copy_digest(
+    archive: &std::path::Path,
+    digest: &str,
+    expected: &Option<String>,
+) -> Result<()> {
+    if let Some(expected) = expected {
+        if !expected.eq_ignore_ascii_case(digest) {
+            bail!(
+                "container declaration for {} does not match the private archive copy\n  pinned {expected}\n  actual {digest}",
+                archive.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn install_container_archive_with_digest(
+    paths: &Paths,
+    archive: &std::path::Path,
+    archive_sha256: &str,
+    optional: &[String],
+) -> Result<crate::container::install::Installed> {
+    if crate::container::deb::is_deb(archive) {
+        let host = deb_container_host();
+        return crate::container::install::install(
+            paths,
+            archive,
+            archive_sha256,
+            host.as_ref(),
+            optional,
+        );
+    }
+    if crate::container::arch::is_arch(archive) {
+        let host = source_container_host();
+        return crate::container::arch::install(paths, archive, archive_sha256, host.as_ref());
+    }
+    if crate::container::apk::is_apk(archive) {
+        let host = source_container_host();
+        return crate::container::apk::install(paths, archive, archive_sha256, host.as_ref());
+    }
+    if crate::container::rpm::is_rpm(archive) {
+        let host = source_container_host();
+        return crate::container::rpm::install(paths, archive, archive_sha256, host.as_ref());
+    }
+    bail!("not a recognized container archive: {}", archive.display())
+}
+
+/// Installs a prebuilt container archive. The caller has already checked
+/// `is_container_archive`, taken the state lock and recovered pending work.
+pub(crate) fn install_container_archive(paths: &Paths, target: &str) -> Result<()> {
+    let original = std::path::Path::new(target);
+    let (optional, expected_digest, recipe) = container_recipe_constraints(original)?;
+    let input = private_container_copy(original)?;
+    let archive = input.archive.as_path();
+    let digest = crate::integrity::inspect_named(archive, original)?.sha256;
+    verify_container_copy_digest(original, &digest, &expected_digest)?;
+    if let Some(recipe) = &recipe {
+        require_prebuilt_trust(
+            paths,
+            Some(recipe),
+            &recipe.source.file,
+            &format!("container archive {}", original.display()),
+        )?;
+    } else {
+        require_prebuilt_trust(
+            paths,
+            None,
+            target,
+            &format!("container archive {}", original.display()),
+        )?;
+    }
+    let installed = install_container_archive_with_digest(paths, archive, &digest, &optional)?;
     report_container(paths, &installed);
     Ok(())
 }
 
+pub(crate) fn install_container_archives(paths: &Paths, targets: Vec<String>) -> Result<()> {
+    let preflight = preflight_failures(&targets);
+    run_batch(targets, preflight, |target| {
+        install_container_archive(paths, target)
+    })
+}
+
+fn choose_container_for_upgrade(
+    paths: &Paths,
+    name: &str,
+) -> Result<crate::container::layout::ContainerEntry> {
+    let mut entries: Vec<_> = crate::container::layout::list_entries(paths)?
+        .into_iter()
+        .filter(|entry| entry.manifest.plan.metadata.name == name)
+        .collect();
+    if entries.is_empty() {
+        bail!(
+            "{name} is not installed as an application container; use `moirse install --container` first"
+        );
+    }
+    if let Some(active) = crate::container::layout::active_id(paths, name)? {
+        if let Some(entry) = entries.iter().find(|entry| entry.id == active) {
+            return Ok(entry.clone());
+        }
+    }
+    if entries.len() == 1 {
+        return Ok(entries.remove(0));
+    }
+    let selectors: Vec<String> = entries
+        .iter()
+        .map(|entry| crate::container::layout::selector(name, &entry.id))
+        .collect();
+    bail!(
+        "several containers for {name} and no active instance; choose one explicitly: {}",
+        selectors.join(", ")
+    )
+}
+
+fn ensure_container_upgrade(
+    paths: &Paths,
+    name: &str,
+    next_version: &str,
+    next_digest: &str,
+) -> Result<crate::container::layout::ContainerEntry> {
+    let current = choose_container_for_upgrade(paths, name)?;
+    if current.manifest.archive_sha256 == next_digest {
+        bail!("{name} already has this archive installed");
+    }
+    let current_version = &current.manifest.plan.metadata.version;
+    match crate::resolve::compare_versions(next_version, current_version) {
+        Some(std::cmp::Ordering::Equal) => bail!(
+            "{name} is already at version {current_version}; {next_version} is not a new version"
+        ),
+        Some(std::cmp::Ordering::Less) => bail!(
+            "{name} {next_version} would be a downgrade from {current_version}; use `moirse rollback --container {name} {next_version}` instead"
+        ),
+        _ => {}
+    }
+    Ok(current)
+}
+
+pub(crate) fn upgrade_container_archive(paths: &Paths, target: &str) -> Result<()> {
+    let original = std::path::Path::new(target);
+    let (optional, expected_digest, recipe) = container_recipe_constraints(original)?;
+    let input = private_container_copy(original)?;
+    let archive = input.archive.as_path();
+    let digest = crate::integrity::inspect_named(archive, original)?.sha256;
+    verify_container_copy_digest(original, &digest, &expected_digest)?;
+    if let Some(recipe) = &recipe {
+        require_prebuilt_trust(
+            paths,
+            Some(recipe),
+            &recipe.source.file,
+            &format!("container archive {}", original.display()),
+        )?;
+    } else {
+        require_prebuilt_trust(
+            paths,
+            None,
+            target,
+            &format!("container archive {}", original.display()),
+        )?;
+    }
+    let metadata = crate::container::install::archive_metadata(archive)?;
+    ensure_container_upgrade(paths, &metadata.name, &metadata.version, &digest)?;
+    let installed = install_container_archive_with_digest(paths, archive, &digest, &optional)?;
+    let selector = crate::container::layout::selector(&installed.plan.metadata.name, &installed.id);
+    crate::container::switch::switch(paths, &selector)?;
+    report_container(paths, &installed);
+    Ok(())
+}
+
+pub(crate) fn upgrade_container_archives(paths: &Paths, targets: Vec<String>) -> Result<()> {
+    let preflight = preflight_failures(&targets);
+    run_batch(targets, preflight, |target| {
+        upgrade_container_archive(paths, target)
+    })
+}
+
+fn preflight_failures(targets: &[String]) -> BTreeMap<String, String> {
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(4)
+        .min(targets.len().max(1));
+    let failures = std::sync::Mutex::new(BTreeMap::new());
+    for chunk in targets.chunks(workers.max(1)) {
+        std::thread::scope(|scope| {
+            for target in chunk {
+                let failures = &failures;
+                scope.spawn(move || {
+                    let path = std::path::Path::new(target);
+                    if !path.is_file() {
+                        return;
+                    }
+                    if let Err(error) = crate::integrity::inspect_quiet(path) {
+                        failures
+                            .lock()
+                            .expect("preflight lock")
+                            .insert(target.clone(), format!("{error:#}"));
+                    }
+                });
+            }
+        });
+    }
+    failures.into_inner().expect("preflight lock")
+}
+
+fn finish_batch(results: Vec<(String, Result<()>)>) -> Result<()> {
+    let total = results.len();
+    let mut failures = Vec::new();
+    for (target, result) in results {
+        match result {
+            Ok(()) => {
+                if total > 1 {
+                    say!("batch    ok {target}");
+                }
+            }
+            Err(error) => {
+                failures.push((target, error));
+            }
+        }
+    }
+    if failures.is_empty() {
+        return Ok(());
+    }
+    if failures.len() == 1 && total == 1 {
+        return Err(failures.remove(0).1);
+    }
+    for (target, error) in &failures {
+        say!("batch    failed {target}: {error:#}");
+    }
+    let code = failures
+        .iter()
+        .map(|(_, error)| crate::error::code_of(error))
+        .find(|code| *code != crate::error::Code::Internal)
+        .unwrap_or(crate::error::Code::Internal);
+    let details = failures
+        .iter()
+        .map(|(target, error)| format!("{target}: {error:#}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(crate::error::Coded::new(
+        code,
+        format!("{} of {total} target(s) failed:\n{details}", failures.len()),
+    )
+    .into())
+}
+
+fn run_batch(
+    targets: Vec<String>,
+    preflight: BTreeMap<String, String>,
+    mut action: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut results = Vec::new();
+    for target in targets {
+        let result = match preflight.get(&target) {
+            Some(error) => Err(anyhow::anyhow!(error.clone())),
+            None => action(&target),
+        };
+        results.push((target, result));
+    }
+    finish_batch(results)
+}
+
 /// Routes an install between the host and an application container.
 pub(crate) fn install_dispatch(
-    target: String,
+    targets: Vec<String>,
     container: bool,
     paths: &Paths,
     db: &mut db::Db,
@@ -665,37 +1174,68 @@ pub(crate) fn install_dispatch(
     if container && crate::cli::install_flags().dry_run {
         bail!("--dry-run is not supported with --container");
     }
-    if container {
-        let archive = std::path::Path::new(&target);
-        if crate::container::deb::is_deb(archive) {
-            let optional = crate::resolve::sidecar_recipe_for(archive)?
-                .map(|recipe| recipe.files.optional)
-                .unwrap_or_default();
-            let host = deb_container_host();
-            let installed =
-                crate::container::install::install(paths, archive, host.as_ref(), &optional)?;
-            report_container(paths, &installed);
-            return Ok(());
+    let preflight = preflight_failures(&targets);
+    run_batch(targets, preflight, |target| {
+        if !crate::cli::install_flags().dry_run {
+            crate::install::recover_before_write(paths, db, false)?;
         }
-        if crate::container::arch::is_arch(archive) {
-            let host = source_container_host();
-            let installed = crate::container::arch::install(paths, archive, host.as_ref())?;
-            report_container(paths, &installed);
-            return Ok(());
+        if container {
+            if is_container_archive(std::path::Path::new(target)) {
+                install_container_archive(paths, target)
+            } else {
+                install_source_container(paths, db, target.to_string())
+            }
+        } else {
+            install_cmd(paths, db, target.to_string())
         }
-        if crate::container::apk::is_apk(archive) {
-            let host = source_container_host();
-            let installed = crate::container::apk::install(paths, archive, host.as_ref())?;
-            report_container(paths, &installed);
-            return Ok(());
-        }
-        if crate::container::rpm::is_rpm(archive) {
-            let host = source_container_host();
-            let installed = crate::container::rpm::install(paths, archive, host.as_ref())?;
-            report_container(paths, &installed);
-            return Ok(());
-        }
-        return install_source_container(paths, db, target);
+    })
+}
+
+pub(crate) fn upgrade_dispatch(
+    targets: Vec<String>,
+    container: bool,
+    paths: &Paths,
+    db: &mut db::Db,
+) -> Result<()> {
+    if container && crate::cli::install_flags().dry_run {
+        bail!("--dry-run is not supported with --container");
     }
-    install_cmd(paths, db, target)
+    let preflight = preflight_failures(&targets);
+    run_batch(targets, preflight, |target| {
+        if !crate::cli::install_flags().dry_run {
+            crate::install::recover_before_write(paths, db, false)?;
+        }
+        if container {
+            if is_container_archive(std::path::Path::new(target)) {
+                upgrade_container_archive(paths, target)
+            } else {
+                upgrade_source_container(paths, db, target.to_string())
+            }
+        } else {
+            upgrade_cmd(paths, db, target.to_string())
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::private_container_copy;
+
+    #[test]
+    fn the_container_copy_is_stable_and_keeps_the_sidecar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("app.deb");
+        std::fs::write(&archive, b"first").expect("archive");
+        std::fs::write(archive.with_extension("deb.sha256"), b"pin").expect("sidecar");
+        let copy = private_container_copy(&archive).expect("copy");
+        std::fs::write(&archive, b"second").expect("replace original");
+        assert_eq!(
+            std::fs::read(copy.archive.as_path()).expect("copied bytes"),
+            b"first"
+        );
+        assert_eq!(
+            std::fs::read_to_string(copy.archive.with_extension("deb.sha256")).expect("sidecar"),
+            "pin"
+        );
+    }
 }

@@ -16,7 +16,11 @@ pub(crate) fn switch(paths: &Paths, selector: &str) -> Result<String> {
     let policy = entry.manifest.permissions.policy()?;
     let qualified = layout::qualified_launcher(paths, name, short);
     let bare = layout::bare_launcher(paths, name);
+    let mut journal = super::mutation::MutationJournal::begin(paths, &format!("switch {name}"))?;
+    journal.record(paths, &qualified)?;
+    journal.record(paths, &bare)?;
     super::install::write_entry_pair(&qualified, &bare, name, &root, target, &policy, true)?;
+    journal.commit()?;
     Ok(layout::selector(name, &entry.id))
 }
 
@@ -88,8 +92,8 @@ pub(crate) fn which(paths: &Paths, query: &str) -> Result<Vec<String>> {
         lines.push(format!(
             "{marker} {} {} {}",
             layout::selector(name, &entry.id),
-            entry.manifest.plan.metadata.version,
-            entry.manifest.entry.unwrap_or_default()
+            layout::printable(&entry.manifest.plan.metadata.version),
+            layout::printable(entry.manifest.entry.as_deref().unwrap_or_default())
         ));
     }
     Ok(lines)

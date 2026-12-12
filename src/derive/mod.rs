@@ -6,8 +6,8 @@ mod deb;
 mod naming;
 mod recipe;
 
-pub(crate) use naming::split_name;
-pub(crate) use recipe::for_archive;
+pub(crate) use naming::{split_deb_name, split_name};
+pub(crate) use recipe::{for_archive, prebuilt_recipe_text};
 
 /// Archive suffixes we accept for an import, longest first.
 const ARCHIVE_SUFFIXES: [&str; 7] = [

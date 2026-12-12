@@ -148,7 +148,8 @@ pub(super) fn manifest_problems(
             } else {
                 say!(
                     "UNVERIFIED {} is signed but no manifest is recorded, so the signature \
-                     cannot be checked; reinstall it, or set PORTALIS_ALLOW_UNVERIFIED=1",
+                     cannot be checked; a write command can restore a retained generation, \
+                     otherwise reinstall it or set PORTALIS_ALLOW_UNVERIFIED=1",
                     pkg.name
                 );
                 problems += 1;
@@ -161,7 +162,8 @@ pub(super) fn manifest_problems(
             );
         } else {
             say!(
-                "UNVERIFIED {} has no recorded manifest; reinstall it, \
+                "UNVERIFIED {} has no recorded manifest, so its integrity state is unknown; \
+                 a write command can restore a retained generation, otherwise reinstall it \
                  or set PORTALIS_ALLOW_UNVERIFIED=1",
                 pkg.name
             );

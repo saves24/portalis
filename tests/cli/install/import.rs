@@ -224,22 +224,15 @@ fn an_import_works_without_a_recipe_directory() {
         "norecipes-1.0-x86_64.tar",
         &[("usr/bin/norecipes", b"#!/bin/sh\n")],
     );
-    let out = sb.run(&["install", archive.to_str().unwrap()]);
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+    let _ = sb.ok(&["install", archive.to_str().unwrap()]);
+    assert!(
+        sb.root.join("usr/bin/norecipes").exists(),
+        "the imported archive did not install its payload"
     );
     assert!(
-        !out.status.success(),
-        "an archive without a recipe was imported:\n{text}"
+        sb.recipe_dir().join("norecipes.port").exists(),
+        "the imported archive did not leave a declaration for upgrades"
     );
-    assert!(
-        text.contains("prebuilt packages require a .port recipe")
-            && text.contains("package.allow_unverified = true"),
-        "the refusal did not explain the declaration:\n{text}"
-    );
-    assert!(!sb.root.join("usr/bin/norecipes").exists());
 }
 
 #[test]
@@ -844,6 +837,82 @@ fn a_deb_package_is_imported() {
     sb.ok(&["--verify"]);
     sb.ok(&["remove", "thing"]);
     assert!(!sb.root.join("usr/bin/thing").exists());
+}
+
+#[test]
+fn a_deb_without_a_recipe_or_allow_unverified_is_imported() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = raw_deb_with_control(
+        &sb,
+        "plain_1.0_amd64.deb",
+        b"Package: plain\nVersion: 1.0\nArchitecture: amd64\n",
+        &[(
+            "usr/bin/plain",
+            b"#!/bin/sh\necho plain\n".as_slice(),
+            0o755,
+        )],
+    );
+    let out = sb.ok(&["install", archive.to_str().unwrap()]);
+    assert!(
+        out.contains("applied") || out.contains("staged"),
+        "the package was not applied:\n{out}"
+    );
+    assert!(sb.root.join("usr/bin/plain").exists());
+    sb.ok(&["--verify"]);
+}
+
+#[test]
+fn a_deb_with_a_correct_sidecar_is_imported() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = raw_deb_with_control(
+        &sb,
+        "signedside_1.0_amd64.deb",
+        b"Package: signedside\nVersion: 1.0\nArchitecture: amd64\n",
+        &[(
+            "usr/bin/signedside",
+            b"#!/bin/sh\necho signedside\n".as_slice(),
+            0o755,
+        )],
+    );
+    fs::write(
+        archive.with_extension("deb.sha256"),
+        format!("{}  signedside_1.0_amd64.deb\n", sha256_file(&archive)),
+    )
+    .expect("sidecar");
+    let out = sb.ok(&["install", archive.to_str().unwrap()]);
+    assert!(out.contains("applied") || out.contains("staged"));
+    assert!(sb.root.join("usr/bin/signedside").exists());
+}
+
+#[test]
+fn a_deb_with_a_wrong_sidecar_is_refused() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = raw_deb_with_control(
+        &sb,
+        "badsaid_1.0_amd64.deb",
+        b"Package: badsaid\nVersion: 1.0\nArchitecture: amd64\n",
+        &[(
+            "usr/bin/badsaid",
+            b"#!/bin/sh\necho badsaid\n".as_slice(),
+            0o755,
+        )],
+    );
+    fs::write(archive.with_extension("deb.sha256"), "0".repeat(64)).expect("sidecar");
+    let out = sb.run(&["install", archive.to_str().unwrap()]);
+    assert!(!out.status.success(), "a wrong sidecar was accepted");
+    assert!(!sb.root.join("usr/bin/badsaid").exists());
 }
 
 #[test]

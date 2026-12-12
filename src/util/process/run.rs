@@ -137,12 +137,13 @@ fn run_logged_with(
         .iter()
         .map(|(key, value)| (*key, virtualize(value)))
         .collect();
+    let logged_args: Vec<String> = redact_args(&args);
     writeln!(
         spec.log,
         "\n$ {}{} {}",
         if sandbox.is_empty() { "" } else { "[sandbox] " },
         program,
-        args.join(" ")
+        logged_args.join(" ")
     )?;
     let mut cmd = prepare_command(&mut spec, &sandbox, &args, &extra_env, &program)?;
     if sandboxed && spec.credentials.is_some() && effective_uid.is_none() {
@@ -171,6 +172,97 @@ fn run_logged_with(
     crate::util::limits::ensure_free_space(spec.cwd)?;
     let child = cmd.spawn().with_context(|| format!("running {program}"))?;
     wait_for_child(child, &program, &args, spec.cwd, spec.log)
+}
+
+/// Keeps credentials out of the build log. Names are matched after removing
+/// leading dashes; values are never logged for a sensitive name. A sensitive
+/// flag whose value is a separate argument hides that argument too.
+fn redact_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            out.push("<redacted>".to_string());
+            redact_next = false;
+            continue;
+        }
+        if is_secret_flag(arg) {
+            out.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+        out.push(redact_arg(arg));
+    }
+    out
+}
+
+fn is_secret_flag(arg: &str) -> bool {
+    if !arg.starts_with('-') || arg.contains('=') {
+        return false;
+    }
+    secret_name(arg.trim_start_matches('-'))
+}
+
+fn redact_arg(arg: &str) -> String {
+    let Some((name, _)) = arg.split_once('=') else {
+        return redact_url(arg);
+    };
+    if secret_name(name.trim_start_matches('-')) {
+        format!("{name}=<redacted>")
+    } else {
+        redact_url(arg)
+    }
+}
+
+fn secret_name(name: &str) -> bool {
+    const SECRET_NAMES: &[&str] = &[
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "authorization",
+        "credential",
+        "cookie",
+    ];
+    let normalized = name.to_ascii_lowercase().replace('-', "_");
+    SECRET_NAMES
+        .iter()
+        .any(|needle| normalized.contains(needle))
+}
+
+fn redact_url(arg: &str) -> String {
+    let Some((scheme, rest)) = arg.split_once("://") else {
+        return arg.to_string();
+    };
+    let Some((authority, tail)) = rest.split_once('@') else {
+        return arg.to_string();
+    };
+    if !authority.contains(':') {
+        return arg.to_string();
+    }
+    format!("{scheme}://<redacted>@{tail}")
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::{redact_arg, redact_args};
+
+    #[test]
+    fn credential_arguments_are_redacted() {
+        assert_eq!(redact_arg("--token=abc"), "--token=<redacted>");
+        assert_eq!(redact_arg("--api-key=abc"), "--api-key=<redacted>");
+        assert_eq!(redact_arg("--prefix=/usr"), "--prefix=/usr");
+        assert_eq!(
+            redact_args(&["--password".into(), "hunter2".into(), "--quiet".into()]),
+            vec!["--password", "<redacted>", "--quiet"]
+        );
+        assert_eq!(
+            redact_arg("https://user:pass@example.test/file"),
+            "https://<redacted>@example.test/file"
+        );
+    }
 }
 
 /// Resolves a bare program name against the search path the child receives.

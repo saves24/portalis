@@ -24,13 +24,88 @@ MIN_VERSION=${PORTALIS_MIN_VERSION:-0.1.2}
 say() { printf '%s\n' "$*"; }
 die() { say "install.sh: $*" >&2; exit 1; }
 
+# A staging directory is safe only when its parent cannot be renamed by a
+# non-root account: root-owned, and either sticky or not writable by group or
+# other. TMPDIR can point anywhere, so it must pass this check before use.
+safe_parent() {
+    parent=$1
+    [ -d "$parent" ] && [ -x "$parent" ] || return 1
+    owner=$(stat -c '%u' "$parent" 2>/dev/null) || return 1
+    mode=$(stat -c '%a' "$parent" 2>/dev/null) || return 1
+    [ "$owner" -eq 0 ] || return 1
+    case "$mode" in
+        1??? ) return 0 ;;
+    esac
+    [ $((0$mode & 022)) -eq 0 ]
+}
+
+version_text() {
+    candidate=$1
+    if command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid=65534 --regid=65534 --clear-groups -- "$candidate" --version 2>/dev/null
+    elif command -v runuser >/dev/null 2>&1; then
+        runuser -u nobody -- "$candidate" --version 2>/dev/null
+    else
+        return 1
+    fi
+}
+
 version_runs() {
     candidate=$1
     if command -v setpriv >/dev/null 2>&1; then
-        setpriv --reuid=65534 --regid=65534 --clear-groups -- "$candidate" --version >/dev/null 2>&1
+        runner=setpriv
+    elif command -v runuser >/dev/null 2>&1; then
+        runner=runuser
     else
-        "$candidate" --version >/dev/null 2>&1
+        say "install.sh: refusing to execute the candidate binary as root; install util-linux (setpriv or runuser) so the version probe can drop privileges" >&2
+        return 1
     fi
+
+    # The candidate is often inside a root-private mktemp directory. Give the
+    # unprivileged probe its own traversable staging directory that contains
+    # no keys or other installer state. Prefer TMPDIR when it is usable, but
+    # retry /tmp and /var/tmp if the first location cannot execute files.
+    for parent in "${TMPDIR:-/tmp}" /tmp /var/tmp; do
+        case "$parent" in
+            /*) ;;
+            *) continue ;;
+        esac
+        safe_parent "$parent" || continue
+        staged=$(mktemp -d "$parent/portalis-version.XXXXXX") || continue
+        chmod 0755 "$staged" || { rm -rf "$staged"; continue; }
+        if ! install -m755 "$candidate" "$staged/portalis"; then
+            rm -rf "$staged"
+            continue
+        fi
+        if [ "$runner" = setpriv ]; then
+            if setpriv --reuid=65534 --regid=65534 --clear-groups -- "$staged/portalis" --version >/dev/null 2>&1; then
+                status=0
+            else
+                status=$?
+            fi
+        else
+            if runuser -u nobody -- "$staged/portalis" --version >/dev/null 2>&1; then
+                status=0
+            else
+                status=$?
+            fi
+        fi
+        rm -rf "$staged"
+        if [ "$status" -eq 0 ]; then
+            return 0
+        fi
+        # A non-zero status may mean this temporary directory cannot execute
+        # the candidate (for example noexec), or that the candidate is invalid.
+        # Try the next usable directory; an invalid binary still fails below.
+    done
+    say "install.sh: cannot execute the candidate binary as an unprivileged user in TMPDIR, /tmp, or /var/tmp" >&2
+    return 1
+}
+
+version_is_valid() {
+    case "$1" in
+        ''|.*|*.|*..*|*[!0-9.]*) return 1 ;;
+    esac
 }
 
 version_at_least() {
@@ -65,7 +140,7 @@ MCowBQYDK2VwAyEAr1yGK4KJ3YlKFV+SVtKKvCeNbd8t2jPODwIgGC7fAQc=
 -----END PUBLIC KEY-----'
 
 # Tools the installer itself uses.
-for tool in tar sha256sum; do
+for tool in tar sha256sum stat; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
 
@@ -77,6 +152,15 @@ done
 if [ -n "$missing" ]; then
     say "note: unpackers missing:$missing"
     say "      an archive that uses one of them fails to import until it is installed"
+fi
+
+# A piped script cannot prove its own identity; a caller that knows the
+# published digest can make the check meaningful before this script runs as root.
+if [ -n "${PORTALIS_INSTALLER_SHA256:-}" ]; then
+    [ -f "$0" ] || die "a pinned installer digest needs a script file, not a pipe"
+    actual=$(sha256sum "$0" 2>/dev/null | sed -n 's/ .*//p')
+    [ "$actual" = "$PORTALIS_INSTALLER_SHA256" ] \
+        || die "install.sh checksum mismatch: expected $PORTALIS_INSTALLER_SHA256, got $actual"
 fi
 
 argument=${1:-}
@@ -102,6 +186,7 @@ elif [ -n "$argument" ] && [ "$argument" != "latest" ]; then
         */*|.*) die "$argument does not exist" ;;
     esac
     version=$argument
+    version_is_valid "$version" || die "unusable version: $version"
 fi
 
 if [ -z "$binary" ]; then
@@ -130,10 +215,11 @@ if [ -z "$binary" ]; then
               | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)
         [ -n "$tag" ] || die "cannot find the latest release; pass a version instead"
         version=${tag#v}
+        version_is_valid "$version" || die "the release tag names an unusable version: $tag"
         version_at_least "$MIN_VERSION" "$version" \
             || die "latest release v$version is older than the minimum v$MIN_VERSION; refusing a silent downgrade"
         if [ -x "$LIBDIR/portalis" ]; then
-            installed=$("$LIBDIR/portalis" --version 2>/dev/null | sed -n '1s/.* //p')
+            installed=$(version_text "$LIBDIR/portalis" 2>/dev/null | sed -n '1s/.* //p')
             case "$installed" in
                 [0-9]*.[0-9]*.[0-9]*) ;;
                 *) installed= ;;
@@ -169,26 +255,35 @@ if [ -z "$binary" ]; then
     ( cd "$tmpdir" && sha256sum -c "$base.sha256" >/dev/null 2>&1 ) \
         || die "checksum mismatch for $base"
 
-    # Unpack without honouring the archive's owner or modes.
-    if ! tar --no-same-owner --no-same-permissions -xzf "$tmpdir/$base" -C "$tmpdir" 2>/dev/null; then
-        say "warning: this tar does not support --no-same-owner; unpacking without that hardening"
-        tar -xzf "$tmpdir/$base" -C "$tmpdir" || die "cannot unpack $base"
-    fi
+    # Unpack without honouring the archive's owner or modes. The hardened
+    # option is required; a fallback would silently weaken extraction.
+    tar --no-same-owner --no-same-permissions -xzf "$tmpdir/$base" -C "$tmpdir" \
+        || die "cannot unpack $base with --no-same-owner --no-same-permissions; install GNU tar"
     binary="$tmpdir/portalis"
     [ -f "$binary" ] && [ ! -L "$binary" ] \
         || die "the archive does not contain a portalis binary"
     [ -x "$binary" ] || die "the archived portalis is not executable"
 fi
 
-# Create the installation layout.
+# Create the installation layout. Every persistent Portalis path lives below
+# /var/portalis; the old split paths are only read by the binary during migration.
 install -d "$LIBDIR" "$BINDIR" "$UNITDIR" \
     /etc/portalis/packages /etc/portalis/trusted-keys \
-    /var/lib/portalis /var/db/portalis /var/log/portalis/builds \
+    /var/portalis /var/portalis/db /var/portalis/state /var/portalis/backup \
+    /var/portalis/containers /var/portalis/host-deps /var/portalis/journals \
+    /var/portalis/builds \
     /usr/portalis/packages /usr/portalis/appconfig /usr/portalis/etc
 
-# Recipes and ledger 0750; the state directory 0751.
-chmod 750 /etc/portalis /var/db/portalis
-chmod 751 /var/lib/portalis
+# Recipes and sensitive state are closed; containers and the host-dependency
+# CAS are traversable by the generated launchers.
+chmod 750 /etc/portalis /var/portalis/journals /var/portalis/builds
+chmod 751 /var/portalis /var/portalis/state /var/portalis/db
+chmod 700 /var/portalis/backup
+chmod 755 /var/portalis/containers /var/portalis/host-deps
+
+if [ -d /var/lib/portalis ] || [ -d /var/db/portalis ] || [ -d /var/log/portalis ]; then
+    say "note: existing Portalis data will be migrated to /var/portalis on the first command"
+fi
 
 # Install beside the target, verify the candidate, then replace the old binary.
 # The previous binary stays available until the new one has been verified.
@@ -214,7 +309,12 @@ fi
 if [ "$had_old" -eq 1 ]; then
     mv -f "$LIBDIR/portalis" "$old.installed" \
         || { restore_old; die "cannot move the old binary aside; upgrade aborted"; }
-    rm -f "$old" || die "cannot remove the previous binary; upgrade aborted"
+    if ! rm -f "$old"; then
+        if ! mv -f "$old.installed" "$LIBDIR/portalis"; then
+            die "cannot remove the previous binary and cannot restore it; the candidate remains staged"
+        fi
+        die "cannot remove the previous binary; the installed binary was restored"
+    fi
     old="$old.installed"
 fi
 if ! mv -f "$LIBDIR/.portalis.new" "$LIBDIR/portalis"; then
@@ -236,14 +336,17 @@ cat > "$UNITDIR/$UNIT" <<EOF
 Description=Portalis package activation
 DefaultDependencies=no
 After=local-fs.target
-RequiresMountsFor=/etc/portalis /var/lib/portalis /var/db/portalis /var/log/portalis /usr/portalis "$LIBDIR"
+RequiresMountsFor=/etc/portalis /var/portalis /usr/portalis "$LIBDIR"
 Before=shutdown.target reboot.target halt.target kexec.target
 
 [Service]
 Type=oneshot
 Environment=PORTALIS_APPLY_PENDING=1
 ExecStart="$LIBDIR/portalis"
-TimeoutStartSec=600
+TimeoutStartSec=120
+TimeoutStopSec=30
+JobTimeoutSec=150
+KillMode=mixed
 RemainAfterExit=yes
 
 [Install]
@@ -262,6 +365,8 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 say "installed $LIBDIR/portalis"
-say "version   $("$LIBDIR/portalis" --version | head -1)"
+installed_version=$(version_text "$LIBDIR/portalis" 2>/dev/null | head -1)
+[ -n "$installed_version" ] || die "the installed binary could not prove its version as an unprivileged user"
+say "version   $installed_version"
 say "command   $BINDIR/$CMD"
 say "next      $CMD install <archive>"

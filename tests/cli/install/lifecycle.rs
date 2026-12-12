@@ -193,7 +193,7 @@ fn an_unfinished_activation_is_reported() {
     write_unverified_recipe(&sb, "thing", "1.0", &archive);
     sb.ok(&["install", archive.to_str().unwrap()]);
     // what a kill -9 between the first link and the commit leaves behind
-    let marker = sb.root.join("var/lib/portalis/activating");
+    let marker = sb.root.join("var/portalis/state/activating");
     fs::write(&marker, b"thing 1.0\n").expect("marker");
 
     let out = sb.run(&["--verify"]);
@@ -232,12 +232,12 @@ fn a_finished_remove_leaves_no_operation_marker() {
     );
     sb.ok(&["install", archive.to_str().unwrap()]);
     sb.ok(&["remove", "clean"]);
-    let marker = sb.root.join("var/lib/portalis/operation");
+    let marker = sb.root.join("var/portalis/state/operation");
     assert!(
         !marker.exists(),
         "a finished remove left its operation marker behind"
     );
-    let journals: Vec<String> = fs::read_dir(sb.root.join("var/lib/portalis"))
+    let journals: Vec<String> = fs::read_dir(sb.root.join("var/portalis/journals"))
         .expect("state directory")
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.file_name().to_string_lossy().to_string())

@@ -67,6 +67,19 @@ pub(crate) struct ContainerPlan {
     pub(crate) missing: Vec<MissingDependency>,
 }
 
+/// Directories whose contents are writable at runtime or are user/configuration
+/// data. Extra files there are not treated as image tampering.
+pub(crate) fn is_runtime_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Normal(name))
+            if matches!(
+                name.to_str(),
+                Some("tmp" | "var" | "run" | "home" | "root" | "dev" | "proc" | "sys")
+            )
+    )
+}
+
 fn optional_targets(entries: &[String]) -> Result<BTreeSet<String>> {
     let mut targets = BTreeSet::new();
     for entry in entries {
@@ -502,7 +515,7 @@ mod tests {
 
     #[test]
     fn retains_only_the_elf_closure() {
-        let exe = std::env::current_exe().unwrap();
+        let exe = crate::elf::dynamic_elf_for_tests();
         let info = crate::elf::elf_info(&exe).unwrap();
         let mut entries = vec![PlanEntry {
             source: exe.clone(),

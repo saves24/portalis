@@ -135,7 +135,10 @@ impl<R: Read> Cursor<R> {
                         // Alpine marks each payload entry with this checksum in
                         // a pax extended header; it is metadata, not payload.
                         "APK-TOOLS.checksum.SHA1" | "APK-TOOLS.checksum.SHA256" => {}
-                        other => bail!("archive uses the unsupported pax key {other}"),
+                        // Unknown extended keys are metadata this reader does
+                        // not need to act on. They cannot redirect the member
+                        // data here; path, linkpath and size are handled above.
+                        _other => {}
                     }
                 }
             }
@@ -175,7 +178,7 @@ impl<R: Read> Cursor<R> {
                 None => header_name(header)?,
             },
         };
-        // a name that was not taken above belongs to no member
+        // Drop a long name no member consumed.
         self.long_name = None;
         let kind = match typeflag {
             '0' | '\0' | '7' => Kind::File,
@@ -268,7 +271,13 @@ impl<R: Read> Cursor<R> {
 /// anything else. Used to read a package's metadata before installing it.
 pub fn read_member<R: Read>(reader: &mut R, want: &str) -> Result<Option<Vec<u8>>> {
     let mut cursor = Cursor::new(reader);
+    let mut unpacked: u64 = 0;
     while let Some(member) = cursor.next()? {
+        unpacked = unpacked.saturating_add(member.size);
+        let ceiling = max_unpacked_bytes();
+        if unpacked > ceiling {
+            bail!("archive expands past {ceiling} bytes");
+        }
         let path = member
             .path
             .trim_start_matches("./")
@@ -300,7 +309,13 @@ pub fn read_member<R: Read>(reader: &mut R, want: &str) -> Result<Option<Vec<u8>
 pub fn members<R: Read>(reader: &mut R) -> Result<Vec<Member>> {
     let mut cursor = Cursor::new(reader);
     let mut found = Vec::new();
+    let mut unpacked: u64 = 0;
     while let Some(member) = cursor.next()? {
+        unpacked = unpacked.saturating_add(member.size);
+        let ceiling = max_unpacked_bytes();
+        if unpacked > ceiling {
+            bail!("archive expands past {ceiling} bytes");
+        }
         if member.size > 0 {
             cursor.skip_data(member.size)?;
         }

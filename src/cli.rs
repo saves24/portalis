@@ -46,12 +46,21 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
-    /// Build and apply a package from an archive
+    /// Build and apply a package from one or more archives
     Install {
-        /// Archive path
-        #[arg(value_name = "ARCHIVE")]
-        target: String,
+        /// Archive paths
+        #[arg(value_name = "ARCHIVE", required = true)]
+        targets: Vec<String>,
         /// Install an archive into an application container
+        #[arg(long)]
+        container: bool,
+    },
+    /// Upgrade one or more installed packages from archives
+    Upgrade {
+        /// Archive paths
+        #[arg(value_name = "ARCHIVE", required = true)]
+        targets: Vec<String>,
+        /// Upgrade an application container
         #[arg(long)]
         container: bool,
     },
@@ -60,6 +69,8 @@ pub(crate) enum Commands {
         /// Package name
         #[arg(value_name = "NAME")]
         name: String,
+        /// Also delete the store once no process holds it; a retained generation
+        /// keeps it unless --force is also given
         #[arg(long)]
         purge: bool,
         /// Drop a staged copy only; the installed version stays
@@ -122,7 +133,17 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: PermissionAction,
     },
-    /// Report database, store, link and sandbox health without changing anything
+    /// Internal: run the Landlock fallback of an old launcher
+    #[command(name = "__landlock-exec", hide = true)]
+    LandlockExec {
+        root: String,
+        package: String,
+        target: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Report database, store, link and sandbox health; a legacy data layout
+    /// must be migrated by a write command first
     Doctor,
     /// Generate package-local declarations from an archive or directory
     Config {

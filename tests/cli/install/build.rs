@@ -139,7 +139,7 @@ fn a_source_archive_becomes_an_application_container() {
         "the container entry was not written"
     );
     assert!(
-        fs::read_dir(sb.root.join("var/lib/portalis/containers"))
+        fs::read_dir(sb.root.join("var/portalis/containers"))
             .expect("containers")
             .next()
             .is_some(),
@@ -239,8 +239,8 @@ fn a_read_only_root_fails_the_install_without_leaving_a_store() {
     };
     for dir in [
         "etc/portalis/packages",
-        "var/log/portalis/builds",
-        "var/db/portalis",
+        "var/portalis/builds",
+        "var/portalis/db",
     ] {
         fs::create_dir_all(mount.join(dir)).expect("layout on tmpfs");
     }
@@ -285,8 +285,8 @@ fn a_full_disk_fails_the_install_without_leaving_a_store() {
     // the mount hides what the build created; the layout is made again
     for dir in [
         "etc/portalis/packages",
-        "var/log/portalis/builds",
-        "var/db/portalis",
+        "var/portalis/builds",
+        "var/portalis/db",
     ] {
         fs::create_dir_all(mount.join(dir)).expect("layout on tmpfs");
     }
@@ -685,7 +685,7 @@ fn an_offline_build_cannot_open_a_udp_socket() {
         "a UDP socket was opened inside an offline build:\n{text}"
     );
     let mut log_text = String::new();
-    if let Ok(entries) = fs::read_dir(sb.root.join("var/log/portalis/builds")) {
+    if let Ok(entries) = fs::read_dir(sb.root.join("var/portalis/builds")) {
         for entry in entries.flatten() {
             if let Ok(body) = fs::read_to_string(entry.path()) {
                 log_text.push_str(&body);

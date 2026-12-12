@@ -29,7 +29,7 @@ fn clean_keeps_the_backup_of_an_adopted_file() {
 
     // the backup keeps the mtime of the file it replaced
     let mut backups = Vec::new();
-    let mut stack = vec![sb.root.join("var/lib/portalis/backup")];
+    let mut stack = vec![sb.root.join("var/portalis/backup")];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -109,7 +109,7 @@ fn a_corrupt_database_is_reported_not_a_panic() {
     );
     write_unverified_recipe(&sb, "dbcorrupt", "1.0", &archive);
     sb.ok(&["install", archive.to_str().unwrap()]);
-    let db = sb.root.join("var/db/portalis/db.sqlite");
+    let db = sb.root.join("var/portalis/db/db.sqlite");
     assert!(db.exists(), "the install did not create a database");
     fs::write(&db, b"this is not a sqlite database").expect("corrupt the database");
 
@@ -218,7 +218,7 @@ fn clean_backups_does_not_follow_symlinked_directories() {
         .expect("touch is available");
     assert!(status.success(), "could not age the outside file");
 
-    let backup_root = sb.root.join("var/lib/portalis/backup");
+    let backup_root = sb.root.join("var/portalis/backup");
     fs::create_dir_all(&backup_root).expect("backup root");
     let stale = backup_root.join("stale.txt");
     fs::write(&stale, b"stale backup\n").expect("stale backup");
@@ -268,7 +268,7 @@ fn clean_backups_does_not_follow_a_symlinked_backup_root() {
         .expect("touch is available");
     assert!(status.success(), "could not age the outside file");
 
-    let backup_root = sb.root.join("var/lib/portalis/backup");
+    let backup_root = sb.root.join("var/portalis/backup");
     let _ = fs::remove_dir_all(&backup_root);
     std::os::unix::fs::symlink(&outside, &backup_root).expect("symlink the backup root");
 

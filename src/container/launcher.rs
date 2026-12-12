@@ -120,7 +120,15 @@ fn add_parent_dirs(args: &mut Vec<Arg>, root: &Path, target_path: &str) {
 /// The sandbox mounts for one entry point: a writable tmpfs root with the
 /// image's system trees bound read-only, and the caller's home and cwd.
 fn arguments(root: &Path, policy: &Policy) -> Vec<Arg> {
-    let mut args = vec![text("--tmpfs"), text("/")];
+    let mut args = Vec::new();
+    if policy.tmpfs_mb > 0 {
+        args.push(text("--size"));
+        args.push(text(
+            policy.tmpfs_mb.saturating_mul(1024 * 1024).to_string(),
+        ));
+    }
+    args.push(text("--tmpfs"));
+    args.push(text("/"));
     for dir in ["usr", "etc", "opt", "srv"] {
         let path = root.join(dir);
         if path.exists() {
@@ -162,6 +170,12 @@ fn arguments(root: &Path, policy: &Policy) -> Vec<Arg> {
     for value in ["--dev", "/dev", "--proc", "/proc"] {
         args.push(text(value));
     }
+    if policy.tmpfs_mb > 0 {
+        args.push(text("--size"));
+        args.push(text(
+            policy.tmpfs_mb.saturating_mul(1024 * 1024).to_string(),
+        ));
+    }
     args.push(text("--tmpfs"));
     args.push(text("/dev/shm"));
     for directory in ["/tmp", "/var", "/run"] {
@@ -173,6 +187,20 @@ fn arguments(root: &Path, policy: &Policy) -> Vec<Arg> {
         }
         args.push(text("--tmpfs"));
         args.push(text(directory));
+    }
+    // A package may ship files below /var. Keep that image tree visible while
+    // leaving /tmp and /run as private runtime filesystems.
+    let image_var = root.join("var");
+    if std::fs::symlink_metadata(&image_var)
+        .map(|meta| meta.file_type().is_dir())
+        .unwrap_or(false)
+    {
+        bind(
+            &mut args,
+            "--bind",
+            image_var.to_string_lossy().to_string(),
+            "/var",
+        );
     }
     // Package files live in the container and link back to it by absolute path.
     bind(
@@ -276,9 +304,9 @@ fn cgroup_prefix(policy: &Policy, user: bool) -> Result<String> {
         return Ok(String::new());
     }
     let Some(program) = crate::util::trusted_program("systemd-run") else {
-        // Alpine and other non-systemd hosts have no aggregate cgroup helper;
-        // the per-process rlimits below still apply.
-        return Ok(String::new());
+        bail!(
+            "systemd-run is required to enforce the container's aggregate memory and process limits"
+        );
     };
     let user = if user { "--user " } else { "" };
     Ok(format!(
@@ -288,7 +316,7 @@ fn cgroup_prefix(policy: &Policy, user: bool) -> Result<String> {
     ))
 }
 
-/// The per-process fallback limits for one container entry.
+/// The per-process limits applied to every container entry.
 fn limit_prefix(policy: &Policy) -> Result<String> {
     let mut limits = Vec::new();
     if policy.memory_max_mb > 0 {
@@ -379,9 +407,10 @@ pub(crate) fn script(
         if pwd_bound {
             guard.push_str(" \"$pwd\"");
         }
-        guard.push_str(
-            "; do\n  case \"$value\" in\n    /|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/etc|/etc/*|/usr|/usr/*|/boot|/boot/*|/root|/root/*|/var|/var/lib/portalis|/var/lib/portalis/*|/var/db/portalis|/var/db/portalis/*|/var/log/portalis|/var/log/portalis/*)\n      echo \"moirse: refusing to bind $value\" >&2\n      exit 1\n      ;;\n  esac\ndone\n",
-        );
+        guard.push_str(&format!(
+            "; do\n  case \"$value\" in\n    /|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/etc|/etc/*|/usr|/usr/*|/boot|/boot/*|/root|/root/*|/var|{var}|{var}/*|/var/lib/portalis|/var/lib/portalis/*|/var/db/portalis|/var/db/portalis/*|/var/log/portalis|/var/log/portalis/*)\n      echo \"moirse: refusing to bind $value\" >&2\n      exit 1\n      ;;\n  esac\ndone\n",
+            var = crate::paths::VAR_ROOT
+        ));
         let mut missing = Vec::new();
         if home_bound {
             missing.push("-z \"$home\"");
@@ -428,8 +457,14 @@ mod tests {
             .iter()
             .map(Arg::render)
             .collect();
-        assert_eq!(args[0], "'--tmpfs'");
-        assert_eq!(args[1], "'/'");
+        assert!(args.windows(4).any(|w| {
+            w == [
+                "'--size'".to_string(),
+                format!("'{}'", 256u64 * 1024 * 1024),
+                "'--tmpfs'".to_string(),
+                "'/'".to_string(),
+            ]
+        }));
         assert!(args.windows(3).any(|w| w
             == [
                 "'--ro-bind'".to_string(),
@@ -442,6 +477,39 @@ mod tests {
             .windows(3)
             .any(|w| { w[0] == "'--bind'" && w[1] == "\"$HOME\"" && w[2] == "\"$HOME\"" }));
         assert!(args.iter().any(|a| a == "'--unshare-net'"));
+    }
+
+    #[test]
+    fn image_var_is_visible_after_the_tmpfs_stage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("usr")).expect("usr");
+        std::fs::create_dir_all(dir.path().join("var/lib/app")).expect("var");
+        let args: Vec<String> = arguments(dir.path(), &Policy::default())
+            .iter()
+            .map(Arg::render)
+            .collect();
+        assert!(args.windows(3).any(|w| w
+            == [
+                "'--bind'".to_string(),
+                format!("'{}'", dir.path().join("var").display()),
+                "'/var'".to_string()
+            ]));
+    }
+
+    #[test]
+    fn a_symlinked_image_var_is_not_bound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("usr")).expect("usr");
+        std::os::unix::fs::symlink("/etc", dir.path().join("var")).expect("symlink");
+        let args: Vec<String> = arguments(dir.path(), &Policy::default())
+            .iter()
+            .map(Arg::render)
+            .collect();
+        assert!(!args.windows(3).any(|w| {
+            w[0] == "'--bind'"
+                && w[1] == format!("'{}'", dir.path().join("var").display())
+                && w[2] == "'/var'"
+        }));
     }
 
     #[test]
@@ -526,7 +594,7 @@ mod tests {
 
     #[test]
     fn a_script_quotes_every_literal_and_rejects_quotes() {
-        let root = std::path::Path::new("/var/lib/portalis/containers/work");
+        let root = std::path::Path::new("/var/portalis/containers/work");
         let open = Policy {
             network: true,
             write: vec![BindPath::HomeSubdir("Downloads".into()), BindPath::Pwd],

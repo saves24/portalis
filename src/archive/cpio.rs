@@ -131,6 +131,10 @@ pub(crate) fn extract_cpio<R: Read>(reader: &mut R, root: &Path) -> Result<usize
         match kind {
             0o040000 => {
                 create_directory(&path, mode, &mut directories)?;
+                if filesize > 0 {
+                    copy_exact(reader, &mut std::io::sink(), filesize)?;
+                    skip_padding(reader, filesize as usize)?;
+                }
             }
             0o100000 => {
                 let data_size = filesize;

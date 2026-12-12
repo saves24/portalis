@@ -14,7 +14,9 @@ pub(crate) fn restore_created(target_root: &Path, created: &[(String, Previous)]
     for (path, previous) in created {
         let step = (|| -> Result<()> {
             match previous {
-                Previous::Missing => crate::links::remove_in_live(target_root, path)?,
+                Previous::Missing | Previous::MissingFile => {
+                    crate::links::remove_in_live(target_root, path)?
+                }
                 Previous::Symlink { target } => {
                     crate::links::remove_in_live(target_root, path)?;
                     crate::links::safe_symlink(target_root, path, target)?;
@@ -89,8 +91,12 @@ pub(super) fn check_protected_links(
 ) -> Result<()> {
     let root = fs::canonicalize(target_root)
         .with_context(|| format!("resolving {}", target_root.display()))?;
+    let persisted_scope = db.protected_scope(&pkg.name)?;
     for entry in db.pending_of(&pkg.name)? {
-        if entry.kind != crate::install::KIND_SYMLINK || crate::policy::allow_protected_paths() {
+        if entry.kind != crate::install::KIND_SYMLINK
+            || crate::policy::allow_protected_paths()
+            || persisted_scope
+        {
             continue;
         }
         let live = crate::links::live_path(target_root, &entry.path);

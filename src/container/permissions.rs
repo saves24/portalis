@@ -766,11 +766,29 @@ where
         let old_manifest = fs::read(&manifest_path)
             .with_context(|| format!("reading {}", manifest_path.display()))?;
         let old_qualified = super::install::read_optional_entry(&qualified)?;
+        if old_qualified
+            .as_deref()
+            .is_some_and(|body| !super::install::is_portalis_launcher(body))
+        {
+            bail!(
+                "refusing to replace {}; it is not a Portalis launcher",
+                qualified.display()
+            );
+        }
         let old_bare = if qualified_active {
             super::install::read_optional_entry(&bare)?
         } else {
             None
         };
+        if old_bare
+            .as_deref()
+            .is_some_and(|body| !super::install::is_portalis_launcher(body))
+        {
+            bail!(
+                "refusing to replace {}; it is not a Portalis launcher",
+                bare.display()
+            );
+        }
         let create_os_release = next.permissions.get("system.info.os_release")?
             && !root.join("etc/os-release").exists();
         if let Some(target) = target {
@@ -793,6 +811,15 @@ where
 
     if changes.is_empty() {
         return Ok(());
+    }
+
+    let mut journal = super::mutation::MutationJournal::begin(paths, "permissions")?;
+    for change in &changes {
+        journal.record(paths, &change.manifest_path)?;
+        journal.record(paths, &change.qualified)?;
+        if change.qualified_active {
+            journal.record(paths, &change.bare)?;
+        }
     }
 
     let mut written_manifests: Vec<usize> = Vec::new();
@@ -875,6 +902,7 @@ where
         let name = &change.entry.manifest.plan.metadata.name;
         say!("updated {}", layout::selector(name, &change.entry.id));
     }
+    journal.commit()?;
     Ok(())
 }
 

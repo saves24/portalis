@@ -125,7 +125,9 @@ mod tests {
 
     #[test]
     fn closes_over_the_running_binary() {
-        let exe = std::env::current_exe().unwrap();
+        // Static musl test executables have no NEEDED entries; use a real
+        // dynamically linked ELF so the closure logic is still exercised.
+        let exe = crate::elf::dynamic_elf_for_tests();
         let info = crate::elf::elf_info(&exe).unwrap();
         let mut entries = vec![file(&exe.to_string_lossy(), exe.clone())];
         for needed in &info.needed {
@@ -146,7 +148,7 @@ mod tests {
 
     #[test]
     fn reports_a_library_without_a_provider() {
-        let exe = std::env::current_exe().unwrap();
+        let exe = crate::elf::dynamic_elf_for_tests();
         let info = crate::elf::elf_info(&exe).unwrap();
         assert!(!info.needed.is_empty());
         let closure = close(vec![file(&exe.to_string_lossy(), exe.clone())], &[exe]).unwrap();

@@ -43,6 +43,17 @@ fn run_autotools(step: BuildStep<'_>) -> Result<()> {
         log,
         ..
     } = step;
+    if !srcdir.join("configure").is_file() && srcdir.join("configure.ac").is_file() {
+        util::run_logged_as(
+            "autoreconf",
+            &["-fi".to_string()],
+            srcdir,
+            log,
+            envs,
+            creds,
+            Some(policy),
+        )?;
+    }
     let mut args = vec![format!("--prefix={prefix_s}")];
     args.extend(recipe.build.args.iter().cloned());
     util::run_logged_as("./configure", &args, srcdir, log, envs, creds, Some(policy))?;

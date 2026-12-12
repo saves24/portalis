@@ -31,6 +31,7 @@ mod no_image_tests {
                 version: "1.0".into(),
                 recipe_sha256: "0".repeat(64),
                 source_sha256: "0".repeat(64),
+                archive_sha256: String::new(),
                 cflags: String::new(),
                 rustflags: String::new(),
                 rpath: Vec::new(),

@@ -45,8 +45,9 @@ pub(crate) struct ElfInfo {
     pub(crate) interpreter: Option<String>,
 }
 
-/// A binary above this size is not read.
-const ELF_READ_LIMIT: u64 = 512 * 1024 * 1024;
+/// A binary above this size is not read. ELF headers and the dynamic section
+/// live in the first pages; a larger build artifact is not worth a full read.
+const ELF_READ_LIMIT: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn elf_info(path: &Path) -> Option<ElfInfo> {
     // A file above the size ceiling is left unread and answers "unknown".
@@ -124,6 +125,34 @@ fn parse_elf(bytes: &[u8]) -> Option<ElfInfo> {
         soname,
         interpreter: elf.interpreter.map(|value| value.to_string()),
     })
+}
+
+#[cfg(test)]
+pub(crate) fn dynamic_elf_for_tests() -> PathBuf {
+    // A statically linked test binary has no NEEDED entries of its own. Use a
+    // real dynamically linked system ELF to keep the dependency-closure tests
+    // meaningful without depending on the test runner's link mode.
+    const CANDIDATES: &[&str] = &[
+        "/usr/bin/env",
+        "/bin/sh",
+        "/usr/bin/python3",
+        "/usr/bin/perl",
+        "/lib/aarch64-linux-gnu/libc.so.6",
+        "/lib/x86_64-linux-gnu/libc.so.6",
+        "/usr/lib/aarch64-linux-gnu/libc.so.6",
+        "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    ];
+    for candidate in CANDIDATES {
+        let path = PathBuf::from(candidate);
+        if elf_info(&path).is_some_and(|info| !info.needed.is_empty() && info.interpreter.is_some())
+        {
+            return path;
+        }
+    }
+    panic!(
+        "tests need a dynamically linked system ELF; tried {}",
+        CANDIDATES.join(", ")
+    );
 }
 
 pub(crate) fn elf_needed(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>, u8)> {

@@ -121,7 +121,7 @@ pub(crate) fn scrub_stage_allowing(
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            // A link is left alone.
+            // A symlink's target is checked, but never rewritten.
             let kind = match entry.file_type() {
                 Ok(kind) => kind,
                 Err(_) => {
@@ -529,8 +529,8 @@ mod tests {
     fn a_path_word_is_not_a_leaked_builder_path() {
         // the release binary carries these as its own directory names
         assert!(!super::mentions_path(
-            b"\x7fELF ... /var/lib/portalis ...",
-            "/var/lib/portalis"
+            b"\x7fELF ... /var/portalis/state ...",
+            "/var/portalis/state"
         ));
         assert!(!super::mentions_path(
             b"... sbin:/bin/root LC_ALL ...",
@@ -538,8 +538,8 @@ mod tests {
         ));
         // a real leak is a prefix of a longer path
         assert!(super::mentions_path(
-            b"... /var/lib/portalis/build-abc/src/main.rs ...",
-            "/var/lib/portalis/build-abc"
+            b"... /var/portalis/state/build-abc/src/main.rs ...",
+            "/var/portalis/state/build-abc"
         ));
         let parent = std::env::temp_dir().join(format!("portalis-parent-{}", std::process::id()));
         let nested = parent.join("nested/registry");
@@ -572,16 +572,19 @@ mod tests {
 
     #[test]
     fn a_path_that_ends_the_file_counts_as_a_leak() {
-        let data = b"prefix=/var/lib/portalis/build-abc";
+        let data = b"prefix=/var/portalis/state/build-abc";
         assert!(
-            mentions_path(data, "/var/lib/portalis"),
+            mentions_path(data, "/var/portalis/state"),
             "a leaked path at the end of the file went unnoticed"
         );
         assert!(mentions_path(
-            b"cd /var/lib/portalis/x",
-            "/var/lib/portalis"
+            b"cd /var/portalis/state/x",
+            "/var/portalis/state"
         ));
-        assert!(!mentions_path(b"/var/lib/portalis2/x", "/var/lib/portalis"));
+        assert!(!mentions_path(
+            b"/var/portalis/state2/x",
+            "/var/portalis/state"
+        ));
     }
 
     #[test]

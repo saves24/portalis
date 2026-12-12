@@ -26,6 +26,11 @@ struct PackageIdentity {
 }
 
 pub(crate) fn run(action: &ConfigAction) -> Result<()> {
+    if !util::is_root() {
+        util::warn(format_args!(
+            "config set writes a recipe owned by this account; root installs only trust root-owned recipes. Run config set as root for a package you intend to install"
+        ));
+    }
     match action {
         ConfigAction::Set { path } => set(path),
     }

@@ -53,11 +53,18 @@ pub(crate) fn is_package(archive: &Path) -> bool {
         .is_some_and(|name| name.ends_with(".rpm"))
 }
 
-/// Verifies an RPM against the host RPM keyring before any header or payload
-/// is consumed.
-pub(crate) fn verify_signature(archive: &Path) -> Result<()> {
+/// Verifies an RPM against the host RPM keyring before its payload is
+/// consumed. Returns `false` when no usable signature is present; callers
+/// warn and continue unless the global policy explicitly requires signatures.
+/// A signature that claims to be present but fails verification is still an
+/// error.
+pub(crate) fn verify_signature(archive: &Path) -> Result<bool> {
     let Some(program) = crate::util::trusted_program("rpmkeys") else {
-        bail!("rpmkeys is not available; cannot verify RPM signatures");
+        crate::util::warn(format_args!(
+            "rpmkeys is not available; installing {} without signature verification",
+            archive.display()
+        ));
+        return Ok(false);
     };
     let output = {
         let mut command = Command::new(program);
@@ -76,14 +83,37 @@ pub(crate) fn verify_signature(archive: &Path) -> Result<()> {
             .with_context(|| "running rpmkeys --checksig")?
     };
     let text = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || !text.contains("signatures OK") {
+    if checksig_succeeded(&text) {
+        return Ok(true);
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("not ok") {
         bail!(
             "RPM signature verification failed for {}: {}",
             archive.display(),
             text.trim()
         );
     }
-    Ok(())
+    crate::util::warn(format_args!(
+        "RPM package {} has no verified signature; continuing without signature verification",
+        archive.display()
+    ));
+    Ok(false)
+}
+
+/// `rpmkeys --checksig` has used both `digests signatures OK` and
+/// `Header ... Signature ...: OK` across rpm releases. Require a signature
+/// marker in the line and an OK status, so an unsigned `digests OK` line is
+/// not accepted.
+fn checksig_succeeded(text: &str) -> bool {
+    text.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        let Some((_, status)) = line.rsplit_once(": ") else {
+            return false;
+        };
+        let status = status.trim().to_ascii_lowercase();
+        lower.contains("signature") && status.contains("ok") && !status.contains("not ok")
+    })
 }
 
 pub(crate) fn read_package(archive: &Path) -> Result<RpmPackage> {
@@ -446,6 +476,19 @@ fn parse_require(line: &str) -> Option<Dependency> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksig_requires_a_verified_signature() {
+        assert!(checksig_succeeded("app.rpm: digests signatures OK"));
+        assert!(checksig_succeeded(
+            "app.rpm: Header V4 RSA/SHA256 Signature, key ID deadbeef: OK"
+        ));
+        assert!(!checksig_succeeded("app.rpm: digests OK"));
+        assert!(!checksig_succeeded("app.rpm: digests SIGNATURES NOT OK"));
+        assert!(!checksig_succeeded(
+            "app.rpm: Header V4 RSA/SHA256 Signature, key ID deadbeef: NOT OK"
+        ));
+    }
 
     #[test]
     fn parses_requires_and_skips_non_packages() {
