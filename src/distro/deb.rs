@@ -24,15 +24,57 @@ pub(crate) const CONTROL_MEMBERS: [&str; 5] = [
     "control.tar.bz2",
 ];
 
+/// Maintainer scripts a Debian control archive may carry.
+const MAINTAINER_SCRIPTS: [&str; 4] = ["preinst", "postinst", "prerm", "postrm"];
+
+/// The control file and the maintainer scripts that ship beside it.
+pub(crate) struct ControlInfo {
+    pub(crate) text: String,
+    pub(crate) maintainer_scripts: Vec<String>,
+}
+
+fn control_archive(archive: &Path, work: &Path) -> Result<Option<PathBuf>> {
+    Ok(ar_member(archive, &CONTROL_MEMBERS, work)?.map(|(path, _)| path))
+}
+
 /// Reads the control file text without extracting the payload.
 pub(crate) fn control_text(archive: &Path, work: &Path) -> Result<Option<String>> {
-    let Some((control_tar, _)) = ar_member(archive, &CONTROL_MEMBERS, work)? else {
+    let Some(control_tar) = control_archive(archive, work)? else {
         return Ok(None);
     };
     let Some(bytes) = read_member(&control_tar, "control")? else {
         return Ok(None);
     };
     Ok(Some(String::from_utf8_lossy(&bytes).to_string()))
+}
+
+/// Reads the control file and lists any Debian maintainer scripts.
+pub(crate) fn control_info(archive: &Path, work: &Path) -> Result<Option<ControlInfo>> {
+    let Some(control_tar) = control_archive(archive, work)? else {
+        return Ok(None);
+    };
+    let Some(bytes) = read_member(&control_tar, "control")? else {
+        return Ok(None);
+    };
+    let mut maintainer_scripts = Vec::new();
+    for member in list_members(&control_tar)? {
+        if member.kind != crate::tar::Kind::File {
+            continue;
+        }
+        let name = member
+            .path
+            .trim_start_matches("./")
+            .trim_start_matches('/');
+        if MAINTAINER_SCRIPTS.contains(&name) {
+            maintainer_scripts.push(name.to_string());
+        }
+    }
+    maintainer_scripts.sort();
+    maintainer_scripts.dedup();
+    Ok(Some(ControlInfo {
+        text: String::from_utf8_lossy(&bytes).to_string(),
+        maintainer_scripts,
+    }))
 }
 
 /// Lifts the payload member (data.tar or a compressed data.tar) into `work`.

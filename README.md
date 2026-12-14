@@ -22,19 +22,19 @@ Download the latest release from:
 Run the official installer as root:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh
 ```
 
 To install the latest release explicitly:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh -s -- latest
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh -s -- latest
 ```
 
 To install a specific version, pass its version number:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh -s -- <version>
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh -s -- <version>
 ```
 
 Check the installed version:

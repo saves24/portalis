@@ -95,6 +95,7 @@ fn add_host_link(plan: &mut ContainerPlan, target: &str) -> Result<()> {
     plan.insert_entry(PlanEntry {
         source: source.to_path_buf(),
         target: target.to_string(),
+        host_path: None,
         mode: metadata.permissions().mode(),
         kind: PlanEntryKind::Symlink {
             target: link.to_string_lossy().to_string(),

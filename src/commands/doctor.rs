@@ -47,8 +47,33 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
     let mut report = Report::default();
     say!("Portalis Doctor\n");
 
+    match crate::portalisd::client::status(paths, std::time::Duration::from_millis(200)) {
+        Ok(status) => {
+            say!(
+                "portalisd: running {} (pid {})\n",
+                status.version,
+                status.pid
+            );
+            if let Some(runtime) = status.runtime.as_ref() {
+                if let Some(problem) = &runtime.problem {
+                    say!("portalisd runtime: {problem}\n");
+                }
+            }
+            if let Some(integrity) = status.integrity.as_deref() {
+                say!("portalisd integrity: {integrity}\n");
+            }
+        }
+        Err(_) => say!("portalisd: not running\n"),
+    }
+    if let Ok(report) = crate::portalisd::client::verify(paths, std::time::Duration::from_millis(200)) {
+        for problem in report.problems {
+            say!("portalisd: {problem}\n");
+        }
+    }
+
     check_layout(paths, &mut report);
     check_config(paths, &mut report);
+    check_runtime(&mut report);
     check_systemd(paths, &mut report);
     check_sandbox(paths, &mut report);
     check_disk(paths, &mut report);
@@ -86,6 +111,7 @@ fn check_layout(paths: &Paths, report: &mut Report) {
         ("database", paths.db_dir()),
         ("backup", paths.backup_root()),
         ("containers", paths.containers_dir()),
+        ("runtime", paths.runtime_dir()),
         ("host dependencies", paths.host_deps_dir()),
         ("journals", paths.journals_dir()),
         ("build logs", paths.logs()),
@@ -97,7 +123,13 @@ fn check_layout(paths: &Paths, report: &mut Report) {
     for (label, path) in directories {
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                report.fail(label, format!("{} is a symbolic link", path.display()));
+                let supported_backup = label == "backup"
+                    && fs::metadata(&path)
+                        .map(|meta| meta.is_dir())
+                        .unwrap_or(false);
+                if !supported_backup {
+                    report.fail(label, format!("{} is a symbolic link", path.display()));
+                }
             }
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => report.fail(label, format!("{} is not a directory", path.display())),
@@ -111,6 +143,30 @@ fn check_layout(paths: &Paths, report: &mut Report) {
         report.ok("layout", "directories present");
     } else {
         report.warn("layout", format!("missing: {}", missing.join(", ")));
+    }
+}
+
+fn check_runtime(report: &mut Report) {
+    match crate::runtime::backend::status() {
+        Ok(Some(selection)) => {
+            let detail = format!(
+                "{} at {} ({})",
+                selection.name.as_str(),
+                selection.path.display(),
+                selection.version_text()
+            );
+            if selection.name == crate::runtime::backend::RuntimeName::Pwrap {
+                report.ok("runtime", detail);
+            } else {
+                let reason = selection
+                    .fallback_reason
+                    .as_deref()
+                    .unwrap_or("pwrap is unavailable");
+                report.warn("runtime", format!("{detail}; fallback: {reason}"));
+            }
+        }
+        Ok(None) => report.fail("runtime", "pwrap and bubblewrap are both missing"),
+        Err(error) => report.fail("runtime", format!("{error:#}")),
     }
 }
 
@@ -328,9 +384,23 @@ fn check_links(paths: &Paths, db: &Db, report: &mut Report) {
             return;
         }
     };
+    let store_only: std::collections::HashSet<String> = match db.packages() {
+        Ok(packages) => packages
+            .into_iter()
+            .filter(|pkg| crate::stage::store::store_only(std::path::Path::new(&pkg.store_path)))
+            .map(|pkg| pkg.name)
+            .collect(),
+        Err(error) => {
+            report.fail("live links", format!("{error:#}"));
+            return;
+        }
+    };
     let mut broken = 0usize;
     let mut wrong = 0usize;
-    for (_pkg, path, target) in files {
+    for (pkg, path, target) in files {
+        if store_only.contains(&pkg) {
+            continue;
+        }
         let live = crate::links::live_path(&paths.target_root(), &path);
         match fs::read_link(&live) {
             Ok(actual) if actual.to_string_lossy() == target && fs::metadata(&live).is_ok() => {}

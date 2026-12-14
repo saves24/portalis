@@ -62,6 +62,7 @@ pub(crate) fn install(
     if !missing.is_empty() {
         bail!("missing shared libraries: {}", missing.join(", "));
     }
+    plan.unify_commands()?;
     root::assemble(&plan, &cas, &staging.path().join("root"))?;
     let entry = find_entry(&plan);
     let installed =
@@ -83,6 +84,7 @@ fn add_store_entries(
         plan.insert_entry(PlanEntry {
             source: store.join(target.trim_start_matches('/')),
             target,
+            host_path: None,
             mode: directory.mode,
             kind: PlanEntryKind::Directory,
             origin: PlanEntryOrigin::Package,
@@ -106,6 +108,7 @@ fn add_store_entries(
         plan.insert_entry(PlanEntry {
             source,
             target,
+            host_path: None,
             mode: file.mode,
             kind,
             origin: PlanEntryOrigin::Package,

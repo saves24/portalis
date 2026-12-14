@@ -3,7 +3,7 @@ use std::fs;
 
 fn scratch_db(_tag: &str) -> (tempfile::TempDir, Paths, Db) {
     let root = tempfile::tempdir().expect("database tempdir");
-    fs::create_dir_all(root.path().join("var/portalis/db")).unwrap();
+    fs::create_dir_all(root.path().join("portalis/db")).unwrap();
     let paths = Paths::at(root.path().to_path_buf());
     let db = Db::open(&paths, Access::Write).unwrap();
     (root, paths, db)
@@ -21,6 +21,27 @@ fn insert_package(db: &Db, name: &str, store: &str) {
 }
 
 #[test]
+fn a_staged_package_keeps_its_protected_scope() {
+    let (_root, _paths, db) = scratch_db("pending-scope");
+    db.set_protected_scope("alpha", true).unwrap();
+    db.set_protected_scope("beta", true).unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO pending_packages \
+             (name, version, store_path, recipe_sha256, manifest_digest, installed_at, build_log) \
+             VALUES ('alpha', '1.0', '/portalis/store/alpha-1.0-x', 'x', 'y', 'now', 'log')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(db.clear_protected_scopes().unwrap(), 1);
+    assert!(
+        db.protected_scope("alpha").unwrap(),
+        "a staged package lost its protected scope"
+    );
+    assert!(!db.protected_scope("beta").unwrap());
+}
+
+#[test]
 fn stale_protected_scopes_from_two_crashed_imports_are_cleared() {
     let (_root, _paths, db) = scratch_db("protected-scopes");
     db.set_protected_scope("alpha", true).unwrap();
@@ -33,8 +54,8 @@ fn stale_protected_scopes_from_two_crashed_imports_are_cleared() {
 #[test]
 fn a_generation_carries_the_adoptions_it_took_over() {
     let (_root, _paths, mut db) = scratch_db("adopted");
-    insert_package(&db, "foo", "/usr/portalis/packages/foo-1.0-aaa");
-    db.set_adopted("foo", "/usr/bin/tool", "/var/portalis/backup/usr/bin/tool")
+    insert_package(&db, "foo", "/portalis/store/foo-1.0-aaa");
+    db.set_adopted("foo", "/usr/bin/tool", "/portalis/archive/configs/usr/bin/tool")
         .unwrap();
     let id = db.snapshot("adopt foo").unwrap();
     db.clear_adopted_path("foo", "/usr/bin/tool").unwrap();
@@ -47,7 +68,7 @@ fn a_generation_carries_the_adoptions_it_took_over() {
         restored,
         vec![(
             "/usr/bin/tool".to_string(),
-            "/var/portalis/backup/usr/bin/tool".to_string()
+            "/portalis/archive/configs/usr/bin/tool".to_string()
         )],
         "the adoption did not come back with the generation"
     );
@@ -56,13 +77,13 @@ fn a_generation_carries_the_adoptions_it_took_over() {
 #[test]
 fn a_rolled_back_state_drops_the_staged_copy() {
     let (_root, _paths, mut db) = scratch_db("pendingrollback");
-    insert_package(&db, "foo", "/usr/portalis/packages/foo-1.0-aaa");
+    insert_package(&db, "foo", "/portalis/store/foo-1.0-aaa");
     let id = db.snapshot("before staging").unwrap();
     db.conn
         .execute(
             "INSERT INTO pending_packages (name, version, store_path, recipe_sha256, \
              manifest_digest, installed_at, build_log, force) \
-             VALUES ('next', '2.0', '/usr/portalis/packages/next-2.0-bbb', 'x', 'y', 'now', 'log', 0)",
+             VALUES ('next', '2.0', '/portalis/store/next-2.0-bbb', 'x', 'y', 'now', 'log', 0)",
             [],
         )
         .unwrap();
@@ -141,7 +162,7 @@ fn a_runpath_reference_keeps_its_store_out_of_reclaim() {
 #[test]
 fn sync_depends_keeps_edges_whose_recipe_is_gone() {
     let (_root, paths, db) = scratch_db("sync");
-    insert_package(&db, "app", "/usr/portalis/packages/app-1.0-abc");
+    insert_package(&db, "app", "/portalis/store/app-1.0-abc");
     db.set_depends("app", &["lib".to_string()]).unwrap();
 
     crate::install::sync_depends(&db, &paths).unwrap();
@@ -156,7 +177,7 @@ fn sync_depends_keeps_edges_whose_recipe_is_gone() {
 #[test]
 fn records_whose_owner_is_gone_are_found() {
     let (_root, _paths, db) = scratch_db("orphanrows");
-    insert_package(&db, "app", "/usr/portalis/packages/app-1.0-abc");
+    insert_package(&db, "app", "/portalis/store/app-1.0-abc");
     db.conn
         .execute(
             "INSERT INTO files (pkg, path, sha256, link_target, mode) \
@@ -198,8 +219,8 @@ fn index_state_follows_the_marker() {
 #[test]
 fn removing_a_package_drops_its_edges() {
     let (_root, _paths, db) = scratch_db("edges");
-    insert_package(&db, "app", "/usr/portalis/packages/app-1.0-abc");
-    insert_package(&db, "lib", "/usr/portalis/packages/lib-1.0-def");
+    insert_package(&db, "app", "/portalis/store/app-1.0-abc");
+    insert_package(&db, "lib", "/portalis/store/lib-1.0-def");
     db.set_depends("app", &["lib".to_string()]).unwrap();
     db.set_sonames("lib", &[("libfoo.so.1".to_string(), 64)])
         .unwrap();
@@ -277,7 +298,7 @@ fn legacy_link_tables_are_rebuilt() {
 #[test]
 fn prune_keeps_boot_and_recovery_anchors() {
     let root = tempfile::tempdir().expect("prune database tempdir");
-    fs::create_dir_all(root.path().join("var/portalis/db")).unwrap();
+    fs::create_dir_all(root.path().join("portalis/db")).unwrap();
     let paths = Paths::at(root.path().to_path_buf());
     let db = Db::open(&paths, Access::Write).unwrap();
     for _ in 0..8 {

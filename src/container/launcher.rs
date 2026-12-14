@@ -1,9 +1,14 @@
-//! The host entry point: a bubblewrap launcher.
+//! The host entry point: renders the pwrap-first container launcher.
 
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 
 use super::policy::{BindPath, Policy};
+use crate::runtime::backend::{self, LaunchSpec, RuntimeBackend, RuntimeName, RuntimeSelection};
+use crate::runtime::protocol::{
+    Mount as PwrapMount, Namespace as PwrapNamespace, Process as PwrapProcess,
+    PwrapConfig, PROTOCOL as PWRAP_PROTOCOL,
+};
 
 /// One argument of the bwrap command line.
 enum Arg {
@@ -38,6 +43,16 @@ fn shell_quote(value: &str) -> String {
 fn text(value: impl Into<String>) -> Arg {
     Arg::Text(value.into())
 }
+
+/// Container entries are non-interactive. A terminal inherited as stdin is
+/// replaced with /dev/null; pipes and redirected input are left untouched.
+const NONINTERACTIVE_STDIN: &str = "if [ -t 0 ]; then exec </dev/null; fi\n";
+
+/// Blocks direct execution of a launcher that points into the archive tree.
+/// Active entries are never matched by this pattern. The entry file itself is
+/// kept so switching back can rewrite it to the active path without losing
+/// ownership metadata.
+const ARCHIVED_GUARD: &str = "case \"$root\" in */portalis/archive/containers/*) echo \"moirse: container is archived; switch to it before running\" >&2; exit 126 ;; esac\n";
 
 fn bind(args: &mut Vec<Arg>, mode: &str, source: impl Into<String>, target: impl Into<String>) {
     args.push(text(mode));
@@ -358,36 +373,13 @@ fn validate_root_layout(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The launcher script for one entry point.
-pub(crate) fn script(
-    container: &str,
-    pkg: &str,
-    root: &Path,
-    target: &str,
-    policy: &Policy,
-) -> Result<String> {
-    if !target.starts_with('/') {
-        bail!("entry target must be absolute: {target}");
-    }
-    let bwrap = crate::util::trusted_program("bwrap")
-        .map(|path| path.to_string_lossy().to_string())
-        .ok_or_else(|| anyhow::anyhow!("bubblewrap is required to launch a container"))?;
-    let root_text = root.to_string_lossy().to_string();
-    for value in [root_text.as_str(), bwrap.as_str(), target, pkg, container] {
-        if value.contains('\n') || value.contains('\r') || value.contains('\0') {
-            bail!("a launcher value contains a line break or NUL byte");
-        }
-    }
-    validate_root_layout(root)?;
-    let args = arguments(root, policy);
-    for arg in &args {
-        if let Arg::Text(value) = arg {
-            if value.contains('\n') || value.contains('\r') || value.contains('\0') {
-                bail!("a launcher argument contains a line break or NUL byte");
-            }
-        }
-    }
-    let rendered: Vec<String> = args.iter().map(Arg::render).collect();
+/// Whether any container runtime can be selected, including a damaged pwrap
+/// that must be reported instead of silently turning into a no-runtime mode.
+pub(crate) fn runtime_available() -> bool {
+    backend::available()
+}
+
+fn guard(policy: &Policy) -> String {
     let home_bound = policy
         .write
         .iter()
@@ -423,29 +415,359 @@ pub(crate) fn script(
             missing.join(" ] || [ ")
         ));
     }
+    guard
+}
+
+fn launch_with(policy: &Policy, program: &str, tail: &str) -> Result<String> {
     let cgroup_user = cgroup_prefix(policy, true)?;
     let cgroup_system = cgroup_prefix(policy, false)?;
     let limit = limit_prefix(policy)?;
-    let rendered = rendered.join(" \\\n  ");
-    let launch = if cgroup_user.is_empty() {
-        format!("exec {limit}\"$bwrap\" \\\n  {rendered} \\\n  -- \"$target\" \"$@\"\n")
+    if cgroup_user.is_empty() {
+        Ok(format!("exec {limit}{program}{tail}\n"))
     } else {
-        format!(
-            "if [ \"$(id -u)\" -eq 0 ]; then\n  exec {cgroup_system}{limit}\"$bwrap\" \\\n  {rendered} \\\n  -- \"$target\" \"$@\"\nelse\n  exec {cgroup_user}{limit}\"$bwrap\" \\\n  {rendered} \\\n  -- \"$target\" \"$@\"\nfi\n"
-        )
+        Ok(format!(
+            "if [ \"$(id -u)\" -eq 0 ]; then\n  exec {cgroup_system}{limit}{program}{tail}\nelse\n  exec {cgroup_user}{limit}{program}{tail}\nfi\n"
+        ))
+    }
+}
+
+fn arg_text(arg: &Arg) -> Result<String> {
+    match arg {
+        Arg::Text(value) => Ok(value.clone()),
+        Arg::Home => Ok("$HOME".into()),
+        Arg::HomeSubdir(value) => Ok(format!("$HOME/{value}")),
+        Arg::Pwd => Ok("$PWD".into()),
+    }
+}
+
+fn arg_at(args: &[Arg], index: usize, what: &str) -> Result<String> {
+    let arg = args
+        .get(index)
+        .ok_or_else(|| anyhow::anyhow!("launcher argument list is missing {what}"))?;
+    arg_text(arg)
+}
+
+fn pwrap_config(
+    root: &Path,
+    target: &str,
+    policy: &Policy,
+) -> Result<PwrapConfig> {
+    let args = arguments(root, policy);
+    let mut config = PwrapConfig {
+        protocol: PWRAP_PROTOCOL,
+        root: root.to_string_lossy().to_string(),
+        target: target.to_string(),
+        env: Default::default(),
+        mounts: Vec::new(),
+        namespace: PwrapNamespace::default(),
+        process: PwrapProcess::default(),
+        root_tmpfs_mb: 0,
     };
+    let mut index = 0;
+    let mut tmpfs_mb = 0u64;
+    while index < args.len() {
+        match &args[index] {
+            Arg::Text(flag) => match flag.as_str() {
+                "--size" => {
+                    let bytes: u64 = arg_at(&args, index + 1, "tmpfs size")?
+                        .parse()
+                        .context("parsing tmpfs size")?;
+                    tmpfs_mb = bytes / (1024 * 1024);
+                    index += 2;
+                }
+                "--tmpfs" => {
+                    let path = arg_at(&args, index + 1, "tmpfs target")?;
+                    if path == "/" {
+                        config.root_tmpfs_mb = tmpfs_mb;
+                    } else {
+                        config.mounts.push(PwrapMount::Tmpfs {
+                            target: path,
+                            size_mb: tmpfs_mb,
+                        });
+                    }
+                    tmpfs_mb = 0;
+                    index += 2;
+                }
+                "--ro-bind" | "--bind" | "--dev-bind" => {
+                    let source = arg_at(&args, index + 1, "bind source")?;
+                    let target = arg_at(&args, index + 2, "bind target")?;
+                    config.mounts.push(match flag.as_str() {
+                        "--ro-bind" => PwrapMount::ReadOnlyBind { source, target },
+                        "--bind" => PwrapMount::ReadWriteBind { source, target },
+                        _ => PwrapMount::DevBind { source, target },
+                    });
+                    index += 3;
+                }
+                "--dir" => index += 2,
+                "--symlink" => {
+                    let target = arg_at(&args, index + 1, "symlink target")?;
+                    let link = arg_at(&args, index + 2, "symlink link")?;
+                    config.mounts.push(PwrapMount::Symlink { target, link });
+                    index += 3;
+                }
+                "--dev" => {
+                    let target = arg_at(&args, index + 1, "dev target")?;
+                    config.mounts.push(PwrapMount::Dev { target });
+                    index += 2;
+                }
+                "--proc" => {
+                    let target = arg_at(&args, index + 1, "proc target")?;
+                    config.mounts.push(PwrapMount::Proc { target });
+                    index += 2;
+                }
+                "--setenv" => {
+                    let name = arg_at(&args, index + 1, "environment name")?;
+                    let value = arg_at(&args, index + 2, "environment value")?;
+                    config.env.insert(name, value);
+                    index += 3;
+                }
+                "--chdir" => {
+                    config.process.chdir = Some(arg_at(&args, index + 1, "chdir target")?);
+                    index += 2;
+                }
+                "--unshare-net" => {
+                    config.namespace.network = false;
+                    index += 1;
+                }
+                "--unshare-user" => {
+                    config.namespace.user = true;
+                    index += 1;
+                }
+                "--unshare-pid" => {
+                    config.namespace.pid = true;
+                    index += 1;
+                }
+                "--unshare-ipc" => {
+                    config.namespace.ipc = true;
+                    index += 1;
+                }
+                "--unshare-uts" => {
+                    config.namespace.uts = true;
+                    index += 1;
+                }
+                "--unshare-cgroup-try" => {
+                    config.namespace.cgroup = true;
+                    index += 1;
+                }
+                "--clearenv" => index += 1,
+                "--cap-drop" => index += 2,
+                "--die-with-parent" => {
+                    config.process.die_with_parent = true;
+                    index += 1;
+                }
+                "--new-session" => {
+                    config.process.new_session = true;
+                    index += 1;
+                }
+                other => bail!("unsupported launcher argument while rendering pwrap config: {other}"),
+            },
+            Arg::Home | Arg::HomeSubdir(_) | Arg::Pwd => index += 1,
+        }
+    }
+    Ok(config)
+}
+
+fn bwrap_script(
+    runtime: &RuntimeSelection,
+    container: &str,
+    pkg: &str,
+    root: &Path,
+    target: &str,
+    policy: &Policy,
+) -> Result<String> {
+    if !target.starts_with('/') {
+        bail!("entry target must be absolute: {target}");
+    }
+    let bwrap = runtime.path.to_string_lossy().to_string();
+    let root_text = root.to_string_lossy().to_string();
+    for value in [root_text.as_str(), bwrap.as_str(), target, pkg, container] {
+        if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+            bail!("a launcher value contains a line break or NUL byte");
+        }
+    }
+    validate_root_layout(root)?;
+    let args = arguments(root, policy);
+    for arg in &args {
+        if let Arg::Text(value) = arg {
+            if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+                bail!("a launcher argument contains a line break or NUL byte");
+            }
+        }
+    }
+    let rendered: Vec<String> = args.iter().map(Arg::render).collect();
+    let rendered = rendered.join(" \\\n  ");
+    let launch = launch_with(
+        policy,
+        "\"$bwrap\"",
+        &format!(" \\\n  {rendered} \\\n  -- \"$target\" \"$@\""),
+    )?;
     Ok(format!(
         "#!/bin/sh\n# moirse launcher for {pkg} in container {container}; reinstall to refresh\n# portalis-container-id={container}\n# bwrap runs -- \"$target\" \"$@\"\nset -eu\n\
-         root={root}\nbwrap={bwrap}\ntarget={target}\n{guard}\n{launch}",
+         {noninteractive}root={root}\nbwrap={bwrap}\ntarget={target}\n{archived}\n{guard}\n{launch}",
         root = shell_quote(&root_text),
         bwrap = shell_quote(&bwrap),
         target = shell_quote(target),
+        guard = guard(policy),
+        archived = ARCHIVED_GUARD,
+        noninteractive = NONINTERACTIVE_STDIN,
     ))
+}
+
+/// Renders the historical bwrap launcher shape used before the runtime
+/// selector existed, so active-container inference still recognizes old files.
+pub(crate) fn legacy_script(
+    container: &str,
+    pkg: &str,
+    root: &Path,
+    target: &str,
+    policy: &Policy,
+) -> Result<String> {
+    if !target.starts_with('/') {
+        bail!("entry target must be absolute: {target}");
+    }
+    let bwrap = crate::util::trusted_program("bwrap")
+        .ok_or_else(|| anyhow::anyhow!("bubblewrap is required to launch a legacy container"))?;
+    bwrap_script(
+        &RuntimeSelection {
+            name: RuntimeName::Bwrap,
+            path: bwrap,
+            version: None,
+            fallback_reason: None,
+        },
+        container,
+        pkg,
+        root,
+        target,
+        policy,
+    )
+}
+
+fn pwrap_script(
+    runtime: &RuntimeSelection,
+    container: &str,
+    pkg: &str,
+    root: &Path,
+    target: &str,
+    policy: &Policy,
+) -> Result<String> {
+    if !target.starts_with('/') {
+        bail!("entry target must be absolute: {target}");
+    }
+    let pwrap = runtime.path.to_string_lossy().to_string();
+    let root_text = root.to_string_lossy().to_string();
+    for value in [root_text.as_str(), pwrap.as_str(), target, pkg, container] {
+        if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+            bail!("a launcher value contains a line break or NUL byte");
+        }
+    }
+    validate_root_layout(root)?;
+    let config = pwrap_config(root, target, policy)?;
+    let json = serde_json::to_string_pretty(&config)
+        .context("serializing the pwrap launcher configuration")?;
+    if json
+        .lines()
+        .any(|line| line == "PORTALIS_PWRAP_CONFIG")
+    {
+        bail!("the pwrap configuration contains the heredoc terminator");
+    }
+    let launch = launch_with(
+        policy,
+        "\"$pwrap\"",
+        " /dev/fd/3 -- \"$target\" \"$@\"",
+    )?;
+    Ok(format!(
+        "#!/bin/sh\n# moirse launcher for {pkg} in container {container}; reinstall to refresh\n# portalis-container-id={container}\n# runtime={} ({})\n# pwrap reads one structured config from fd 3\nset -eu\n\
+         {noninteractive}root={root}\npwrap={pwrap}\ntarget={target}\n{archived}\n{guard}\nexec 3<<'PORTALIS_PWRAP_CONFIG'\n{json}\nPORTALIS_PWRAP_CONFIG\n{launch}",
+        runtime.name.as_str(),
+        runtime.version_text(),
+        root = shell_quote(&root_text),
+        pwrap = shell_quote(&pwrap),
+        target = shell_quote(target),
+        guard = guard(policy),
+        archived = ARCHIVED_GUARD,
+        noninteractive = NONINTERACTIVE_STDIN,
+    ))
+}
+
+/// Renders a launcher through an already-selected backend. This is the
+/// `RuntimeBackend` implementation entry point; keeping the dispatch here lets
+/// the backend trait stay independent from shell rendering details.
+pub(crate) fn render_selected(runtime: &RuntimeSelection, spec: &LaunchSpec<'_>) -> Result<String> {
+    match runtime.name {
+        RuntimeName::Pwrap => pwrap_script(
+            runtime,
+            spec.container,
+            spec.pkg,
+            spec.root,
+            spec.target,
+            spec.policy,
+        ),
+        RuntimeName::Bwrap => bwrap_script(
+            runtime,
+            spec.container,
+            spec.pkg,
+            spec.root,
+            spec.target,
+            spec.policy,
+        ),
+    }
+}
+
+/// The launcher script for one entry point.
+pub(crate) fn script(
+    container: &str,
+    pkg: &str,
+    root: &Path,
+    target: &str,
+    policy: &Policy,
+) -> Result<String> {
+    if !target.starts_with('/') {
+        bail!("entry target must be absolute: {target}");
+    }
+    let runtime = backend::select()?.ok_or_else(|| {
+        anyhow::anyhow!("no container runtime is available; install pwrap or bubblewrap")
+    })?;
+    if let Some(reason) = &runtime.fallback_reason {
+        crate::util::warn(format_args!(
+            "container runtime fallback: {reason}; using {}",
+            runtime.path.display()
+        ));
+    }
+    let spec = LaunchSpec {
+        container,
+        pkg,
+        root,
+        target,
+        policy,
+    };
+    runtime.launch(&spec)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bwrap_for_test(
+        container: &str,
+        pkg: &str,
+        root: &Path,
+        target: &str,
+        policy: &Policy,
+    ) -> Result<String> {
+        bwrap_script(
+            &RuntimeSelection {
+                name: RuntimeName::Bwrap,
+                path: std::path::PathBuf::from("/usr/bin/bwrap"),
+                version: None,
+                fallback_reason: None,
+            },
+            container,
+            pkg,
+            root,
+            target,
+            policy,
+        )
+    }
 
     #[test]
     fn the_root_is_a_tmpfs_with_read_only_system_trees() {
@@ -534,7 +856,7 @@ mod tests {
                 "'--tmpfs'".to_string(),
                 "'/tmp'".to_string()
             ]));
-        let text = script("work", "tool", dir.path(), "/usr/bin/tool", &policy).expect("script");
+        let text = bwrap_for_test("work", "tool", dir.path(), "/usr/bin/tool", &policy).expect("script");
         assert!(text.contains("--as=268435456"), "{text}");
         assert!(text.contains("--cpu=30"), "{text}");
         assert!(text.contains("MemoryMax=256M"), "{text}");
@@ -594,13 +916,13 @@ mod tests {
 
     #[test]
     fn a_script_quotes_every_literal_and_rejects_quotes() {
-        let root = std::path::Path::new("/var/portalis/containers/work");
+        let root = std::path::Path::new("/portalis/containers/work");
         let open = Policy {
             network: true,
             write: vec![BindPath::HomeSubdir("Downloads".into()), BindPath::Pwd],
             ..Policy::default()
         };
-        let text = script("work", "curl", root, "/usr/bin/curl", &open).expect("script");
+        let text = bwrap_for_test("work", "curl", root, "/usr/bin/curl", &open).expect("script");
         assert!(text.contains("-- \"$target\" \"$@\""));
         assert!(text.contains("'--tmpfs'"));
         assert!(text.contains("refusing to bind"));
@@ -611,10 +933,56 @@ mod tests {
             network: false,
             ..Policy::default()
         };
-        let text = script("work", "curl", root, "/usr/bin/curl", &closed).expect("script");
+        let text = bwrap_for_test("work", "curl", root, "/usr/bin/curl", &closed).expect("script");
         assert!(text.contains("'--unshare-net'"));
         assert!(!text.contains("refusing to bind"));
-        assert!(script("work", "x", root, "bin/x", &Policy::default()).is_err());
+        assert!(bwrap_for_test("work", "x", root, "bin/x", &Policy::default()).is_err());
+    }
+
+    #[test]
+    fn pwrap_configuration_tracks_the_policy_and_launcher_script() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("usr")).expect("usr");
+        let policy = Policy {
+            network: false,
+            read: vec![BindPath::Literal("/mnt".into())],
+            write: vec![BindPath::HomeSubdir("Downloads".into())],
+            ..Policy::default()
+        };
+        let config = pwrap_config(dir.path(), "/usr/bin/tool", &policy).expect("config");
+        assert_eq!(config.protocol, PWRAP_PROTOCOL);
+        assert_eq!(config.root, dir.path().to_string_lossy().to_string());
+        assert!(!config.namespace.network);
+        assert!(config.mounts.iter().any(|mount| matches!(
+            mount,
+            PwrapMount::ReadOnlyBind { source, target }
+                if source.as_str() == "/mnt" && target.as_str() == "/mnt"
+        )));
+        assert!(config.mounts.iter().any(|mount| matches!(
+            mount,
+            PwrapMount::ReadWriteBind { source, target }
+                if source.as_str() == "$HOME/Downloads"
+                    && target.as_str() == "$HOME/Downloads"
+        )));
+        let selection = RuntimeSelection {
+            name: RuntimeName::Pwrap,
+            path: std::path::PathBuf::from("/portalis/runtime/pwrap"),
+            version: Some("test".into()),
+            fallback_reason: None,
+        };
+        let text = pwrap_script(
+            &selection,
+            "work",
+            "tool",
+            dir.path(),
+            "/usr/bin/tool",
+            &policy,
+        )
+        .expect("script");
+        assert!(text.contains("PORTALIS_PWRAP_CONFIG"), "{text}");
+        assert!(text.contains("\"protocol\": 1"), "{text}");
+        assert!(text.contains("pwrap reads one structured config"), "{text}");
+        assert!(text.contains("refusing to bind"), "{text}");
     }
 
     #[test]
@@ -627,7 +995,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("usr")).expect("usr");
         std::os::unix::fs::symlink("/", dir.path().join("etc")).expect("etc");
-        let error = script(
+        let error = bwrap_for_test(
             "work",
             "tool",
             dir.path(),

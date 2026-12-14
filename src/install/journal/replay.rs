@@ -701,12 +701,12 @@ mod tests {
     #[test]
     fn a_relative_link_into_the_store_is_ours() {
         let live = Path::new("/tmp/root/usr/lib/libfoo.so.1");
-        let target = Path::new("../../usr/portalis/packages/foo-1/lib/libfoo.so.1");
+        let target = Path::new("../../portalis/store/foo-1/lib/libfoo.so.1");
         assert!(target_under_stores(
             Path::new("/tmp/root"),
             live,
             target,
-            &["/tmp/root/usr/portalis/packages/foo-1".to_string()],
+            &["/tmp/root/portalis/store/foo-1".to_string()],
         ));
     }
 
@@ -718,7 +718,7 @@ mod tests {
             Path::new("/tmp/root"),
             live,
             target,
-            &["/tmp/root/usr/portalis/packages/foo-1".to_string()],
+            &["/tmp/root/portalis/store/foo-1".to_string()],
         ));
     }
 
@@ -727,8 +727,8 @@ mod tests {
         assert!(target_under_stores(
             Path::new("/"),
             Path::new("/usr/lib/libfoo.so.1"),
-            Path::new("/usr/portalis/packages/foo-1/lib/libfoo.so.1"),
-            &["/usr/portalis/packages/foo-1".to_string()],
+            Path::new("/portalis/store/foo-1/lib/libfoo.so.1"),
+            &["/portalis/store/foo-1".to_string()],
         ));
     }
 
@@ -738,7 +738,7 @@ mod tests {
             Path::new("/tmp/root"),
             Path::new("/tmp/root/usr/lib/libfoo.so.1"),
             Path::new("../../../../../../etc/passwd"),
-            &["/tmp/root/usr/portalis/packages/foo-1".to_string()],
+            &["/tmp/root/portalis/store/foo-1".to_string()],
         ));
     }
 

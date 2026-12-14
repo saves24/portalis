@@ -112,13 +112,18 @@ fn check_live_conflicts(
             );
         }
         if (crate::policy::allow_protected_for_prebuilt_active() || persisted_scope)
-            && crate::policy::prebuilt_forbidden_path(&protected)
+            && crate::policy::prebuilt_forbidden_path(&protected, Some(&recipe.package.name))
         {
             bail!(
                 "refusing to install {}: prebuilt packages may not replace manager path {}",
                 file.path,
                 resolved.display()
             );
+        }
+        // Unit conflicts are resolved per file during activation so one
+        // user-managed unit cannot block unrelated files in the package.
+        if crate::policy::is_systemd_unit_file(&protected) {
+            continue;
         }
         let desired = store_path_for(&outcome.store_path, &file.path);
 

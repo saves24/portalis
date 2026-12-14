@@ -24,6 +24,7 @@ pub(crate) struct Installed {
     pub(crate) id: String,
     pub(crate) plan: ContainerPlan,
     pub(crate) entry: Option<String>,
+    pub(crate) runtime_available: bool,
 }
 
 /// Reads the package identity without publishing a container.
@@ -74,7 +75,13 @@ fn gc_cas(paths: &Paths) {
     }
 }
 
-/// A launcher publication in flight, persisted so a crash can be replayed.
+/// Persisted launcher publication transaction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LauncherBackup {
+    path: String,
+    before: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PublishJournal {
     committed: bool,
@@ -83,6 +90,20 @@ struct PublishJournal {
     qualified: Option<Vec<u8>>,
     activate_bare: bool,
     bare: Option<Vec<u8>>,
+    #[serde(default)]
+    bare_path: Option<String>,
+    #[serde(default)]
+    active_path: Option<String>,
+    #[serde(default)]
+    archived_path: Option<String>,
+    #[serde(default)]
+    archived_id: Option<String>,
+    #[serde(default)]
+    archived_qualified: Option<Vec<u8>>,
+    #[serde(default)]
+    archived_manifest: Option<Vec<u8>>,
+    #[serde(default)]
+    launcher_backups: Vec<LauncherBackup>,
 }
 
 const PUBLISH_PREFIX: &str = ".publish-tx-";
@@ -99,6 +120,152 @@ fn inherited_permissions(paths: &Paths, name: &str) -> PermissionSet {
         .unwrap_or_default()
 }
 
+pub(crate) fn logical_path(paths: &Paths, path: &Path) -> String {
+    if paths.root == Path::new("/") {
+        return path.to_string_lossy().to_string();
+    }
+    let relative = path.strip_prefix(&paths.root).unwrap_or(path);
+    format!("/{}", relative.to_string_lossy())
+}
+
+pub(crate) fn command_bare_path(
+    paths: &Paths,
+    plan: &ContainerPlan,
+    target: &str,
+    command: &str,
+) -> PathBuf {
+    plan.entries
+        .iter()
+        .find(|entry| entry.target == target)
+        .and_then(|entry| entry.host_path.as_deref())
+        .and_then(|path| super::host_integration::validate_entry_path(path).ok())
+        .map(|path| paths.under_path(Path::new(&path)))
+        .unwrap_or_else(|| layout::command_bare_launcher(paths, command))
+}
+
+pub(crate) fn active_command_launchers(
+    paths: &Paths,
+    plan: &ContainerPlan,
+    name: &str,
+    id: &str,
+    commands: &[String],
+    entries: &[layout::ContainerEntry],
+) -> Result<Vec<super::host_integration::LauncherSpec>> {
+    let mut specs = Vec::new();
+    for target in commands {
+        let Some(command) = layout::command_name(target) else {
+            crate::util::warn(format_args!(
+                "skipping command without a valid host launcher name: {target}"
+            ));
+            continue;
+        };
+        let qualified = layout::command_qualified_launcher(paths, &command, layout::short_id(id));
+        if fs::symlink_metadata(&qualified).is_ok()
+            && !super::host_integration::is_portalis_launcher_body(&qualified)
+        {
+            bail!(
+                "refusing to replace {}; it is not a Portalis launcher",
+                qualified.display()
+            );
+        }
+        let bare = command_bare_path(paths, plan, target, &command);
+        let conflict = super::host_integration::bare_launcher_conflict(
+            paths, &command, name, id, entries,
+        )?;
+        if conflict {
+            crate::util::warn(format_args!(
+                "host command {command} is occupied; use the qualified launcher {}",
+                qualified.display()
+            ));
+        }
+        specs.push(super::host_integration::LauncherSpec {
+            qualified,
+            bare: Some(bare),
+            target: target.clone(),
+            activate_bare: !conflict,
+        });
+    }
+    Ok(specs)
+}
+
+pub(crate) fn archived_command_launchers(
+    paths: &Paths,
+    previous: &layout::ContainerEntry,
+    new_bare_paths: &[PathBuf],
+) -> Result<(
+    Vec<super::host_integration::LauncherSpec>,
+    Vec<PathBuf>,
+    Vec<PathBuf>,
+)> {
+    let name = &previous.manifest.plan.metadata.name;
+    let short = layout::short_id(&previous.id);
+    let mut specs = Vec::new();
+    let mut bare_paths = Vec::new();
+    if !previous.manifest.commands.is_empty() {
+        for target in layout::launcher_commands(&previous.manifest) {
+            let Some(command) = layout::command_name(&target) else {
+                continue;
+            };
+            let bare = command_bare_path(paths, &previous.manifest.plan, &target, &command);
+            specs.push(super::host_integration::LauncherSpec {
+                qualified: layout::command_qualified_launcher(paths, &command, short),
+                bare: None,
+                target,
+                activate_bare: false,
+            });
+            bare_paths.push(bare);
+        }
+    } else if let Some(target) = previous.manifest.entry.clone() {
+        specs.push(super::host_integration::LauncherSpec {
+            qualified: layout::qualified_launcher(paths, name, short),
+            bare: None,
+            target,
+            activate_bare: false,
+        });
+        bare_paths.push(layout::launcher_path(paths, &previous.manifest));
+    }
+    let mut removals = Vec::new();
+    for bare in bare_paths {
+        if new_bare_paths.iter().any(|path| path == &bare) {
+            continue;
+        }
+        let Ok(body) = read_optional_entry(&bare) else {
+            continue;
+        };
+        let Some(body) = body else {
+            continue;
+        };
+        if !is_portalis_launcher(&body) {
+            continue;
+        }
+        let owned = super::host_integration::launcher_owner_id(&body)
+            .is_some_and(|owner| owner == previous.id);
+        if owned {
+            removals.push(bare);
+        }
+    }
+    let mut touched: Vec<PathBuf> = specs.iter().map(|spec| spec.qualified.clone()).collect();
+    touched.extend(removals.iter().cloned());
+    Ok((specs, removals, touched))
+}
+
+fn launcher_backups_for(paths: &Paths, paths_to_backup: &[PathBuf]) -> Result<Vec<LauncherBackup>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut backups = Vec::new();
+    for path in paths_to_backup {
+        let logical = logical_path(paths, path);
+        if !seen.insert(logical.clone()) {
+            continue;
+        }
+        let before = read_optional_entry(path)?;
+        backups.push(LauncherBackup {
+            path: logical,
+            before,
+        });
+    }
+    Ok(backups)
+}
+
 /// Writes the manifest, publishes the staging directory, and installs the
 /// entry launcher.
 pub(crate) fn publish_container(
@@ -110,49 +277,139 @@ pub(crate) fn publish_container(
     entry: Option<String>,
 ) -> Result<Installed> {
     let name = plan.metadata.name.clone();
+    let version = plan.metadata.version.clone();
     let permissions = inherited_permissions(paths, &name);
-    let entry_path = paths.under_path(Path::new(&format!("/usr/local/bin/{name}")));
-    layout::write_manifest_at_with_permissions(
+    let host_entry = find_host_entry(&plan);
+    let detected = super::detect::inspect(&staging.path().join("root"), &plan);
+    let mut active_commands = detected.commands.clone();
+    if active_commands.is_empty() {
+        if let Some(entry) = &entry {
+            active_commands.push(entry.clone());
+        }
+    }
+    layout::write_manifest_at_with_host(
         &staging.path().join("manifest.json"),
         &id,
         archive_sha256,
         entry.clone(),
+        host_entry.clone(),
         &plan,
         permissions.clone(),
     )?;
+    if let Err(error) =
+        layout::record_runtime_capability(&staging.path().join("manifest.json"), detected)
+    {
+        crate::util::warn(format_args!(
+            "runtime capability detection was not recorded: {error:#}"
+        ));
+    }
     let policy = permissions.policy()?;
-    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("setting permissions on {}", staging.path().display()))?;
-    let destination = layout::directory(paths, &id);
+    let payload = staging.path().join("root");
+    fs::set_permissions(&payload, fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("setting permissions on {}", payload.display()))?;
+    for name in ["manifest.json", "manifest.json.bak"] {
+        let from = staging.path().join(name);
+        if from.exists() {
+            fs::rename(&from, payload.join(name))
+                .with_context(|| format!("moving {}", from.display()))?;
+        }
+    }
+    let directory = layout::directory_name(&name, &version, &id);
+    let destination = layout::active_container_path(paths, &name, &directory);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
     ensure_container_destination_absent(&destination)?;
 
-    let qualified = layout::qualified_launcher(paths, &name, layout::short_id(&id));
-    let activate_bare = entry.is_some() && read_optional_entry(&entry_path)?.is_none();
+    if let Err(error) = write_config_baseline(paths, &name, &id, &payload) {
+        crate::util::warn(format_args!("configuration baseline was not saved: {error:#}"));
+    }
+    let all_entries = layout::list_entries(paths)?;
+    let existing: Vec<_> = all_entries
+        .iter()
+        .filter(|entry| !entry.archived && entry.manifest.plan.metadata.name == name)
+        .cloned()
+        .collect();
+    if existing.len() > 1 {
+        bail!("more than one active container for {name}; refusing to replace them");
+    }
+    let previous = existing.first().cloned();
+    let archive = if let Some(previous) = &previous {
+        let Some(previous_name) = previous.path.file_name() else {
+            bail!("active container path has no directory name");
+        };
+        let archive = layout::archive_container_path(
+            paths,
+            &name,
+            &previous_name.to_string_lossy(),
+        );
+        ensure_container_destination_absent(&archive)?;
+        if let Some(parent) = archive.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        Some(archive)
+    } else {
+        None
+    };
+    let active_launchers =
+        active_command_launchers(paths, &plan, &name, &id, &active_commands, &all_entries)?;
+    let active_bare_paths: Vec<PathBuf> = active_launchers
+        .iter()
+        .filter(|spec| spec.activate_bare)
+        .filter_map(|spec| spec.bare.clone())
+        .collect();
+    let (archived_launchers, archived_removals, mut touched) = match &previous {
+        Some(previous) => archived_command_launchers(paths, previous, &active_bare_paths)?,
+        None => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    for spec in &active_launchers {
+        touched.push(spec.qualified.clone());
+        if spec.activate_bare {
+            if let Some(bare) = &spec.bare {
+                touched.push(bare.clone());
+            }
+        }
+    }
+    touched.extend(archived_launchers.iter().map(|spec| spec.qualified.clone()));
+    let launcher_backups = launcher_backups_for(paths, &touched)?;
     let record = PublishJournal {
         committed: false,
         id: id.clone(),
         name: name.clone(),
-        qualified: read_optional_entry(&qualified)?,
-        activate_bare,
-        bare: if activate_bare {
-            read_optional_entry(&entry_path)?
-        } else {
-            None
-        },
+        qualified: None,
+        activate_bare: false,
+        bare: None,
+        bare_path: None,
+        active_path: previous.as_ref().map(|entry| logical_path(paths, &entry.path)),
+        archived_path: archive.as_ref().map(|path| logical_path(paths, path)),
+        archived_id: previous.as_ref().map(|entry| entry.id.clone()),
+        archived_qualified: None,
+        archived_manifest: previous
+            .as_ref()
+            .map(|entry| fs::read(entry.path.join("manifest.json")))
+            .transpose()
+            .context("reading the previous container manifest")?,
+        launcher_backups,
     };
-    if record
-        .qualified
-        .as_deref()
-        .is_some_and(|body| !is_portalis_launcher(body))
-    {
-        bail!(
-            "refusing to replace {}; it is not a Portalis launcher",
-            qualified.display()
-        );
-    }
     let transaction = create_publish_transaction(paths, &record)?;
+    if let Some(previous) = previous.as_ref() {
+        if let Err(error) = preserve_container_state(paths, previous, &payload) {
+            return Err(fail_publish(paths, &transaction, &record, error));
+        }
+        let archive = archive.as_ref().expect("archive path for previous container");
+        if let Err(error) = fs::rename(&previous.path, archive) {
+            return Err(fail_publish(
+                paths,
+                &transaction,
+                &record,
+                anyhow::anyhow!("archiving {}: {error}", previous.path.display()),
+            ));
+        }
+    }
 
-    if let Err(error) = std::fs::rename(staging.path(), &destination) {
+    if let Err(error) = std::fs::rename(&payload, &destination) {
         return Err(fail_publish(
             paths,
             &transaction,
@@ -163,21 +420,62 @@ pub(crate) fn publish_container(
     if let Err(error) = crate::util::sync_dir(&layout::containers(paths)) {
         return Err(fail_publish(paths, &transaction, &record, error.into()));
     }
+    let runtime_available = super::launcher::runtime_available();
     let forward = (|| -> Result<()> {
-        if let Some(target) = &entry {
-            let root = layout::root(paths, &id);
-            write_entry_with_policy(&qualified, &name, &root, target, &policy)?;
-            if activate_bare {
-                write_entry_with_policy(&entry_path, &name, &root, target, &policy)?;
+        if runtime_available {
+            if let (Some(previous), Some(archive)) = (previous.as_ref(), archive.as_ref()) {
+                if !archived_launchers.is_empty() || !archived_removals.is_empty() {
+                    super::host_integration::write_launchers(
+                        paths,
+                        &previous.id,
+                        archive,
+                        &previous.manifest.plan.metadata.name,
+                        &archived_launchers,
+                        &archived_removals,
+                        &previous.manifest.permissions.policy()?,
+                    )?;
+                }
+                super::host_integration::release_launcher_ownership(
+                    paths,
+                    &previous.id,
+                    &active_bare_paths,
+                )?;
             }
+            if !active_launchers.is_empty() {
+                super::host_integration::write_launchers(
+                    paths,
+                    &id,
+                    &destination,
+                    &name,
+                    &active_launchers,
+                    &[],
+                    &policy,
+                )?;
+            }
+        } else if !active_launchers.is_empty() {
+            crate::util::warn(format_args!(
+                "no container runtime is available; {} was published without runnable command launchers",
+                layout::selector(&name, &id)
+            ));
+        }
+        if let Some(previous) = previous.as_ref() {
+            super::host_integration::carry_runtime_views(paths, &previous.manifest, &id)?;
         }
         Ok(())
     })();
     if let Err(error) = forward {
         return Err(fail_publish(paths, &transaction, &record, error));
     }
+    if let Err(error) = layout::mark_active(paths, &id, true) {
+        return Err(fail_publish(paths, &transaction, &record, error));
+    }
     commit_publish(paths, &transaction, &record)?;
-    Ok(Installed { id, plan, entry })
+    Ok(Installed {
+        id,
+        plan,
+        entry,
+        runtime_available,
+    })
 }
 
 fn valid_publish_id(id: &str) -> bool {
@@ -312,8 +610,24 @@ fn validate_publish_journal(record: &PublishJournal) -> Result<()> {
             record.name
         );
     }
-    if record.bare.is_some() {
+    if record.bare.is_some() && !record.activate_bare {
         bail!("publication journal has an inconsistent bare-launcher record");
+    }
+    if record.active_path.is_some() != record.archived_path.is_some() {
+        bail!("publication journal has an incomplete archive record");
+    }
+    for path in [&record.bare_path, &record.active_path, &record.archived_path]
+        .into_iter()
+        .flatten()
+    {
+        if !path.starts_with('/') || path.contains('\0') || path.contains('\n') {
+            bail!("publication journal has an invalid path: {path:?}");
+        }
+    }
+    for backup in &record.launcher_backups {
+        if !backup.path.starts_with('/') || backup.path.contains('\0') || backup.path.contains('\n') {
+            bail!("publication journal has an invalid launcher path: {:?}", backup.path);
+        }
     }
     Ok(())
 }
@@ -333,14 +647,216 @@ fn rollback_publish(paths: &Paths, transaction: &Path, record: &PublishJournal) 
     validate_publish_journal(record)?;
     let destination = layout::directory(paths, &record.id);
     remove_path_if_present(&destination)?;
+    if let (Some(active), Some(archived)) = (&record.active_path, &record.archived_path) {
+        let active = paths.under_path(Path::new(active));
+        let archived = paths.under_path(Path::new(archived));
+        if let Some(parent) = active.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if archived.exists() {
+            fs::rename(&archived, &active)
+                .with_context(|| format!("restoring active container {}", active.display()))?;
+        }
+    }
     crate::util::sync_dir(&layout::containers(paths))?;
+    if let (Some(archived_id), Some(archived)) = (&record.archived_id, &record.archived_path) {
+        let archived = paths.under_path(Path::new(archived));
+        let qualified = layout::qualified_launcher(paths, &record.name, layout::short_id(archived_id));
+        restore_entry(&qualified, record.archived_qualified.as_deref())?;
+        if let Some(bytes) = &record.archived_manifest {
+            let manifest: super::layout::Manifest =
+                serde_json::from_slice(bytes).context("parsing the archived manifest snapshot")?;
+            layout::write_manifest(paths, archived_id, &manifest)?;
+        }
+        let _ = archived;
+    }
     let qualified = layout::qualified_launcher(paths, &record.name, layout::short_id(&record.id));
     restore_entry(&qualified, record.qualified.as_deref())?;
     if record.activate_bare {
-        let bare = layout::bare_launcher(paths, &record.name);
+        let bare = record
+            .bare_path
+            .as_deref()
+            .map(Path::new)
+            .map(|path| paths.under_path(path))
+            .unwrap_or_else(|| layout::bare_launcher(paths, &record.name));
         restore_entry(&bare, record.bare.as_deref())?;
     }
+    for backup in &record.launcher_backups {
+        restore_entry(&paths.under_path(Path::new(&backup.path)), backup.before.as_deref())?;
+    }
     remove_publish_transaction(transaction)
+}
+
+pub(crate) fn preserve_container_state(
+    paths: &Paths,
+    previous: &super::layout::ContainerEntry,
+    next: &Path,
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    let etc = previous.path.join("etc");
+    if etc.is_dir() {
+        let baseline = paths
+            .archive_configs()
+            .join(&previous.manifest.plan.metadata.name)
+            .join(&previous.id)
+            .join("etc");
+        merge_tree(
+            &etc,
+            &next.join("etc"),
+            Path::new("etc"),
+            Some(&baseline),
+            &mut warnings,
+        )?;
+    }
+    let var = previous.path.join("var");
+    if var.is_dir() {
+        copy_tree_over(&var, &next.join("var"))?;
+    }
+    Ok(warnings)
+}
+
+/// Saves the package-default configuration of a published container.
+pub(crate) fn write_config_baseline(
+    paths: &Paths,
+    name: &str,
+    id: &str,
+    root: &Path,
+) -> Result<()> {
+    let etc = root.join("etc");
+    if !etc.is_dir() {
+        return Ok(());
+    }
+    let target = paths.archive_configs().join(name).join(id).join("etc");
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if target.exists() {
+        fs::remove_dir_all(&target)?;
+    }
+    copy_tree_over(&etc, &target)
+}
+
+fn merge_tree(
+    source: &Path,
+    target: &Path,
+    relative: &Path,
+    baseline: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = fs::symlink_metadata(source)?;
+    let baseline_path = baseline.map(|baseline| {
+        baseline.join(relative.strip_prefix("etc").unwrap_or(relative))
+    });
+    if meta.file_type().is_symlink() {
+        let source_link = fs::read_link(source)?;
+        let unchanged = baseline_path
+            .as_deref()
+            .and_then(|path| fs::read_link(path).ok())
+            .is_some_and(|link| link == source_link);
+        if fs::symlink_metadata(target).is_ok() {
+            if unchanged {
+                return Ok(());
+            }
+            warnings.push(format!(
+                "configuration {} retains the old version over the new default",
+                relative.display()
+            ));
+            fs::remove_file(target)?;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        std::os::unix::fs::symlink(source_link, target)?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        if fs::symlink_metadata(target).is_ok() && !target.is_dir() {
+            warnings.push(format!(
+                "configuration {} is a directory in the old container but not the new one; kept the new default",
+                relative.display()
+            ));
+            return Ok(());
+        }
+        fs::create_dir_all(target)?;
+        if !target.exists() {
+            fs::set_permissions(target, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        }
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            merge_tree(
+                &entry.path(),
+                &target.join(entry.file_name()),
+                &relative.join(entry.file_name()),
+                baseline,
+                warnings,
+            )?;
+        }
+        return Ok(());
+    }
+    if !meta.is_file() {
+        return Ok(());
+    }
+    if !target.exists() {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(source, target)?;
+        fs::set_permissions(target, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        return Ok(());
+    }
+    let current = fs::read(source)?;
+    let unchanged = baseline_path
+        .as_deref()
+        .and_then(|path| fs::read(path).ok())
+        .is_some_and(|old| old == current);
+    if unchanged {
+        return Ok(());
+    }
+    warnings.push(format!(
+        "configuration {} was kept from the old container over the new default",
+        relative.display()
+    ));
+    fs::copy(source, target)?;
+    fs::set_permissions(target, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+    Ok(())
+}
+
+fn copy_tree_over(source: &Path, target: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = fs::symlink_metadata(source)?;
+    if meta.file_type().is_symlink() {
+        let link = fs::read_link(source)?;
+        if fs::symlink_metadata(target).is_ok() {
+            fs::remove_file(target)?;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        std::os::unix::fs::symlink(link, target)?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(target)?;
+        fs::set_permissions(target, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_tree_over(&entry.path(), &target.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if !meta.is_file() {
+        return Ok(());
+    }
+    if fs::symlink_metadata(target).is_ok() {
+        fs::remove_file(target)?;
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(source, target)?;
+    fs::set_permissions(target, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+    Ok(())
 }
 
 fn fail_publish(
@@ -475,6 +991,9 @@ fn recover_publish_transaction(paths: &Paths, transaction: &Path) -> Result<()> 
                 &record.name,
             ));
         }
+        for backup in &record.launcher_backups {
+            let _ = super::remove::cleanup_launcher_temporaries(&paths.under_path(Path::new(&backup.path)));
+        }
     }
     result
 }
@@ -508,6 +1027,7 @@ pub(crate) fn finish_plan(
     if !missing.is_empty() {
         bail!("missing shared libraries: {}", missing.join(", "));
     }
+    plan.unify_commands()?;
     add_links(&mut plan)?;
     root::assemble(&plan, &cas, &staging.path().join("root"))?;
     let entry = find_entry(&plan);
@@ -550,13 +1070,20 @@ pub(crate) fn find_entry(plan: &ContainerPlan) -> Option<String> {
         }
         candidates.push(entry.target.clone());
     }
-    // Only guess when there is exactly one executable candidate; picking the
-    // first of several could point the launcher at the wrong program.
+    // Accept an automatic entry only when exactly one executable candidate exists.
     if candidates.len() == 1 {
         candidates.pop()
     } else {
         None
     }
+}
+
+pub(crate) fn find_host_entry(plan: &ContainerPlan) -> Option<String> {
+    let target = find_entry(plan)?;
+    plan.entries
+        .iter()
+        .find(|entry| entry.target == target)
+        .and_then(|entry| entry.host_path.clone())
 }
 
 fn ensure_portalis_entry(entry: &Path) -> Result<()> {
@@ -583,12 +1110,16 @@ pub(crate) fn write_entry_with_policy(
         bail!("entry path has no parent: {}", entry.display());
     };
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let container = root
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|id| id.to_str())
-        .ok_or_else(|| anyhow::anyhow!("container root has no UTF-8 id: {}", root.display()))?;
-    let body = crate::container::launcher::script(container, name, root, target, policy)?;
+    let container = match super::layout::read_manifest_file(&root.join("manifest.json")) {
+        Ok(manifest) => manifest.id,
+        Err(_) => root
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|id| id.to_str())
+            .ok_or_else(|| anyhow::anyhow!("container root has no UTF-8 id: {}", root.display()))?
+            .to_string(),
+    };
+    let body = crate::container::launcher::script(&container, name, root, target, policy)?;
     let temporary = entry.with_extension(format!("{}.tmp", std::process::id()));
     let mut created = false;
     let result = (|| -> Result<()> {
@@ -613,7 +1144,8 @@ pub(crate) fn write_entry_with_policy(
 
 pub(crate) fn is_portalis_launcher(body: &[u8]) -> bool {
     let marker = b"# portalis-container-id=";
-    body.windows(marker.len()).any(|window| window == marker)
+    body.split(|byte| *byte == b'\n')
+        .any(|line| line.starts_with(marker))
         || body.starts_with(b"#!/bin/sh\n# moirse launcher for ")
 }
 
@@ -678,79 +1210,6 @@ pub(crate) fn restore_entry(entry: &Path, content: Option<&[u8]>) -> Result<()> 
             },
         },
     }
-}
-
-pub(crate) fn write_entry_pair(
-    qualified: &Path,
-    bare: &Path,
-    name: &str,
-    root: &Path,
-    target: &str,
-    policy: &Policy,
-    activate_bare: bool,
-) -> Result<()> {
-    let old_qualified = read_optional_entry(qualified)?;
-    if old_qualified
-        .as_deref()
-        .is_some_and(|body| !is_portalis_launcher(body))
-    {
-        bail!(
-            "refusing to replace {}; it is not a Portalis launcher",
-            qualified.display()
-        );
-    }
-    let old_bare = if activate_bare {
-        let old = read_optional_entry(bare)?;
-        if old
-            .as_deref()
-            .is_some_and(|body| !is_portalis_launcher(body))
-        {
-            bail!(
-                "refusing to replace {}; it is not a Portalis launcher",
-                bare.display()
-            );
-        }
-        old
-    } else {
-        None
-    };
-    if let Err(error) = write_entry_with_policy(qualified, name, root, target, policy) {
-        if let Err(rollback) = restore_entry(qualified, old_qualified.as_deref()) {
-            return Err(anyhow::anyhow!(
-                "writing {} failed: {error:#}; restoring it failed: {rollback:#}",
-                qualified.display()
-            ));
-        }
-        return Err(error);
-    }
-    if activate_bare {
-        if let Err(error) = write_entry_with_policy(bare, name, root, target, policy) {
-            let rollback_qualified = restore_entry(qualified, old_qualified.as_deref());
-            let rollback_bare = restore_entry(bare, old_bare.as_deref());
-            if let (Err(qualified_error), Err(bare_error)) = (&rollback_qualified, &rollback_bare) {
-                return Err(anyhow::anyhow!(
-                    "writing {} failed: {error:#}; restoring both launchers failed: {qualified_error:#}; {bare_error:#}",
-                    bare.display()
-                ));
-            }
-            if let Err(rollback) = rollback_qualified {
-                return Err(anyhow::anyhow!(
-                    "writing {} failed: {error:#}; restoring {} failed: {rollback:#}",
-                    bare.display(),
-                    qualified.display()
-                ));
-            }
-            if let Err(rollback) = rollback_bare {
-                return Err(anyhow::anyhow!(
-                    "writing {} failed: {error:#}; restoring {} failed: {rollback:#}",
-                    bare.display(),
-                    bare.display()
-                ));
-            }
-            return Err(error);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -843,9 +1302,9 @@ mod tests {
         );
         let qualified = layout::qualified_launcher(&paths, "app", layout::short_id(id));
         assert!(qualified.is_file());
-        assert!(paths.under_path(Path::new("/usr/local/bin/app")).is_file());
+        assert!(paths.under_path(Path::new("/usr/bin/app")).is_file());
         let launcher =
-            fs::read_to_string(paths.under_path(Path::new("/usr/local/bin/app"))).unwrap();
+            fs::read_to_string(paths.under_path(Path::new("/usr/bin/app"))).unwrap();
         assert!(launcher.contains(&format!("# portalis-container-id={id}")));
         let manifest = layout::read_manifest(&paths, id).unwrap();
         assert_eq!(manifest.plan.metadata.name, "app");
@@ -863,7 +1322,7 @@ mod tests {
             }
         );
         assert_eq!(installed.entry.as_deref(), Some("/usr/bin/app"));
-        let entry = paths.under_path(Path::new("/usr/local/bin/app"));
+        let entry = paths.under_path(Path::new("/usr/bin/app"));
         crate::container::remove::remove(&paths, &layout::selector("app", id)).unwrap();
         assert!(!layout::root(&paths, id).exists());
         assert!(!entry.exists());
@@ -883,6 +1342,7 @@ mod tests {
             entries: vec![crate::container::plan::PlanEntry {
                 source: PathBuf::from("/nonexistent"),
                 target: "/usr/bin/app".into(),
+                host_path: None,
                 mode: 0o777,
                 kind: PlanEntryKind::Symlink {
                     target: "/opt/app".into(),
@@ -908,6 +1368,13 @@ mod tests {
             qualified: Some(b"#!/bin/sh\n# portalis-container-id=old\n".to_vec()),
             activate_bare: true,
             bare: None,
+            bare_path: Some("/usr/local/bin/app".into()),
+            active_path: None,
+            archived_path: None,
+            archived_id: None,
+            archived_qualified: None,
+            archived_manifest: None,
+            launcher_backups: Vec::new(),
         };
         let transaction = create_publish_transaction(&paths, &record).unwrap();
         let destination = layout::directory(&paths, &id);
@@ -941,6 +1408,13 @@ mod tests {
             qualified: None,
             activate_bare: true,
             bare: None,
+            bare_path: Some("/usr/local/bin/app".into()),
+            active_path: None,
+            archived_path: None,
+            archived_id: None,
+            archived_qualified: None,
+            archived_manifest: None,
+            launcher_backups: Vec::new(),
         };
         let transaction = create_publish_transaction(&paths, &record).unwrap();
         let destination = layout::directory(&paths, &id);
@@ -970,6 +1444,13 @@ mod tests {
             qualified: None,
             activate_bare: false,
             bare: None,
+            bare_path: None,
+            active_path: None,
+            archived_path: None,
+            archived_id: None,
+            archived_qualified: None,
+            archived_manifest: None,
+            launcher_backups: Vec::new(),
         };
         let transaction = create_publish_transaction(&paths, &record).unwrap();
 

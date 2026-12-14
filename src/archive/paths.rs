@@ -84,7 +84,13 @@ pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result
         if !exists_inside(root, &rest) {
             // An absolute link names the live root; it is kept as the archive
             // wrote it, and only then is the host-side policy applied.
-            crate::policy::validate_link_target(target_root, "", &target.to_string_lossy(), None)?;
+            crate::policy::validate_link_target(
+                target_root,
+                "",
+                &target.to_string_lossy(),
+                None,
+                None,
+            )?;
             continue;
         }
         let parent = link.strip_prefix(root)?.parent().unwrap_or(Path::new(""));

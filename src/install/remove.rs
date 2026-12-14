@@ -115,18 +115,51 @@ fn refuse_busy(
     Ok(())
 }
 
+#[allow(clippy::type_complexity)]
 fn unlink_files(
     target_root: &Path,
     files: &[(String, String, String, u32)],
     adopted: &std::collections::HashMap<String, String>,
     record: &mut Option<super::operations::OperationJournal>,
     force: bool,
-) -> Result<(usize, usize, usize)> {
+    store_only: bool,
+) -> Result<(usize, usize, usize, Vec<(String, String)>)> {
     let mut removed = 0usize;
     let mut kept = 0usize;
     let mut restored = 0usize;
-    for (path, _sha, link_target, _mode) in files {
+    let mut preserved = Vec::new();
+    for (path, sha, link_target, _mode) in files {
+        if store_only {
+            continue;
+        }
         let live = live_path(target_root, path);
+        if crate::policy::is_systemd_unit_file(path) {
+            let state = crate::install::protection::unit_state(target_root, path, sha, link_target);
+            if matches!(
+                state,
+                crate::install::protection::UnitState::Modified
+                    | crate::install::protection::UnitState::Unknown
+            ) {
+                match state {
+                    crate::install::protection::UnitState::Modified => {
+                        crate::util::warn(format_args!(
+                            "{path} may have been modified since its original installation; \
+                             leaving it in place"
+                        ));
+                    }
+                    crate::install::protection::UnitState::Unknown => {
+                        crate::util::warn(format_args!(
+                            "Portalis cannot determine whether {path} was modified by the user \
+                             or another program; leaving it in place"
+                        ));
+                    }
+                    _ => {}
+                }
+                preserved.push((path.clone(), link_target.clone()));
+                kept += 1;
+                continue;
+            }
+        }
         match fs::symlink_metadata(&live) {
             Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(&live) {
                 Ok(current) => {
@@ -212,10 +245,10 @@ fn unlink_files(
             }
         }
     }
-    Ok((removed, kept, restored))
+    Ok((removed, kept, restored, preserved))
 }
 
-/// Removes the package's `/usr/portalis/etc` link when it still names this
+/// Removes the package's `/portalis/store/etc` link when it still names this
 /// package's store.
 pub(super) fn remove_etc_link_for_store(paths: &Paths, name: &str, store: &Path) -> Result<()> {
     let link = paths.store_etc().join(name);
@@ -234,7 +267,7 @@ pub(super) fn remove_etc_link_for_store(paths: &Paths, name: &str, store: &Path)
     Ok(())
 }
 
-/// Removes a `/usr/portalis/etc` link that names this package, when the exact
+/// Removes a `/portalis/store/etc` link that names this package, when the exact
 /// store is not available (a rollback that dropped the package row).
 pub(super) fn remove_etc_link(paths: &Paths, name: &str) -> Result<()> {
     let link = paths.store_etc().join(name);
@@ -393,6 +426,7 @@ pub fn remove(name: &str, db: &Db, paths: &Paths, purge: bool, force: bool) -> R
     };
     let target_root = paths.target_root();
     let files = db.files_of(name)?;
+    let store_only = crate::stage::store::store_only(Path::new(&pkg.store_path));
     let directories = manifest_directories(db, name)?;
     refuse_busy(name, &files, paths, force)?;
     let adopted: std::collections::HashMap<String, String> =
@@ -415,12 +449,13 @@ pub fn remove(name: &str, db: &Db, paths: &Paths, purge: bool, force: bool) -> R
     if let Some(journal) = record.as_mut() {
         journal.target(&target_digest)?;
     }
-    let (removed, kept, restored) = match unlink_files(
+    let (removed, kept, restored, preserved) = match unlink_files(
         &target_root,
         &files,
         &adopted,
         &mut record,
         force,
+        store_only,
     ) {
         Ok(counts) => counts,
         Err(error) => {
@@ -444,7 +479,7 @@ pub fn remove(name: &str, db: &Db, paths: &Paths, purge: bool, force: bool) -> R
         }
     };
     if let Err(error) = db.delete_package(name) {
-        let (relinked, skipped) = relink_after_failed_remove(&target_root, &files);
+        let (relinked, skipped) = relink_after_failed_remove(&target_root, &files, store_only);
         if skipped > 0 {
             if let Some(journal) = record.take() {
                 journal.keep();
@@ -464,6 +499,16 @@ pub fn remove(name: &str, db: &Db, paths: &Paths, purge: bool, force: bool) -> R
         return Err(error.context(format!(
             "removing {name} failed while updating the database; {relinked} link(s) recreated"
         )));
+    }
+    // The package row is gone; materialization cannot leave a failed database
+    // update describing a different live file. Failure here is reported and
+    // the user's content is still retained at the link target.
+    for (path, link_target) in preserved {
+        if let Err(error) =
+            crate::install::protection::detach_unit_link(&target_root, &path, &link_target)
+        {
+            crate::util::warn(format_args!("{path} was left as a link: {error:#}"));
+        }
     }
     if let Err(error) = db.set_protected_scope(name, false) {
         crate::util::warn(format_args!(

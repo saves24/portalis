@@ -35,6 +35,40 @@ pub(super) fn run_ld_cache_hooks(target_root: &Path) -> Vec<String> {
     run_hooks(&hooks, target_root)
 }
 
+/// Applies only the generic integrations implied by a software profile.
+/// Service units are reloaded, never enabled or started.
+pub(crate) fn run_profile_hooks(
+    profile: &crate::software_profile::SoftwareProfile,
+    target_root: &Path,
+) -> Vec<String> {
+    let hooks = crate::recipe::Hooks {
+        ldconfig: !profile.libraries.is_empty(),
+        icon_cache: Vec::new(),
+        daemon_reload: !profile.services.is_empty(),
+    };
+    let mut warnings = run_hooks(&hooks, target_root);
+    if !profile.integration.sysusers.is_empty() {
+        warnings.push(
+            "system users are declared but were not applied automatically".to_string(),
+        );
+    }
+    if !profile.integration.tmpfiles.is_empty() {
+        warnings.push(
+            "tmpfiles entries are installed but were not applied automatically".to_string(),
+        );
+    }
+    if !profile.integration.udev.is_empty() {
+        warnings.push("udev rules are installed but were not reloaded".to_string());
+    }
+    if !profile.integration.dbus.is_empty() {
+        warnings.push("dbus policy is installed but dbus was not reloaded".to_string());
+    }
+    if !profile.integration.desktop.is_empty() {
+        warnings.push("desktop files are installed; the desktop cache was not rebuilt".to_string());
+    }
+    warnings
+}
+
 /// Icon cache hooks may only touch theme directories the system owns.
 pub(super) fn is_icon_theme_dir(dir: &str) -> bool {
     const ROOTS: [&str; 3] = [

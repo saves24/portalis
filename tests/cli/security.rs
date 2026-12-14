@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn defers_packages_that_target_boot() {
+fn a_source_package_that_targets_boot_is_refused() {
     if !require_root() {
         return;
     }
@@ -15,20 +15,19 @@ fn defers_packages_that_target_boot() {
         "mkdir -p $DESTDIR/boot && cp payload.txt $DESTDIR/boot/kernelbit",
     );
 
-    let out = sb.ok(&["install", archive.to_str().unwrap()]);
+    let out = sb.run(&["install", archive.to_str().unwrap()]);
     assert!(
-        out.contains("staged"),
-        "a package writing into /boot must wait for shutdown:\n{out}"
+        !out.status.success(),
+        "a source package targeting /boot was accepted"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("host-sensitive"),
+        "the refusal did not name the protected path: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(
         !sb.root.join("boot/kernelbit").exists(),
-        "late path was written before activation"
-    );
-
-    sb.activate_pending();
-    assert!(
-        sb.root.join("boot/kernelbit").exists(),
-        "pending package was never activated"
+        "a refused package wrote a boot path"
     );
 }
 
@@ -152,6 +151,156 @@ fn a_source_archive_without_a_recipe_is_imported_and_installed() {
     assert!(
         recipe.contains(&format!("source.sha256 = {archive_sha}")),
         "the generated recipe does not pin the archive sha256:\n{recipe}"
+    );
+}
+
+#[test]
+fn a_prebuilt_zip_without_a_recipe_is_imported() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = raw_zip_modes(
+        &sb,
+        "ziptool-1.0.zip",
+        &[(
+            "usr/bin/ziptool",
+            b"#!/bin/sh\necho zip\n".as_slice(),
+            0o100755,
+        )],
+    );
+
+    let out = sb.ok(&["install", archive.to_str().unwrap()]);
+    assert!(
+        out.contains("applied"),
+        "the prebuilt ZIP was not applied:\n{out}"
+    );
+    assert!(
+        sb.root.join("usr/bin/ziptool").exists(),
+        "the prebuilt ZIP wrote no live file"
+    );
+    let recipe = fs::read_to_string(sb.recipe_dir().join("ziptool.port"))
+        .expect("the generated recipe was not saved");
+    assert!(
+        recipe.contains("source.kind = binary"),
+        "the ZIP was not imported as a prebuilt package:\n{recipe}"
+    );
+}
+
+#[test]
+fn a_prebuilt_tar_with_release_files_is_imported() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = sb.root.join("fixtures/tool-1.0.tar");
+    fs::create_dir_all(archive.parent().unwrap()).expect("fixture directory");
+    fs::write(
+        &archive,
+        raw_tar_full(&[
+            (
+                "usr/bin/tool",
+                b"#!/bin/sh\necho tool\n".as_slice(),
+                0o755,
+                0,
+            ),
+            ("install.sh", b"#!/bin/sh\n".as_slice(), 0o755, 0),
+            ("tool.sha256", b"checksum\n".as_slice(), 0o644, 0),
+        ]),
+    )
+    .expect("write tar");
+
+    let out = sb.ok(&["install", archive.to_str().unwrap()]);
+    assert!(
+        out.contains("applied"),
+        "the prebuilt tar was not applied:\n{out}"
+    );
+    assert!(
+        sb.root.join("usr/bin/tool").exists(),
+        "the prebuilt tar wrote no live file"
+    );
+}
+
+#[test]
+fn an_unknown_source_zip_is_not_installed_as_prebuilt() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = raw_zip(
+        &sb,
+        "unknownsource-1.0.zip",
+        &[
+            ("unknownsource-1.0/README.md", b"docs\n".as_slice()),
+            (
+                "unknownsource-1.0/src/main.c",
+                b"int main(void) {}\n".as_slice(),
+            ),
+        ],
+    );
+
+    let out = sb.run(&["install", archive.to_str().unwrap()]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "an unknown source archive was installed as prebuilt:\n{text}"
+    );
+    assert!(
+        text.contains("no supported build marker")
+            && text.contains("prebuilt package")
+            && text.contains("Cargo.toml"),
+        "the refusal did not explain the missing marker and options:\n{text}"
+    );
+    assert!(
+        !sb.recipe_dir().join("unknownsource.port").exists(),
+        "a refused unknown source left a generated recipe"
+    );
+    assert!(
+        !sb.root.join("usr/bin").exists(),
+        "a refused archive wrote a live file"
+    );
+}
+
+#[test]
+fn a_zip_member_cannot_climb_out_of_the_payload() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = raw_zip(
+        &sb,
+        "escapezip-1.0.zip",
+        &[
+            ("usr/bin/ok", b"ok\n".as_slice()),
+            ("usr/../../escapezip", b"escaped\n".as_slice()),
+        ],
+    );
+
+    let out = sb.run(&["install", archive.to_str().unwrap()]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "a ZIP member escaped the payload:\n{text}"
+    );
+    assert!(
+        text.contains("climbs out") || text.contains("unpacking failed"),
+        "the refusal did not name the unsafe member:\n{text}"
+    );
+    assert!(
+        !sb.root.join("escapezip").exists(),
+        "a ZIP member escaped into the sandbox root"
     );
 }
 
@@ -305,7 +454,7 @@ fn an_imported_link_to_another_package_is_left_absolute() {
     write_unverified_recipe(&sb, "escape", "1.0", &archive);
 
     sb.ok(&["install", archive.to_str().unwrap()]);
-    let store = fs::read_dir(sb.root.join("usr/portalis/packages"))
+    let store = fs::read_dir(sb.root.join("portalis/store"))
         .expect("store")
         .flatten()
         .map(|entry| entry.path())
@@ -334,7 +483,7 @@ fn an_archive_wrapped_in_a_directory_is_installed() {
     );
     write_unverified_recipe(&sb, "wrapped", "1.0", &archive);
     let _ = sb.ok(&["install", archive.to_str().unwrap()]);
-    let store = fs::read_dir(sb.root.join("usr/portalis/packages"))
+    let store = fs::read_dir(sb.root.join("portalis/store"))
         .expect("store")
         .flatten()
         .map(|entry| entry.path())
@@ -665,7 +814,7 @@ fn a_device_node_in_the_archive_is_rejected() {
         text.contains("unsupported type") || text.contains("unsupported member type"),
         "the archive was rejected for the wrong reason: {text}"
     );
-    let packages = sb.root.join("usr/portalis/packages");
+    let packages = sb.root.join("portalis/store");
     let stores = fs::read_dir(&packages)
         .map(|entries| {
             entries

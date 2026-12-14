@@ -8,7 +8,7 @@ use crate::util;
 mod deps;
 mod ownership;
 mod prepare;
-mod store;
+pub(crate) mod store;
 
 pub use crate::build_types::BuildOutcome;
 
@@ -48,7 +48,7 @@ pub(crate) fn expose_etc(store_path: &Path, name: &str, paths: &Paths) -> Result
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("removing the previous /etc link"),
     }
-    let target = format!("../packages/{}/etc", store_name.to_string_lossy());
+    let target = format!("../../store/{}/etc", store_name.to_string_lossy());
     std::os::unix::fs::symlink(&target, &link)
         .with_context(|| format!("linking {} to {}", link.display(), target))?;
     Ok(())

@@ -10,17 +10,27 @@ pub const DEFAULT_BUILD_SYSTEM: &str = "autotools";
 /// `Paths` (the build sandbox masks it).
 pub const ETC_DIR: &str = "/etc/portalis";
 /// Store directory on the live system.
-pub const STORE_PATH: &str = "/usr/portalis/packages";
-/// Root of every persistent file Portalis owns below `/var`.
-pub const VAR_ROOT: &str = "/var/portalis";
-pub const DB_DIR: &str = "/var/portalis/db";
-pub const STATE_DIR: &str = "/var/portalis/state";
-pub const BACKUP_DIR: &str = "/var/portalis/backup";
-pub const CONTAINERS_DIR: &str = "/var/portalis/containers";
-pub const HOST_DEPS_DIR: &str = "/var/portalis/host-deps";
-pub const JOURNALS_DIR: &str = "/var/portalis/journals";
-pub const BUILDS_DIR: &str = "/var/portalis/builds";
-/// Prefixes of the journal files kept below [`JOURNALS_DIR`].
+pub const STORE_PATH: &str = "/portalis/store";
+/// Root of every persistent file Portalis owns.
+pub const VAR_ROOT: &str = "/portalis";
+pub const DB_DIR: &str = "/portalis/db";
+pub const STATE_DIR: &str = "/portalis/db/state";
+pub const BACKUP_DIR: &str = "/portalis/archive/configs";
+pub const CONTAINERS_DIR: &str = "/portalis/containers";
+pub const ARCHIVE_DIR: &str = "/portalis/archive";
+pub const ARCHIVE_SOFTWARE_DIR: &str = "/portalis/archive/software";
+pub const ARCHIVE_CONFIGS_DIR: &str = "/portalis/archive/configs";
+pub const ARCHIVE_CONTAINERS_DIR: &str = "/portalis/archive/containers";
+pub const RUNTIME_DIR: &str = "/portalis/runtime";
+pub const RUNTIME_PWRAP: &str = "/portalis/runtime/pwrap";
+pub const RUNTIME_PWRAP_VERSION: &str = "/portalis/runtime/pwrap.version";
+pub const RUNTIME_PWRAP_SOURCE: &str = "/usr/lib/portalis/pwrap";
+pub const HOST_DEPS_DIR: &str = "/portalis/db/host-deps";
+pub const RECOVERY_DIR: &str = "/portalis/db/state/recovery";
+pub const BUILDS_DIR: &str = "/portalis/db/builds";
+pub const APPCONFIG_DIR: &str = "/portalis/db/appconfig";
+pub const STORE_ETC_DIR: &str = "/portalis/db/store-etc";
+/// Prefixes of the journal files kept below [`RECOVERY_DIR`].
 pub const ACTIVATION_JOURNAL_PREFIX: &str = "activation-journal-";
 pub const OPERATION_JOURNAL_PREFIX: &str = "operation-journal-";
 pub const ROLLBACK_JOURNAL_PREFIX: &str = "rollback-adopted-";
@@ -47,6 +57,10 @@ impl Default for Paths {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
 }
 
 fn ensure_directory(path: &Path) -> Result<()> {
@@ -185,11 +199,45 @@ impl Paths {
     }
 
     pub fn journals_dir(&self) -> PathBuf {
-        self.under(JOURNALS_DIR)
+        self.under(RECOVERY_DIR)
     }
 
     pub fn data_root(&self) -> PathBuf {
         self.under(VAR_ROOT)
+    }
+
+    pub fn archive_root(&self) -> PathBuf {
+        self.under(ARCHIVE_DIR)
+    }
+
+    pub fn archive_software(&self) -> PathBuf {
+        self.under(ARCHIVE_SOFTWARE_DIR)
+    }
+
+    pub fn archive_configs(&self) -> PathBuf {
+        self.under(ARCHIVE_CONFIGS_DIR)
+    }
+
+    pub fn archive_containers(&self) -> PathBuf {
+        self.under(ARCHIVE_CONTAINERS_DIR)
+    }
+
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.under(RUNTIME_DIR)
+    }
+
+    pub fn pwrap(&self) -> PathBuf {
+        self.under(RUNTIME_PWRAP)
+    }
+
+    pub fn pwrap_version(&self) -> PathBuf {
+        self.under(RUNTIME_PWRAP_VERSION)
+    }
+
+    /// Distribution copy installed beside the CLI, outside /portalis so it can
+    /// heal a deleted runtime directory.
+    pub fn pwrap_source(&self) -> PathBuf {
+        self.under(RUNTIME_PWRAP_SOURCE)
     }
 
     pub fn shutdown_unit(&self) -> PathBuf {
@@ -206,12 +254,25 @@ impl Paths {
         self.state_dir().join("lock")
     }
 
+    /// Cross-process lock outside the data root. It survives deletion of
+    /// `/portalis`, so initialization and normal writers cannot both believe
+    /// that they own the layout.
+    pub fn cross_process_lock_file(&self) -> PathBuf {
+        self.etc().join("write.lock")
+    }
+
     pub fn activation_marker(&self) -> PathBuf {
         self.state_dir().join(ACTIVATING_MARKER)
     }
 
     pub fn operation_marker(&self) -> PathBuf {
         self.state_dir().join(OPERATION_MARKER)
+    }
+
+    /// Persistent queue of container switches that were deferred because a
+    /// process still holds the previous active container open.
+    pub fn pending_switches(&self) -> PathBuf {
+        self.state_dir().join("pending-switches.json")
     }
 
     pub fn backup_root(&self) -> PathBuf {
@@ -254,11 +315,11 @@ impl Paths {
     }
 
     pub fn store_etc(&self) -> PathBuf {
-        self.under("/usr/portalis/etc")
+        self.under(STORE_ETC_DIR)
     }
 
     pub fn appconfig(&self) -> PathBuf {
-        self.under("/usr/portalis/appconfig")
+        self.under(APPCONFIG_DIR)
     }
 
     pub fn logs(&self) -> PathBuf {
@@ -282,9 +343,15 @@ impl Paths {
             self.db_dir(),
             self.state_dir(),
             self.containers_dir(),
+            self.archive_root(),
+            self.archive_software(),
+            self.archive_configs(),
+            self.archive_containers(),
+            self.runtime_dir(),
             self.host_deps_dir(),
             self.journals_dir(),
             self.logs(),
+            self.appconfig(),
         ] {
             ensure_directory(&dir)?;
         }
@@ -301,9 +368,15 @@ impl Paths {
             (self.db_dir(), 0o751),
             (self.state_dir(), 0o751),
             (self.containers_dir(), 0o755),
+            (self.archive_root(), 0o751),
+            (self.archive_software(), 0o750),
+            (self.archive_configs(), 0o700),
+            (self.archive_containers(), 0o750),
+            (self.runtime_dir(), 0o711),
             (self.host_deps_dir(), 0o755),
             (self.journals_dir(), 0o750),
             (self.logs(), 0o750),
+            (self.appconfig(), 0o750),
         ] {
             close_directory(&dir, mode)?;
         }
@@ -313,8 +386,18 @@ impl Paths {
         Ok(())
     }
 
+    pub fn require_initialized(&self) -> Result<()> {
+        let marker = self.data_root().join(".initialized");
+        if !marker.is_file() {
+            bail!(
+                "Portalis is not initialized; start portalisd or rerun the installer"
+            );
+        }
+        Ok(())
+    }
+
     pub fn ensure_layout(&self) -> Result<()> {
-        if std::env::var_os("PORTALIS_ROOT").is_some() && !crate::util::is_root() {
+        if std::env::var_os("PORTALIS_ROOT").is_some() && !is_root() {
             bail!("PORTALIS_ROOT is only available to root for write commands");
         }
         self.validate()?;
@@ -377,16 +460,21 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = Paths::at(dir.path());
         paths.ensure_layout().expect("layout");
-        let root = dir.path().join("var/portalis");
+        let root = dir.path().join("portalis");
         for path in [
             paths.data_root(),
             paths.db_dir(),
             paths.state_dir(),
-            paths.backup_root(),
+            paths.archive_root(),
+            paths.archive_software(),
+            paths.archive_configs(),
             paths.containers_dir(),
+            paths.runtime_dir(),
+            paths.archive_containers(),
             paths.host_deps_dir(),
             paths.journals_dir(),
             paths.logs(),
+            paths.appconfig(),
         ] {
             assert!(
                 path.starts_with(&root),

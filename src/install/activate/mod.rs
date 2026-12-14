@@ -1,5 +1,5 @@
 //! Turning a staged package into live links, and undoing it when a step fails.
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::fs;
 use std::path::Path;
 
@@ -19,6 +19,8 @@ mod links;
 
 #[cfg(test)]
 pub(crate) use self::files::apply_pending_file;
+#[cfg(test)]
+pub(crate) use self::files::fail_after_dropped;
 pub(crate) use self::links::restore_created;
 
 pub fn activate_pending(db: &mut Db, paths: &Paths) -> Result<usize> {
@@ -116,7 +118,9 @@ fn activation_plan(
 ) -> Vec<super::journal::Entry> {
     entries
         .iter()
-        .filter(|entry| entry.kind != crate::install::KIND_CONFIG)
+        .filter(|entry| {
+            entry.kind != crate::install::KIND_CONFIG && entry.kind != crate::install::KIND_STORE
+        })
         .map(|entry| {
             let path = entry.path.clone();
             let live = live_path(target_root, &path);
@@ -151,119 +155,47 @@ fn settle_activation(
     target_root: &Path,
     journal: &mut super::journal::Journal,
     shipped: &std::collections::BTreeSet<String>,
-) -> Result<usize> {
+    skipped_units: &std::collections::BTreeSet<String>,
+) -> Result<(usize, Vec<(String, String)>)> {
     check_protected_links(db, pkg, target_root)?;
+    let label = format!("activation of {} {}", pkg.name, pkg.version);
+    let protected_scope = db.protected_scope(&pkg.name)?;
+    let mut record = OperationJournal::begin(paths, &label, std::slice::from_ref(&pkg.store_path))?;
+    if crate::policy::allow_protected_for_prebuilt_active() || protected_scope {
+        record.allow_protected()?;
+    }
+    let store_only = crate::stage::store::store_only(Path::new(&pkg.store_path));
+    let (dropped, preserved) = drop_unshipped_files(
+        db,
+        target_root,
+        &pkg.name,
+        shipped,
+        skipped_units,
+        &mut record,
+        store_only,
+    )?;
     db.promote_pending(&pkg.name)?;
     db.clear_pending(&pkg.name)?;
+    let digest = db.state_digest()?;
+    record.target(&digest)?;
     db.commit()?;
+    if let Err(error) = record.commit() {
+        crate::util::warn(format_args!(
+            "the removal record was not marked as committed: {error:#}"
+        ));
+    }
     if let Err(error) = journal.commit() {
         crate::util::warn(format_args!(
             "the activation record was not marked as committed: {error:#}"
         ));
     }
-    Ok(settle_after_commit(db, paths, pkg, target_root, shipped))
-}
-
-/// Bookkeeping that runs after the activation is committed. A failure here is
-/// reported and leaves an operation record for the next write command; it never
-/// undoes the committed tree.
-fn settle_after_commit(
-    db: &mut Db,
-    paths: &Paths,
-    pkg: &crate::db::PackageRow,
-    target_root: &Path,
-    shipped: &std::collections::BTreeSet<String>,
-) -> usize {
-    const FAILED: usize = usize::MAX;
-    let label = format!("activation of {} {}", pkg.name, pkg.version);
-    let mut record =
-        match OperationJournal::begin(paths, &label, std::slice::from_ref(&pkg.store_path)) {
-            Ok(record) => record,
-            Err(error) => {
-                crate::util::warn(format_args!(
-                    "the activation journal did not start: {error:#}"
-                ));
-                return FAILED;
-            }
-        };
-    if let Err(error) = db.begin() {
-        record.keep();
-        crate::util::warn(format_args!("the removal phase did not start: {error:#}"));
-        return FAILED;
-    }
-    let protected_scope = match db.protected_scope(&pkg.name) {
-        Ok(value) => value,
-        Err(error) => {
-            db.abort();
-            record.keep();
-            crate::util::warn(format_args!(
-                "the protected-path scope could not be read: {error:#}"
-            ));
-            return FAILED;
-        }
-    };
-    if crate::policy::allow_protected_for_prebuilt_active() || protected_scope {
-        if let Err(error) = record.allow_protected() {
-            db.abort();
-            record.keep();
-            crate::util::warn(format_args!(
-                "the removal record was not marked as protected: {error:#}"
-            ));
-            return FAILED;
-        }
-    }
-    let dropped = match drop_unshipped_files(db, target_root, &pkg.name, shipped, &mut record) {
-        Ok(dropped) => {
-            let digest = match db.state_digest() {
-                Ok(digest) => digest,
-                Err(error) => {
-                    db.abort();
-                    record.keep();
-                    crate::util::warn(format_args!(
-                        "the removal record was not stamped: {error:#}"
-                    ));
-                    return FAILED;
-                }
-            };
-            if let Err(error) = record.target(&digest) {
-                db.abort();
-                record.keep();
-                crate::util::warn(format_args!(
-                    "the removal record was not stamped: {error:#}"
-                ));
-                return FAILED;
-            }
-            if let Err(error) = db.commit() {
-                record.keep();
-                crate::util::warn(format_args!(
-                    "files this version no longer ships were not removed: {error:#}"
-                ));
-                return FAILED;
-            }
-            if let Err(error) = record.commit() {
-                crate::util::warn(format_args!(
-                    "the removal record was not marked as committed: {error:#}"
-                ));
-                return FAILED;
-            }
-            dropped
-        }
-        Err(error) => {
-            db.abort();
-            record.keep();
-            crate::util::warn(format_args!(
-                "files this version no longer ships were not removed: {error:#}"
-            ));
-            return FAILED;
-        }
-    };
     if let Err(error) = db.snapshot(&format!("activate {} {}", pkg.name, pkg.version)) {
         crate::util::warn(format_args!(
             "the activation generation was not recorded: {error:#}"
         ));
     }
     prune_after_write(db, paths);
-    dropped
+    Ok((dropped, preserved))
 }
 
 fn finish_activation(db: &Db, pkg: &crate::db::PackageRow, target_root: &Path) {
@@ -291,9 +223,7 @@ fn activate_one(
     verify_staged_signature(db, paths, pkg)?;
     check_protected_links(db, pkg, target_root)?;
     let marker = ActivationMarker::start(paths, &pkg.name, &pkg.version)?;
-    let entries = db.pending_of(&pkg.name)?;
-    let shipped: std::collections::BTreeSet<String> =
-        entries.iter().map(|entry| entry.path.clone()).collect();
+    let mut entries = db.pending_of(&pkg.name)?;
     // The plan is on disk before the first move; the header names the store this
     // activation installs.
     let mut journal = match super::journal::Journal::begin(
@@ -331,21 +261,22 @@ fn activate_one(
         }
     };
     let mut created: Vec<(String, Previous)> = Vec::new();
-    let kept = match apply_entries(db, pkg, paths, target_root, &entries, &plan, &mut created) {
-        Ok(kept) => kept,
-        Err(error) => {
-            restore_created(target_root, &created);
-            remove_directories(target_root, &created_dirs);
-            db.abort();
-            if let Err(error) = repair_links(db, paths) {
-                crate::util::warn(format_args!(
-                    "links were not rebuilt from the ledger: {error:#}"
-                ));
+    let (kept, skipped_units) =
+        match apply_entries(db, pkg, paths, target_root, &entries, &plan, &mut created) {
+            Ok(result) => result,
+            Err(error) => {
+                restore_created(target_root, &created);
+                remove_directories(target_root, &created_dirs);
+                db.abort();
+                if let Err(error) = repair_links(db, paths) {
+                    crate::util::warn(format_args!(
+                        "links were not rebuilt from the ledger: {error:#}"
+                    ));
+                }
+                marker.keep();
+                return Err(error);
             }
-            marker.keep();
-            return Err(error);
-        }
-    };
+        };
     if kept > 0 && pkg.state != crate::db::PackageState::StagedForced {
         // put back what this attempt replaced, then roll the ledger back
         let failures = restore_created(target_root, &created);
@@ -364,26 +295,48 @@ fn activate_one(
         }
         return Ok(false);
     }
-    let dropped = match settle_activation(db, paths, pkg, target_root, &mut journal, &shipped) {
-        Ok(dropped) if dropped == usize::MAX => {
-            if let Err(error) = db.set_protected_scope(&pkg.name, false) {
-                crate::util::warn(format_args!(
-                    "the protected-path scope for {} was not cleared: {error:#}",
-                    pkg.name
-                ));
-            }
-            marker.finish();
-            journal.finish();
-            return Err(anyhow::anyhow!(
-                "{} {} is active, but post-activation cleanup failed; the next write command will retry cleanup",
-                pkg.name,
-                pkg.version
-            ));
+    if !skipped_units.is_empty() {
+        say!(
+            "units    {} left unchanged (not installed by this package)",
+            skipped_units.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+        if let Err(error) = db.exclude_pending_paths(&pkg.name, &skipped_units) {
+            restore_created(target_root, &created);
+            remove_directories(target_root, &created_dirs);
+            db.abort();
+            let _ = repair_links(db, paths);
+            marker.keep();
+            return Err(error);
         }
-        Ok(dropped) => dropped,
+        entries.retain(|entry| !skipped_units.contains(&entry.path));
+        if entries.is_empty() {
+            restore_created(target_root, &created);
+            remove_directories(target_root, &created_dirs);
+            db.abort();
+            let _ = repair_links(db, paths);
+            journal.finish();
+            marker.finish();
+            bail!(
+                "refusing to activate {}: no package file could be installed; \
+                 the systemd unit(s) {} were left unchanged",
+                pkg.name,
+                skipped_units.into_iter().collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
+    let shipped: std::collections::BTreeSet<String> =
+        entries.iter().map(|entry| entry.path.clone()).collect();
+    let (dropped, preserved) = match settle_activation(
+        db,
+        paths,
+        pkg,
+        target_root,
+        &mut journal,
+        &shipped,
+        &skipped_units,
+    ) {
+        Ok(result) => result,
         Err(error) => {
-            // the tree already carries the new links: put back what this attempt
-            // replaced, then rebuild from the ledger the rollback restored
             db.abort();
             restore_created(target_root, &created);
             remove_directories(target_root, &created_dirs);
@@ -398,6 +351,15 @@ fn activate_one(
     };
     if dropped > 0 {
         say!("removed  {} files this version no longer ships", dropped);
+    }
+    // The database is committed at this point. Materializing a preserved unit
+    // now cannot leave a failed transaction claiming a different live state.
+    for (path, link_target) in preserved {
+        if let Err(error) =
+            crate::install::protection::detach_unit_link(target_root, &path, &link_target)
+        {
+            crate::util::warn(format_args!("{path} was left as a link: {error:#}"));
+        }
     }
     if let Err(error) = db.set_protected_scope(&pkg.name, false) {
         crate::util::warn(format_args!(

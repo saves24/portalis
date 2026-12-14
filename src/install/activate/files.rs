@@ -1,10 +1,12 @@
 use anyhow::{bail, Context, Result};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::db::Db;
 use crate::links::{ensure_live_directory, live_path, remove_live_directory, safe_symlink};
 use crate::paths::Paths;
+use crate::policy::is_systemd_unit_file;
 
 use super::links::{
     backup_existing, check_existing_link, record_applied, rollback_created, Backup,
@@ -12,6 +14,113 @@ use super::links::{
 use super::Previous;
 use crate::install::journal::Entry;
 use crate::install::operations::OperationJournal;
+
+/// Why a package-owned systemd unit was left untouched.
+enum UnitConflict {
+    OtherPackage(String),
+    Modified,
+    Unknown,
+    Unmanaged,
+}
+
+fn warn_unit_conflict(path: &str, conflict: &UnitConflict) {
+    match conflict {
+        UnitConflict::OtherPackage(owner) => crate::util::warn(format_args!(
+            "{path} is owned by {owner}; leaving it in place"
+        )),
+        UnitConflict::Modified => crate::util::warn(format_args!(
+            "{path} may have been modified since its original installation; leaving it in place"
+        )),
+        UnitConflict::Unknown => crate::util::warn(format_args!(
+            "Portalis cannot determine whether {path} was modified by the user or another program; \
+             leaving it in place"
+        )),
+        UnitConflict::Unmanaged => crate::util::warn(format_args!(
+            "{path} already exists and is not owned by Portalis; leaving it in place"
+        )),
+    }
+}
+
+fn current_hash(path: &Path) -> Result<String> {
+    crate::util::sha256_file(path).with_context(|| format!("hashing {}", path.display()))
+}
+
+/// Checks a standard unit path against the ledger and the live tree.
+///
+/// A developer changing a unit is an ordinary upgrade: the old record and the
+/// old store file still agree. A user edit, an unowned file, or an unreadable
+/// old baseline is a conflict and leaves the live file alone.
+fn unit_conflict(
+    db: &Db,
+    pkg: &crate::db::PackageRow,
+    target_root: &Path,
+    path: &str,
+) -> Result<Option<UnitConflict>> {
+    let (resolved, _) = resolved_activation_path(target_root, path)?;
+    if !is_systemd_unit_file(&resolved) {
+        return Ok(None);
+    }
+    if let Some((owner, _)) = db.pending_owner(path)? {
+        if owner != pkg.name {
+            return Ok(Some(UnitConflict::OtherPackage(owner)));
+        }
+    }
+    if let Some((owner, _)) = db.owner(path)? {
+        if owner != pkg.name {
+            return Ok(Some(UnitConflict::OtherPackage(owner)));
+        }
+    }
+    let live = live_path(target_root, path);
+    let meta = match fs::symlink_metadata(&live) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            crate::util::warn(format_args!("cannot inspect {}: {error}", live.display()));
+            return Ok(Some(UnitConflict::Unknown));
+        }
+    };
+    let old = db
+        .files_of(&pkg.name)?
+        .into_iter()
+        .find(|(old_path, _, _, _)| old_path == path);
+    let Some((_, old_sha, old_link, _)) = old else {
+        return Ok(Some(UnitConflict::Unmanaged));
+    };
+    if meta.file_type().is_symlink() {
+        let current = fs::read_link(&live)
+            .with_context(|| format!("reading the link at {}", live.display()))?;
+        if current.to_string_lossy() != old_link {
+            return Ok(Some(UnitConflict::Modified));
+        }
+        let target = if current.is_absolute() {
+            current
+        } else {
+            live.parent().unwrap_or(Path::new("/")).join(current)
+        };
+        return match current_hash(&target) {
+            Ok(hash) if hash == old_sha => Ok(None),
+            Ok(_) => Ok(Some(UnitConflict::Modified)),
+            Err(error) => {
+                crate::util::warn(format_args!("{error:#}"));
+                Ok(Some(UnitConflict::Unknown))
+            }
+        };
+    }
+    // Portalis installs regular files as links. A regular file at this path
+    // is therefore not the recorded installation, even when its bytes match.
+    Ok(Some(UnitConflict::Modified))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_AFTER_DROPPED: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_after_dropped(count: usize) {
+    FAIL_AFTER_DROPPED.with(|flag| flag.set(Some(count)));
+}
 
 pub(super) fn apply_entries(
     db: &Db,
@@ -21,16 +130,47 @@ pub(super) fn apply_entries(
     entries: &[crate::db::PendingFile],
     plan: &[crate::install::journal::Entry],
     created: &mut Vec<(String, Previous)>,
-) -> Result<usize> {
+) -> Result<(usize, BTreeSet<String>)> {
     let planned: std::collections::BTreeMap<&str, &crate::install::journal::Entry> = plan
         .iter()
         .map(|entry| (entry.path.as_str(), entry))
         .collect();
     let mut kept = 0usize;
+    let mut skipped_units = BTreeSet::new();
     for entry in entries {
         let path = entry.path.clone();
         let config = entry.kind == crate::install::KIND_CONFIG;
+        if entry.kind == crate::install::KIND_STORE {
+            let stored = Path::new(&entry.link_target);
+            if !stored.exists() {
+                bail!(
+                    "staged file is missing from the store: {}",
+                    stored.display()
+                );
+            }
+            if entry.mode != 0 {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(stored, fs::Permissions::from_mode(entry.mode))
+                    .with_context(|| format!("setting the mode of {}", stored.display()))?;
+            }
+            record_applied(
+                db,
+                pkg,
+                &path,
+                entry.sha256.clone(),
+                entry.mode,
+                &entry.link_target,
+            )?;
+            continue;
+        }
         let kept_before = kept;
+        if is_systemd_unit_file(&path) {
+            if let Some(conflict) = unit_conflict(db, pkg, target_root, &path)? {
+                warn_unit_conflict(&path, &conflict);
+                skipped_units.insert(path);
+                continue;
+            }
+        }
         apply_pending_file(db, pkg, paths, target_root, entry.clone(), &mut kept)?;
         // a path the step left alone (an unmanaged file it skipped) is not
         // something a rollback may touch
@@ -41,7 +181,7 @@ pub(super) fn apply_entries(
             created.push((path, planned.previous.clone()));
         }
     }
-    Ok(kept)
+    Ok((kept, skipped_units))
 }
 
 pub(super) fn apply_directories(
@@ -49,6 +189,9 @@ pub(super) fn apply_directories(
     pkg: &crate::db::PackageRow,
     target_root: &Path,
 ) -> Result<Vec<String>> {
+    if crate::stage::store::store_only(Path::new(&pkg.store_path)) {
+        return Ok(Vec::new());
+    }
     let Some(manifest) = db.pending_manifest(&pkg.name)? else {
         return Ok(Vec::new());
     };
@@ -69,7 +212,7 @@ pub(super) fn apply_directories(
             );
         }
         if (crate::policy::allow_protected_for_prebuilt_active() || persisted_scope)
-            && crate::policy::prebuilt_forbidden_path(&protected)
+            && crate::policy::prebuilt_forbidden_path(&protected, Some(&pkg.name))
         {
             remove_directories(target_root, &created);
             bail!(
@@ -153,15 +296,60 @@ pub(super) fn drop_unshipped_files(
     target_root: &Path,
     pkg: &str,
     shipped: &std::collections::BTreeSet<String>,
+    preserve: &std::collections::BTreeSet<String>,
     record: &mut OperationJournal,
-) -> Result<usize> {
+    store_only: bool,
+) -> Result<(usize, Vec<(String, String)>)> {
     let mut dropped = 0usize;
+    let mut preserved = Vec::new();
     let adopted: std::collections::HashMap<String, String> =
         db.adopted_of(pkg)?.into_iter().collect();
     let persisted_scope = db.protected_scope(pkg)?;
-    for (path, _sha, link_target, _mode) in db.files_of(pkg)? {
+    for (path, sha, link_target, _mode) in db.files_of(pkg)? {
         if shipped.contains(&path) {
             continue;
+        }
+        if store_only {
+            db.delete_file(pkg, &path)?;
+            continue;
+        }
+        if preserve.contains(&path) {
+            // A unit left in place because its ownership or content could not
+            // be proven stays on disk, but it is no longer this package's file.
+            // Materialize the link after the transaction commits so a rollback
+            // never leaves the database and live tree describing different
+            // states.
+            preserved.push((path.clone(), link_target.clone()));
+            db.delete_file(pkg, &path)?;
+            continue;
+        }
+        if crate::policy::is_systemd_unit_file(&path) {
+            let state =
+                crate::install::protection::unit_state(target_root, &path, &sha, &link_target);
+            if matches!(
+                state,
+                crate::install::protection::UnitState::Modified
+                    | crate::install::protection::UnitState::Unknown
+            ) {
+                match state {
+                    crate::install::protection::UnitState::Modified => {
+                        crate::util::warn(format_args!(
+                            "{path} may have been modified since its original installation; \
+                             leaving it in place"
+                        ));
+                    }
+                    crate::install::protection::UnitState::Unknown => {
+                        crate::util::warn(format_args!(
+                            "Portalis cannot determine whether {path} was modified by the user \
+                             or another program; leaving it in place"
+                        ));
+                    }
+                    _ => {}
+                }
+                preserved.push((path.clone(), link_target.clone()));
+                db.delete_file(pkg, &path)?;
+                continue;
+            }
         }
         let (protected, resolved) = resolved_activation_path(target_root, &path)?;
         if !crate::policy::allow_protected_paths()
@@ -175,7 +363,7 @@ pub(super) fn drop_unshipped_files(
             continue;
         }
         if (crate::policy::allow_protected_for_prebuilt_active() || persisted_scope)
-            && crate::policy::prebuilt_forbidden_path(&protected)
+            && crate::policy::prebuilt_forbidden_path(&protected, Some(pkg))
         {
             crate::util::warn(format_args!(
                 "leaving {path} in place: prebuilt packages may not remove manager path {}",
@@ -204,6 +392,10 @@ pub(super) fn drop_unshipped_files(
             }
         }
         db.delete_file(pkg, &path)?;
+        #[cfg(test)]
+        if FAIL_AFTER_DROPPED.with(|flag| flag.replace(None)) == Some(dropped) {
+            bail!("injected old-file cleanup failure");
+        }
         if removed_link {
             if let Some(backup) = adopted.get(&path) {
                 let backup = Path::new(backup);
@@ -235,7 +427,7 @@ pub(super) fn drop_unshipped_files(
             }
         }
     }
-    Ok(dropped)
+    Ok((dropped, preserved))
 }
 
 pub(crate) fn apply_pending_file(
@@ -264,7 +456,7 @@ pub(crate) fn apply_pending_file(
         );
     }
     if (crate::policy::allow_protected_for_prebuilt_active() || persisted_scope)
-        && crate::policy::prebuilt_forbidden_path(&protected)
+        && crate::policy::prebuilt_forbidden_path(&protected, Some(&pkg.name))
     {
         bail!(
             "refusing to activate {path}: prebuilt packages may not replace manager path {}",
@@ -277,6 +469,7 @@ pub(crate) fn apply_pending_file(
             &path,
             &link_target,
             Some(Path::new(&pkg.store_path)),
+            Some(&pkg.name),
         )?;
     }
     if kind == crate::install::KIND_CONFIG {
@@ -397,6 +590,7 @@ fn apply_config_file(
                 path,
                 &target.to_string_lossy(),
                 Some(Path::new(&pkg.store_path)),
+                Some(&pkg.name),
             )?;
             safe_symlink(target_root, path, &target.to_string_lossy())?;
             say!("config   {path} (symlink created)");

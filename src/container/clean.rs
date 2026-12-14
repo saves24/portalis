@@ -25,7 +25,7 @@ pub(crate) fn clean(paths: &Paths, yes: bool) -> Result<()> {
             continue;
         }
         for entry in candidates {
-            if active_id.as_deref() == Some(entry.id.as_str()) {
+            if entry.archived || active_id.as_deref() == Some(entry.id.as_str()) {
                 continue;
             }
             inactive.push(entry);

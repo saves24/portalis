@@ -1,17 +1,19 @@
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use zeroize::Zeroize;
 
 const PRIVATE_KEY: &str = "signing.key";
-pub fn sign_bytes(data: &[u8], paths: &crate::Paths) -> Result<Option<String>> {
+pub fn sign_bytes(data: &[u8], paths: &crate::paths::Paths) -> Result<Option<String>> {
     let key_path = paths.config_etc().join(PRIVATE_KEY);
     if !key_path.exists() {
         return Ok(None);
     }
     require_private_key(&key_path)?;
-    let mut bytes = fs::read(&key_path)?;
+    let mut bytes = read_regular_nofollow(&key_path)?;
     let mut arr: [u8; 32] = bytes
         .as_slice()
         .try_into()
@@ -183,6 +185,25 @@ fn require_private_key(path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn read_regular_nofollow(path: &Path) -> Result<Vec<u8>> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    if !file
+        .metadata()
+        .with_context(|| format!("reading metadata for {}", path.display()))?
+        .is_file()
+    {
+        bail!("{} is not a regular file", path.display());
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(contents)
 }
 
 fn hex(bytes: &[u8]) -> String {

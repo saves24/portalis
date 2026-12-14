@@ -21,14 +21,374 @@ const LEGACY_BUILDS: &str = "/var/log/portalis/builds";
 const MARKER: &str = ".migration";
 const LOCK: &str = ".migration.lock";
 
+
 #[derive(Debug)]
 pub(crate) struct Migration {
     pub(crate) moved: bool,
 }
 
+const OLD_STORE: &str = "/usr/portalis/packages";
+const OLD_STORE_ETC: &str = "/usr/portalis/etc";
+const OLD_APPCONFIG: &str = "/usr/portalis/appconfig";
+const OLD_DATA: &str = "/var/portalis";
+const UNIFIED_MARKER: &str = ".legacy-v2.migration";
+
+fn needs_unified_migration(paths: &Paths) -> Result<bool> {
+    let old = [
+        paths.under_path(Path::new(OLD_STORE)),
+        paths.under_path(Path::new(OLD_STORE_ETC)),
+        paths.under_path(Path::new(OLD_APPCONFIG)),
+        paths.under_path(Path::new(OLD_DATA)),
+    ];
+    if !old.iter().any(|path| path.exists()) {
+        return Ok(false);
+    }
+    // A marker means a previous unified migration was interrupted. Resume it
+    // even after the database has been copied; the remaining directories and
+    // references still need to converge.
+    if paths.state_dir().join(UNIFIED_MARKER).exists() {
+        return Ok(true);
+    }
+    Ok(!paths.db_file().exists())
+}
+
+fn migrate_unified(paths: &Paths) -> Result<()> {
+    let marker = paths.state_dir().join(UNIFIED_MARKER);
+    if !marker.exists() && new_layout_has_data(&paths.data_root())? {
+        bail!(
+            "refusing to migrate: both the old layout and the new layout ({}) contain data; resolve the conflict before running Portalis",
+            paths.data_root().display()
+        );
+    }
+    paths.ensure_data_layout()?;
+    let _lock = MigrationLock::acquire(&paths.data_root())?;
+    write_marker(&marker)?;
+
+    copy_tree(
+        &paths.under_path(Path::new(OLD_STORE)),
+        &paths.store(),
+    )?;
+    copy_tree(
+        &paths.under_path(Path::new(OLD_STORE_ETC)),
+        &paths.store_etc(),
+    )?;
+    copy_tree(
+        &paths.under_path(Path::new(OLD_APPCONFIG)),
+        &paths.appconfig(),
+    )?;
+    copy_tree(
+        &paths.under_path(Path::new(OLD_DATA)).join("db"),
+        &paths.db_dir(),
+    )?;
+    copy_tree(
+        &paths.under_path(Path::new(OLD_DATA)).join("state"),
+        &paths.state_dir(),
+    )?;
+    copy_tree(
+        &paths.under_path(Path::new(OLD_DATA)).join("backup"),
+        &paths.archive_configs(),
+    )?;
+    copy_tree(
+        &paths.under_path(Path::new(OLD_DATA)).join("host-deps"),
+        &paths.host_deps_dir(),
+    )?;
+    copy_tree(
+        &paths.under_path(Path::new(OLD_DATA)).join("journals"),
+        &paths.journals_dir(),
+    )?;
+    copy_tree(
+        &paths.under_path(Path::new(OLD_DATA)).join("builds"),
+        &paths.logs(),
+    )?;
+    // Old containers are copied as an untouched recovery set. Their versioned
+    // layout is converted by the container migration below.
+    copy_tree(
+        &paths.under_path(Path::new(OLD_DATA)).join("containers"),
+        &paths.archive_containers().join("_legacy"),
+    )?;
+    rewrite_unified_database(paths)?;
+    rewrite_unified_store_etc(paths)?;
+    rewrite_unified_live_links(paths)?;
+    migrate_legacy_containers(paths)?;
+    remove_file_if_present(&marker)?;
+    sync_dir(&paths.data_root())?;
+    Ok(())
+}
+
+fn copy_tree(source: &Path, target: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = match fs::symlink_metadata(source) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("inspecting {}", source.display())),
+    };
+    if meta.file_type().is_symlink() {
+        if fs::symlink_metadata(target).is_ok() {
+            return Ok(());
+        }
+        let link = fs::read_link(source)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        std::os::unix::fs::symlink(link, target)?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(target)?;
+        fs::set_permissions(target, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &target.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if !meta.is_file() {
+        return Ok(());
+    }
+    if target.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(source, target)?;
+    fs::set_permissions(target, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+    Ok(())
+}
+
+fn unified_replacements() -> [(&'static str, &'static str); 11] {
+    [
+        (OLD_STORE_ETC, "/portalis/db/store-etc"),
+        (OLD_STORE, "/portalis/store"),
+        (OLD_APPCONFIG, "/portalis/db/appconfig"),
+        ("/var/portalis/db", "/portalis/db"),
+        ("/var/portalis/state", "/portalis/db/state"),
+        ("/var/portalis/backup", "/portalis/archive/configs"),
+        ("/var/portalis/host-deps", "/portalis/db/host-deps"),
+        ("/var/portalis/journals", "/portalis/db/state/recovery"),
+        ("/var/portalis/builds", "/portalis/db/builds"),
+        ("/var/portalis/containers", "/portalis/containers"),
+        (OLD_DATA, "/portalis/db"),
+    ]
+}
+
+fn rewrite_unified_database(paths: &Paths) -> Result<()> {
+    let file = paths.db_file();
+    if !file.exists() {
+        return Ok(());
+    }
+    let mut conn = rusqlite::Connection::open(&file)
+        .with_context(|| format!("opening migrated database {}", file.display()))?;
+    let tx = conn.transaction()?;
+    let updates = [
+        ("packages", "store_path"),
+        ("packages", "build_log"),
+        ("files", "link_target"),
+        ("pending_packages", "store_path"),
+        ("pending_packages", "build_log"),
+        ("pending_files", "link_target"),
+        ("adopted", "backup"),
+        ("manifests", "canonical"),
+        ("generations", "manifest"),
+        ("meta", "value"),
+    ];
+    for (table, column) in updates {
+        if !table_has_column(&tx, table, column)? {
+            continue;
+        }
+        for (old, new) in unified_replacements() {
+            let sql = format!(
+                "UPDATE {table} SET {column} = replace({column}, ?1, ?2) \
+                 WHERE instr({column}, ?1) > 0"
+            );
+            tx.execute(&sql, rusqlite::params![old, new])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn rewrite_unified_store_etc(paths: &Paths) -> Result<()> {
+    let root = paths.store_etc();
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", root.display())),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = fs::read_link(entry.path())?;
+        let text = target.to_string_lossy();
+        let rewritten = if let Some(rest) = text.strip_prefix("../packages/") {
+            format!("../../store/{rest}")
+        } else if let Some(rest) = text.strip_prefix("/usr/portalis/packages/") {
+            format!("/portalis/store/{rest}")
+        } else {
+            continue;
+        };
+        fs::remove_file(entry.path())?;
+        std::os::unix::fs::symlink(rewritten, entry.path())?;
+    }
+    Ok(())
+}
+
+fn rewrite_unified_live_links(paths: &Paths) -> Result<()> {
+    let file = paths.db_file();
+    if !file.exists() {
+        return Ok(());
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &file,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let has_files: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_files {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare("SELECT path, link_target FROM files")?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (path, target) = row?;
+        let mut rewritten = target.clone();
+        for (old, new) in unified_replacements() {
+            rewritten = rewritten.replace(old, new);
+        }
+        if rewritten == target {
+            continue;
+        }
+        let live = crate::links::live_path(&paths.target_root(), &path);
+        let meta = match fs::symlink_metadata(&live) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("inspecting {}", live.display())),
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let current = fs::read_link(&live)?;
+        if current.to_string_lossy() != target {
+            continue;
+        }
+        fs::remove_file(&live)?;
+        std::os::unix::fs::symlink(&rewritten, &live)
+            .with_context(|| format!("rewriting {}", live.display()))?;
+    }
+    Ok(())
+}
+
+fn migrate_legacy_containers(paths: &Paths) -> Result<()> {
+    let root = paths.under_path(Path::new(OLD_DATA)).join("containers");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", root.display())),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_dir() || path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+            continue;
+        }
+        let manifest_path = path.join("manifest.json");
+        if !manifest_path.exists() {
+            continue;
+        }
+        let manifest = crate::container::layout::read_manifest_file(&manifest_path)?;
+        let name = manifest.plan.metadata.name.clone();
+        let version = manifest.plan.metadata.version.clone();
+        let dir = crate::container::layout::directory_name(&name, &version, &manifest.id);
+        let active_id = legacy_launcher_id(paths, &name);
+        let is_active = active_id.as_deref() == Some(manifest.id.as_str());
+        let destination = if is_active {
+            crate::container::layout::active_container_path(paths, &name, &dir)
+        } else {
+            crate::container::layout::archive_container_path(paths, &name, &dir)
+        };
+        if destination.exists() {
+            continue;
+        }
+        copy_tree(&path.join("root"), &destination)?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        copy_tree(&manifest_path, &destination.join("manifest.json"))?;
+        let mut migrated = manifest;
+        if migrated.host_entry.is_none() {
+            migrated.host_entry = migrated.entry.clone();
+        }
+        crate::container::layout::write_manifest_at_with_host(
+            &destination.join("manifest.json"),
+            &migrated.id,
+            migrated.archive_sha256.clone(),
+            migrated.entry.clone(),
+            migrated.host_entry.clone(),
+            &migrated.plan,
+            migrated.permissions.clone(),
+        )?;
+        if is_active {
+            if let Some(target) = &migrated.entry {
+                let policy = migrated.permissions.policy()?;
+                let host_entry = migrated
+                    .host_entry
+                    .as_deref()
+                    .unwrap_or(target.as_str());
+                let bare = paths.under_path(Path::new(host_entry));
+                let qualified = crate::container::layout::qualified_launcher(
+                    paths,
+                    &name,
+                    crate::container::layout::short_id(&migrated.id),
+                );
+                crate::container::install::write_entry_with_policy(
+                    &qualified,
+                    &name,
+                    &destination,
+                    target,
+                    &policy,
+                )?;
+                crate::container::install::write_entry_with_policy(
+                    &bare,
+                    &name,
+                    &destination,
+                    target,
+                    &policy,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn legacy_launcher_id(paths: &Paths, name: &str) -> Option<String> {
+    let path = paths.under_path(Path::new(&format!("/usr/local/bin/{name}")));
+    let body = fs::read(path).ok()?;
+    let mut ids = body
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.strip_prefix(b"# portalis-container-id="));
+    let id = std::str::from_utf8(ids.next()?).ok()?.to_string();
+    if ids.next().is_some() { return None; }
+    Some(id)
+}
+
 pub(crate) fn needs_migration(paths: &Paths) -> Result<bool> {
     paths.validate()?;
+    if needs_unified_migration(paths)? {
+        return Ok(true);
+    }
     let legacy = Legacy::new(paths);
+    // A migration marker means a previous run may have moved the data but not
+    // finished rewriting references; the run must resume even when the legacy
+    // tree now holds only its lock file.
+    if paths.data_root().join(MARKER).exists() {
+        return Ok(true);
+    }
     Ok(legacy.any()? && legacy.has_data()?)
 }
 
@@ -36,6 +396,14 @@ pub(crate) fn needs_migration(paths: &Paths) -> Result<bool> {
 /// has no legacy directory and returns without creating or changing anything.
 pub(crate) fn migrate(paths: &Paths) -> Result<Migration> {
     paths.validate()?;
+    // Migration rewrites the same data root as portalisd. Take the shared
+    // external lock before touching any legacy or new-layout state.
+    let _init_lock = crate::portalisd::lock::InitLock::acquire(paths)?;
+    let mut moved = false;
+    if needs_unified_migration(paths)? {
+        migrate_unified(paths)?;
+        moved = true;
+    }
     let legacy = Legacy::new(paths);
     if !legacy.any()? {
         // A crash after the last old directory was removed leaves only the
@@ -48,7 +416,7 @@ pub(crate) fn migrate(paths: &Paths) -> Result<Migration> {
             remove_file_if_present(&marker)?;
             remove_file_if_present(&paths.data_root().join(LOCK))?;
         }
-        return Ok(Migration { moved: false });
+        return Ok(Migration { moved });
     }
 
     paths.ensure_data_root()?;
@@ -57,7 +425,7 @@ pub(crate) fn migrate(paths: &Paths) -> Result<Migration> {
     // Another process may have completed the migration while this one waited.
     if !legacy.any()? {
         remove_file_if_present(&paths.data_root().join(LOCK))?;
-        return Ok(Migration { moved: false });
+        return Ok(Migration { moved });
     }
 
     let marker = paths.data_root().join(MARKER);
@@ -367,15 +735,35 @@ impl Plan {
             if item.target.exists() {
                 let meta = fs::symlink_metadata(&item.target)
                     .with_context(|| format!("inspecting {}", item.target.display()))?;
-                if !item.is_dir || !meta.is_dir() || !is_empty_dir(&item.target)? {
+                if !item.is_dir || !meta.is_dir() {
                     bail!(
                         "refusing to overwrite {} while migrating {}",
                         item.target.display(),
                         item.source.display()
                     );
                 }
-                fs::remove_dir(&item.target)
-                    .with_context(|| format!("removing empty {}", item.target.display()))?;
+                for child in fs::read_dir(&item.source)
+                    .with_context(|| format!("reading {}", item.source.display()))?
+                {
+                    let child = child?;
+                    let destination = item.target.join(child.file_name());
+                    if destination.exists() {
+                        bail!(
+                            "refusing to overwrite {} while migrating {}",
+                            destination.display(),
+                            child.path().display()
+                        );
+                    }
+                    fs::rename(child.path(), &destination).with_context(|| {
+                        format!("moving {} to {}", child.path().display(), destination.display())
+                    })?;
+                }
+                fs::remove_dir(&item.source)
+                    .with_context(|| format!("removing {}", item.source.display()))?;
+                if let Some(parent) = item.target.parent() {
+                    sync_dir(parent)?;
+                }
+                continue;
             }
             if let Some(parent) = item.target.parent() {
                 fs::create_dir_all(parent)
@@ -425,7 +813,7 @@ fn add_move(moves: &mut Vec<Move>, source: &Path, target: &Path, is_dir: bool) -
         if target_meta.file_type().is_symlink() {
             bail!("refusing to overwrite symlink {}", target.display());
         }
-        if !is_dir || !target_meta.is_dir() || !is_empty_dir(target)? {
+        if !is_dir || (!target_meta.is_dir() && !is_empty_dir(target)?) {
             bail!(
                 "refusing to overwrite existing data at {} while migrating {}",
                 target.display(),
@@ -1180,4 +1568,81 @@ mod tests {
         assert!(paths.db_file().exists());
         assert!(!old_db.exists());
     }
+    #[test]
+    fn unified_layout_is_copied_and_referenced_without_deleting_old_data() {
+        let (_dir, paths) = scratch();
+        let old_store = legacy(&paths, "/usr/portalis/packages/tool-1.0/usr/bin");
+        fs::create_dir_all(&old_store).unwrap();
+        fs::write(old_store.join("tool"), b"old binary\n").unwrap();
+        let old_etc = legacy(&paths, "/usr/portalis/etc");
+        fs::create_dir_all(old_etc.join("tool")).unwrap();
+        std::os::unix::fs::symlink("../packages/tool-1.0/etc", old_etc.join("tool/default"))
+            .unwrap();
+        let old_appconfig = legacy(&paths, "/usr/portalis/appconfig");
+        fs::create_dir_all(&old_appconfig).unwrap();
+        fs::write(old_appconfig.join("tool.json"), b"{}\n").unwrap();
+        let old_backup = legacy(&paths, "/var/portalis/backup/usr/bin");
+        fs::create_dir_all(&old_backup).unwrap();
+        fs::write(old_backup.join("tool"), b"backup\n").unwrap();
+        let old_db = legacy(&paths, "/var/portalis/db");
+        fs::create_dir_all(&old_db).unwrap();
+        let conn = rusqlite::Connection::open(old_db.join("db.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE packages (name TEXT, store_path TEXT);\n             CREATE TABLE files (path TEXT, link_target TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO packages VALUES ('tool', '/usr/portalis/packages/tool-1.0/usr/bin/tool')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files VALUES ('/usr/bin/tool', '/usr/portalis/packages/tool-1.0/usr/bin/tool')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let old_journals = legacy(&paths, "/var/portalis/journals");
+        fs::create_dir_all(&old_journals).unwrap();
+        fs::write(old_journals.join("activation-tool.jsonl"), b"journal\n").unwrap();
+
+        let report = migrate(&paths).expect("unified migration");
+        assert!(report.moved);
+        assert!(paths.store().join("tool-1.0/usr/bin/tool").is_file());
+        assert!(paths.store_etc().join("tool/default").is_symlink());
+        assert!(paths.appconfig().join("tool.json").is_file());
+        assert!(paths.archive_configs().join("usr/bin/tool").is_file());
+        assert!(paths.journals_dir().join("activation-tool.jsonl").is_file());
+        assert!(old_store.join("tool").is_file(), "old data was deleted");
+        assert!(!paths.state_dir().join(UNIFIED_MARKER).exists());
+        let conn = rusqlite::Connection::open(paths.db_file()).unwrap();
+        let store_path: String = conn
+            .query_row("SELECT store_path FROM packages WHERE name = 'tool'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(store_path, "/portalis/store/tool-1.0/usr/bin/tool");
+        let link_target: String = conn
+            .query_row("SELECT link_target FROM files WHERE path = '/usr/bin/tool'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(link_target, "/portalis/store/tool-1.0/usr/bin/tool");
+    }
+
+    #[test]
+    fn a_unified_marker_resumes_after_the_database_was_already_copied() {
+        let (_dir, paths) = scratch();
+        let old_store = legacy(&paths, "/usr/portalis/packages/tool-1.0/usr/bin");
+        fs::create_dir_all(&old_store).unwrap();
+        fs::write(old_store.join("tool"), b"old binary\n").unwrap();
+        fs::create_dir_all(paths.state_dir()).unwrap();
+        fs::write(paths.state_dir().join(UNIFIED_MARKER), b"in progress\n").unwrap();
+        fs::create_dir_all(paths.db_dir()).unwrap();
+        fs::write(paths.db_file(), b"").unwrap();
+
+        let report = migrate(&paths).expect("resumed unified migration");
+
+        assert!(report.moved);
+        assert!(paths.store().join("tool-1.0/usr/bin/tool").is_file());
+        assert!(!paths.state_dir().join(UNIFIED_MARKER).exists());
+        assert!(old_store.join("tool").is_file(), "old data was deleted");
+    }
+
 }

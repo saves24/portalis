@@ -50,6 +50,9 @@ mod generations;
 mod open;
 mod records;
 
+#[cfg(test)]
+pub(crate) use open::fail_next_commit;
+
 /// Whether an open database may be written to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {

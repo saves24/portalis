@@ -91,7 +91,7 @@ impl DpkgHost {
             if fields.len() != 5 || fields[2] != "install ok installed" {
                 continue;
             }
-            if wanted_architecture.is_some_and(|arch| arch != fields[1]) {
+            if wanted_architecture.is_some_and(|arch| arch != fields[1] && fields[1] != "all") {
                 continue;
             }
             if !fields[4].is_empty() {

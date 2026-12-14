@@ -1,12 +1,18 @@
-use super::targets::{allow_protected_for_prebuilt, is_protected_link_target};
+use super::targets::{
+    allow_protected_for_prebuilt, is_protected_link_target, prebuilt_forbidden_path,
+};
 use super::validate;
 use crate::build::BuildOutcome;
 use crate::recipe::{BuildManifest, ManifestFile, Recipe};
 use std::path::Path;
 
 fn recipe(extra: &str) -> Recipe {
+    recipe_named("p", extra)
+}
+
+fn recipe_named(name: &str, extra: &str) -> Recipe {
     let text = format!(
-        "package.name = p\npackage.version = 1\nsource.file = p.tar\nsource.sha256 = {}\nbuild.system = custom\ninstall.prefix = /usr\n{extra}",
+        "package.name = {name}\npackage.version = 1\nsource.file = p.tar\nsource.sha256 = {}\nbuild.system = custom\ninstall.prefix = /usr\n{extra}",
         "0".repeat(64)
     );
     Recipe::parse(&text).expect("recipe")
@@ -14,7 +20,7 @@ fn recipe(extra: &str) -> Recipe {
 
 fn outcome(file: ManifestFile) -> BuildOutcome {
     BuildOutcome {
-        store_path: "/usr/portalis/packages/p-1-deadbeef".into(),
+        store_path: "/portalis/store/p-1-deadbeef".into(),
         manifest: BuildManifest {
             patches: Vec::new(),
             name: "p".into(),
@@ -121,9 +127,9 @@ fn a_link_to_a_host_configuration_path_is_refused() {
 
 #[test]
 fn the_package_store_is_not_a_protected_link_target() {
-    let store = Path::new("/usr/portalis/packages/p-1-deadbeef");
+    let store = Path::new("/portalis/store/p-1-deadbeef");
     assert!(!is_protected_link_target(
-        "/usr/portalis/packages/p-1-deadbeef/usr/lib/p",
+        "/portalis/store/p-1-deadbeef/usr/lib/p",
         Some(store),
         Path::new("/"),
     ));
@@ -191,7 +197,7 @@ fn a_relative_link_into_a_shared_directory_is_refused() {
 #[test]
 fn a_link_to_another_store_is_refused() {
     let mut entry = file("/usr/bin/p");
-    entry.link = Some("/usr/portalis/packages/other-1.0/usr/lib/p".into());
+    entry.link = Some("/portalis/store/other-1.0/usr/lib/p".into());
     let error = validate(&recipe(""), &outcome(entry)).expect_err("other store accepted");
     assert!(format!("{error}").contains("store"), "{error:#}");
 }
@@ -199,7 +205,7 @@ fn a_link_to_another_store_is_refused() {
 #[test]
 fn a_link_inside_this_store_is_allowed() {
     let mut entry = file("/usr/bin/p");
-    entry.link = Some("/usr/portalis/packages/p-1-deadbeef/usr/lib/p".into());
+    entry.link = Some("/portalis/store/p-1-deadbeef/usr/lib/p".into());
     validate(&recipe(""), &outcome(entry)).expect("own store link");
 }
 
@@ -230,10 +236,144 @@ fn an_init_script_is_protected() {
 }
 
 #[test]
-fn a_prebuilt_package_may_install_chrome_cron() {
+fn a_prebuilt_standard_systemd_unit_is_allowed() {
     let _scope = allow_protected_for_prebuilt();
-    validate(&recipe(""), &outcome(file("/etc/cron.daily/google-chrome")))
-        .expect("prebuilt Chrome cron entry was refused");
+    for path in [
+        "/usr/lib/systemd/system/mihomo.service",
+        "/usr/lib/systemd/system/build.timer",
+        "/usr/lib/systemd/system/app.socket",
+        "/usr/lib/systemd/system/default.target",
+        "/lib/systemd/system/legacy.service",
+        "/usr/lib/systemd/system/unit@instance.service",
+    ] {
+        validate(&recipe(""), &outcome(file(path)))
+            .unwrap_or_else(|error| panic!("a standard unit was refused {path}: {error:#}"));
+    }
+}
+
+#[test]
+fn a_prebuilt_systemd_unit_directory_is_allowed() {
+    let _scope = allow_protected_for_prebuilt();
+    for path in [
+        "/usr/lib/systemd",
+        "/usr/lib/systemd/system",
+        "/lib/systemd/system",
+    ] {
+        assert!(
+            !prebuilt_forbidden_path(path, Some("p")),
+            "the unit directory {path} was refused"
+        );
+    }
+}
+
+#[test]
+fn a_prebuilt_systemd_drop_in_is_still_refused() {
+    let _scope = allow_protected_for_prebuilt();
+    for path in [
+        "/usr/lib/systemd/system/mihomo.service.d/override.conf",
+        "/usr/lib/systemd/system/mihomo.service.wants/other.service",
+        "/usr/lib/systemd/network/99-default.link",
+        "/etc/systemd/system/mihomo.service",
+    ] {
+        assert!(
+            prebuilt_forbidden_path(path, Some("p")),
+            "a non-package systemd path was allowed: {path}"
+        );
+    }
+}
+
+#[test]
+fn a_prebuilt_systemd_unit_link_target_is_still_protected() {
+    let _scope = allow_protected_for_prebuilt();
+    let mut entry = file("/usr/share/p/route.service");
+    entry.link = Some("/usr/lib/systemd/system/mihomo.service".into());
+    let error = validate(&recipe(""), &outcome(entry)).expect_err("unit link accepted");
+    assert!(
+        format!("{error}").contains("protected host path")
+            || format!("{error}").contains("host-sensitive"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_prebuilt_systemd_path_cannot_use_a_variant_separator() {
+    let _scope = allow_protected_for_prebuilt();
+    for path in [
+        "/usr/lib//systemd/system/evil.service",
+        "/usr/lib/systemd/system/evil.service/",
+        "/usr/lib/./systemd/system/evil.service",
+    ] {
+        assert!(
+            prebuilt_forbidden_path(path, Some("p")),
+            "a unit path variant was allowed: {path}"
+        );
+    }
+}
+
+#[test]
+fn a_prebuilt_systemd_path_cannot_climb_out_of_the_unit_directory() {
+    let _scope = allow_protected_for_prebuilt();
+    for path in [
+        "/usr/lib/systemd/system/../system/evil.service",
+        "/usr/lib/systemd/system/unit.service/../../evil.service",
+    ] {
+        let error = validate(&recipe(""), &outcome(file(path)))
+            .expect_err("a climbing unit path was accepted");
+        assert!(
+            format!("{error}").contains("invalid component"),
+            "{path}: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn a_prebuilt_systemd_unit_link_is_still_refused() {
+    let _scope = allow_protected_for_prebuilt();
+    let mut entry = file("/usr/lib/systemd/system/route.service");
+    entry.link = Some("/usr/lib/systemd/system/target.service".into());
+    let error = validate(&recipe(""), &outcome(entry)).expect_err("unit link accepted");
+    assert!(
+        format!("{error}").contains("protected host path")
+            || format!("{error}").contains("host-sensitive")
+            || format!("{error}").contains("reserved"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_prebuilt_chrome_package_may_install_its_cron_entry() {
+    let _scope = allow_protected_for_prebuilt();
+    for (package, path) in [
+        ("google-chrome", "/etc/cron.daily/google-chrome"),
+        (
+            "google-chrome-stable",
+            "/etc/cron.daily/google-chrome-stable",
+        ),
+    ] {
+        validate(&recipe_named(package, ""), &outcome(file(path)))
+            .unwrap_or_else(|error| panic!("{package} was refused {path}: {error:#}"));
+    }
+}
+
+#[test]
+fn another_prebuilt_package_may_not_use_the_chrome_cron_exception() {
+    let _scope = allow_protected_for_prebuilt();
+    let error = validate(
+        &recipe_named("not-chrome", ""),
+        &outcome(file("/etc/cron.daily/google-chrome")),
+    )
+    .expect_err("a non-Chrome package reached the Chrome cron exception");
+    assert!(format!("{error}").contains("reserved"), "{error:#}");
+}
+
+#[test]
+fn a_non_chrome_link_may_not_target_the_chrome_cron_entry() {
+    let _scope = allow_protected_for_prebuilt();
+    let mut entry = file("/usr/share/p/chrome-link");
+    entry.link = Some("/etc/cron.daily/google-chrome".into());
+    let error = validate(&recipe_named("not-chrome", ""), &outcome(entry))
+        .expect_err("a non-Chrome package linked to the Chrome cron entry");
+    assert!(format!("{error}").contains("reserved"), "{error:#}");
 }
 
 #[test]
@@ -312,6 +452,13 @@ fn an_apt_drop_in_is_refused() {
 fn a_root_crontab_is_refused() {
     let error = validate(&recipe(""), &outcome(file("/var/spool/cron/crontabs/root")))
         .expect_err("root crontab accepted");
+    assert!(format!("{error}").contains("host-sensitive"));
+}
+
+#[test]
+fn a_boot_file_is_refused() {
+    let error = validate(&recipe(""), &outcome(file("/boot/vmlinuz")))
+        .expect_err("a boot file was accepted");
     assert!(format!("{error}").contains("host-sensitive"));
 }
 

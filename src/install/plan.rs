@@ -72,12 +72,29 @@ fn stage_manifest(
     recipe: &Recipe,
     outcome: &crate::build::BuildOutcome,
     db: &Db,
+    store_only: bool,
 ) -> Result<(usize, usize)> {
     let mut links = 0usize;
     let mut configs = 0usize;
     for file in &outcome.manifest.files {
+        if let Some((owner, _)) = db.pending_owner(&file.path)? {
+            if owner != recipe.package.name {
+                bail!(
+                    "{} is already staged by {owner}; activate or remove that package first",
+                    file.path
+                );
+            }
+        }
         let target = store_path_for(&outcome.store_path, &file.path);
-        if is_preserved(&recipe.files.preserve, &file.path) {
+        if store_only {
+            db.stage_file(
+                &recipe.package.name,
+                file,
+                &target.to_string_lossy(),
+                super::KIND_STORE,
+            )?;
+            links += 1;
+        } else if is_preserved(&recipe.files.preserve, &file.path) {
             db.stage_file(
                 &recipe.package.name,
                 file,
@@ -129,7 +146,8 @@ pub fn install(
             opts.force,
         )?;
         db.clear_pending(&recipe.package.name)?;
-        stage_manifest(recipe, outcome, db)
+        let store_only = crate::stage::store::store_only(&outcome.store_path);
+        stage_manifest(recipe, outcome, db, store_only)
     })();
     let (links, configs) = match staged {
         Ok(staged) => staged,
@@ -141,13 +159,23 @@ pub fn install(
     };
     db.commit()?;
     prune_generations(db, paths);
-    say!(
-        "staged   {} {} ({} links, {} configs)",
-        recipe.package.name,
-        recipe.package.version,
-        links,
-        configs
-    );
+    let store_only = crate::stage::store::store_only(&outcome.store_path);
+    if store_only {
+        say!(
+            "staged   {} {} ({} file(s) in the store)",
+            recipe.package.name,
+            recipe.package.version,
+            links
+        );
+    } else {
+        say!(
+            "staged   {} {} ({} links, {} configs)",
+            recipe.package.name,
+            recipe.package.version,
+            links,
+            configs
+        );
+    }
     say!("store    {}", outcome.store_path.display());
     report_dependency_health(
         &outcome.store_path,

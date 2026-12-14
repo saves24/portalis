@@ -83,7 +83,7 @@ mod tests {
 
     fn parse(text: &str) -> Result<LocalFlags> {
         parse_local_bytes(
-            Path::new("/usr/portalis/appconfig/x/build.conf"),
+            Path::new("/portalis/db/appconfig/x/build.conf"),
             text.as_bytes(),
         )
     }

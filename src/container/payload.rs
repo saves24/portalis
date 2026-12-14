@@ -82,6 +82,7 @@ pub(crate) fn add_payload_root(
         plan.insert_entry(PlanEntry {
             source,
             target,
+            host_path: None,
             mode,
             kind,
             origin: PlanEntryOrigin::Package,

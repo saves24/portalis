@@ -6,7 +6,7 @@ use anyhow::{bail, Result};
 use std::path::Path;
 
 use super::paths::validate_tree_links;
-use super::STORE_MARKER;
+use super::{STORE_MARKER, STORE_ONLY_MARKER};
 
 /// The text a store marker carries.
 pub(crate) fn marker_text(recipe_sha: &str, content: &str, tree: &str) -> String {
@@ -86,6 +86,17 @@ pub(crate) fn collect_files(root: &Path) -> Result<Vec<ManifestFile>> {
             if !ours {
                 bail!(
                     "a package may not ship {STORE_MARKER}: the name is reserved for the store marker"
+                );
+            }
+            continue;
+        }
+        if base == STORE_ONLY_MARKER {
+            let ours = std::fs::symlink_metadata(entry.path())
+                .map(|meta| meta.file_type().is_file() && meta.len() <= 1024)
+                .unwrap_or(false);
+            if !ours {
+                bail!(
+                    "a package may not ship {STORE_ONLY_MARKER}: the name is reserved for the store marker"
                 );
             }
             continue;

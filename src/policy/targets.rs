@@ -5,6 +5,7 @@ use anyhow::{bail, Result};
 use std::path::Path;
 
 const SENSITIVE_TARGETS: &[&str] = &[
+    "/boot",
     "/dev",
     "/etc/fstab",
     "/etc/gshadow",
@@ -46,6 +47,21 @@ const LINK_PROTECTED_TARGETS: &[&str] = &[
     "/usr/lib/portalis",
     "/usr/lib/systemd",
     "/lib/systemd",
+];
+
+const SYSTEMD_UNIT_DIRS: &[&str] = &["usr/lib/systemd", "lib/systemd"];
+const SYSTEMD_UNIT_SUFFIXES: &[&str] = &[
+    "service",
+    "socket",
+    "device",
+    "mount",
+    "automount",
+    "swap",
+    "target",
+    "path",
+    "timer",
+    "slice",
+    "scope",
 ];
 
 const RESERVED_TARGETS: &[&str] = &[
@@ -156,7 +172,6 @@ const PROTECTED_TARGETS: &[&str] = &[
     "/var/db/portalis",
     "/var/log/portalis",
     crate::paths::VAR_ROOT,
-    "/usr/portalis",
     "/usr/lib/portalis",
     "/usr/lib/systemd",
     "/lib/systemd",
@@ -227,6 +242,64 @@ pub(super) fn is_reserved_helper(path: &str) -> bool {
     HELPER_DIRS.contains(&parent) && HELPER_NAMES.contains(&name)
 }
 
+fn systemd_unit_name(path: &str) -> Option<String> {
+    let normalized = normalize(path);
+    for base in SYSTEMD_UNIT_DIRS {
+        let Some(rest) = normalized
+            .strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.strip_prefix("system/"))
+        else {
+            continue;
+        };
+        if rest.is_empty() || rest.contains('/') {
+            continue;
+        }
+        if SYSTEMD_UNIT_SUFFIXES
+            .iter()
+            .any(|suffix| rest.ends_with(&format!(".{suffix}")))
+        {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+/// True for a standard systemd unit file directly below a package-owned
+/// system unit directory. Drop-ins, generator directories and `/etc` units
+/// stay outside this exception.
+pub(crate) fn is_systemd_unit_file(path: &str) -> bool {
+    systemd_unit_name(path).is_some()
+}
+
+/// The unit name a standard package-owned systemd unit path carries.
+pub(crate) fn installed_systemd_unit_name(path: &str) -> Option<String> {
+    systemd_unit_name(path)
+}
+
+/// Directories a prebuilt package needs before it can place a standard unit.
+fn is_systemd_unit_directory(path: &str) -> bool {
+    let normalized = normalize(path);
+    SYSTEMD_UNIT_DIRS.iter().any(|base| {
+        normalized == *base
+            || normalized
+                .strip_prefix(base)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|rest| rest == "system")
+    })
+}
+
+fn is_systemd_package_path(path: &str) -> bool {
+    let normalized = normalize(path);
+    // Never let a `..`, `.`, double separator, or trailing separator be
+    // normalized into the unit exception; the raw manifest path must already
+    // name the package-owned directory or unit exactly.
+    if normalized != path.trim_start_matches('/') {
+        return false;
+    }
+    is_systemd_unit_directory(&normalized) || is_systemd_unit_file(&normalized)
+}
+
 /// True when the operator accepts protected host paths for this command.
 pub(crate) fn allow_protected_paths() -> bool {
     crate::util::root_env_flag("PORTALIS_ALLOW_PROTECTED_PATHS")
@@ -241,16 +314,23 @@ pub(crate) fn allow_protected_for_prebuilt_active() -> bool {
 /// Paths a prebuilt import may not own even when ordinary protected paths are
 /// open for package files.  Manager state and the loader, shell, service and
 /// privilege-management paths stay closed.
-pub(crate) fn prebuilt_forbidden_path(path: &str) -> bool {
+pub(crate) fn prebuilt_forbidden_path(path: &str, package: Option<&str>) -> bool {
     let normalized = normalize(path);
     if is_reserved_helper(path) {
         return true;
     }
-    if normalized == "etc/cron.daily" {
+    if is_systemd_package_path(path) {
+        return false;
+    }
+    let chrome = matches!(
+        package,
+        Some("google-chrome") | Some("google-chrome-stable")
+    );
+    if chrome && normalized == "etc/cron.daily" {
         return false;
     }
     if let Some(name) = normalized.strip_prefix("etc/cron.daily/") {
-        if name == "google-chrome" || name == "google-chrome-stable" {
+        if chrome && (name == "google-chrome" || name == "google-chrome-stable") {
             return false;
         }
     }
@@ -321,7 +401,7 @@ pub(crate) fn is_protected_link_target(
 }
 
 /// Rejects manifest paths that land on host-sensitive locations.
-pub(super) fn validate_sensitive_path(path: &str) -> Result<()> {
+pub(super) fn validate_sensitive_path(path: &str, package: Option<&str>) -> Result<()> {
     let normalized = normalize(path);
     if is_reserved_helper(path) {
         bail!("manifest path is a reserved host helper: {path}");
@@ -335,7 +415,7 @@ pub(super) fn validate_sensitive_path(path: &str) -> Result<()> {
     if !allow_protected_paths() && is_protected_path(path) {
         bail!("manifest path points at a host-sensitive path: {path}");
     }
-    if allow_protected_for_prebuilt_active() && prebuilt_forbidden_path(path) {
+    if allow_protected_for_prebuilt_active() && prebuilt_forbidden_path(path, package) {
         bail!("prebuilt package path is reserved for the host or manager: {path}");
     }
     Ok(())

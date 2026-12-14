@@ -254,6 +254,14 @@ fn validate_prefix(recipe: &Recipe) -> Result<()> {
     if !recipe.install.prefix.starts_with('/') || has_parent_component(&recipe.install.prefix) {
         bail!("install.prefix must be an absolute path without '..'");
     }
+    if recipe
+        .install
+        .prefix
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        bail!("install.prefix may not contain whitespace or control characters");
+    }
     for prefix in &recipe.install.deps_ignore {
         if prefix.is_empty() || prefix.starts_with('/') || has_parent_component(prefix) {
             bail!("install.deps_ignore entries must be relative paths without '..'");
@@ -327,7 +335,7 @@ fn validate_paths(recipe: &Recipe) -> Result<()> {
         Some(other) => bail!("unknown build.isolation '{other}'"),
     }
     // Paths a read mount may not name.
-    const SECRETS: [&str; 11] = [
+    const SECRETS: [&str; 12] = [
         "etc",
         "root",
         "home",
@@ -336,6 +344,7 @@ fn validate_paths(recipe: &Recipe) -> Result<()> {
         "dev",
         "run",
         "var",
+        "portalis",
         "usr/portalis",
         "boot",
         "tmp",

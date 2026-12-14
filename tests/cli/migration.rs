@@ -16,7 +16,7 @@ fn a_read_only_command_refuses_to_migrate_a_split_root() {
     );
     sb.ok(&["install", archive.to_str().expect("archive path")]);
 
-    let new_root = sb.root.join("var/portalis");
+    let new_root = sb.root.join("portalis");
     let old_state = sb.root.join("var/lib/portalis");
     let old_db = sb.root.join("var/db/portalis");
     let old_logs = sb.root.join("var/log/portalis/builds");
@@ -24,17 +24,14 @@ fn a_read_only_command_refuses_to_migrate_a_split_root() {
     fs::create_dir_all(sb.root.join("var/lib")).expect("legacy state parent");
     fs::create_dir_all(sb.root.join("var/log/portalis")).expect("legacy log parent");
     fs::rename(new_root.join("db"), &old_db).expect("move database");
-    fs::rename(new_root.join("state"), &old_state).expect("move state");
-    for directory in ["backup", "containers", "host-deps"] {
-        fs::rename(new_root.join(directory), old_state.join(directory)).expect("move state child");
-    }
-    for entry in fs::read_dir(new_root.join("journals")).expect("journals") {
-        let entry = entry.expect("journal entry");
-        fs::rename(entry.path(), old_state.join(entry.file_name())).expect("move journal");
-    }
-    fs::remove_dir(new_root.join("journals")).expect("remove empty journals directory");
-    fs::rename(new_root.join("builds"), &old_logs).expect("move build logs");
-    fs::remove_dir_all(&new_root).expect("remove new root");
+    fs::rename(old_db.join("state"), &old_state).expect("move state");
+    fs::rename(old_db.join("builds"), &old_logs).expect("move build logs");
+    fs::rename(new_root.join("archive/configs"), old_state.join("backup"))
+        .expect("move config backups");
+    fs::rename(new_root.join("containers"), old_state.join("containers"))
+        .expect("move containers");
+    fs::rename(old_db.join("host-deps"), old_state.join("host-deps"))
+        .expect("move host dependencies");
 
     let out = sb.run(&["ls"]);
     assert!(
@@ -53,7 +50,7 @@ fn a_read_only_command_refuses_to_migrate_a_split_root() {
         "a read-only command moved legacy data"
     );
     assert!(
-        !new_root.exists(),
-        "a read-only command recreated the new layout"
+        !new_root.join("db").exists(),
+        "a read-only command recreated the new database layout"
     );
 }

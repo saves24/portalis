@@ -28,6 +28,9 @@ pub(crate) fn repair_links(db: &Db, paths: &Paths) -> Result<()> {
     let mut fixed = 0usize;
     let mut missing = 0usize;
     for pkg in db.packages()? {
+        if crate::stage::store::store_only(Path::new(&pkg.store_path)) {
+            continue;
+        }
         let recipe_path = paths.recipes().join(format!("{}.port", pkg.name));
         let preserve = if recipe_path.is_file() {
             match crate::recipe::Recipe::load(&recipe_path) {
@@ -82,6 +85,7 @@ pub(crate) fn repair_links(db: &Db, paths: &Paths) -> Result<()> {
                             &path,
                             &desired,
                             Some(Path::new(&pkg.store_path)),
+                            Some(&pkg.name),
                         )?;
                         safe_symlink(&target_root, &path, &desired)?;
                         rewrote = true;
@@ -95,6 +99,7 @@ pub(crate) fn repair_links(db: &Db, paths: &Paths) -> Result<()> {
                             &path,
                             &link_target,
                             Some(Path::new(&pkg.store_path)),
+                            Some(&pkg.name),
                         )?;
                         safe_symlink(&target_root, &path, &link_target)?;
                         rewrote = true;

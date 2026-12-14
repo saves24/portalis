@@ -10,8 +10,11 @@ fn prepared_journal(paths: &Paths, committed: bool) -> (PathBuf, String) {
         id: id.clone(),
         name: "app".into(),
         qualified: Some(b"old qualified".to_vec()),
+        bare_path: Some("/usr/bin/app".into()),
         removes_bare: true,
         bare: Some(b"old bare".to_vec()),
+        runtime_views: Vec::new(),
+        launchers: Vec::new(),
     };
     write_journal(
         &transaction,
@@ -31,10 +34,13 @@ fn published_entry(paths: &Paths, id: &str, version: &str) -> ContainerEntry {
     ContainerEntry {
         id: id.into(),
         path,
+        archived: false,
         manifest: layout::Manifest {
             id: id.into(),
             archive_sha256: "0".repeat(64),
             entry: None,
+            commands: Vec::new(),
+            host_entry: None,
             plan: ContainerPlan {
                 metadata: PackageMetadata {
                     name: "app".into(),
@@ -46,6 +52,9 @@ fn published_entry(paths: &Paths, id: &str, version: &str) -> ContainerEntry {
                 missing: Vec::new(),
             },
             permissions: super::super::permission_data::PermissionSet::default(),
+            active: false,
+            host_integration: Vec::new(),
+            runtime_capability: None,
         },
     }
 }
@@ -93,7 +102,7 @@ fn recovers_an_interrupted_removal_by_restoring_directories_and_launchers() {
         b"old qualified"
     );
     assert_eq!(
-        fs::read(layout::bare_launcher(&paths, "app")).unwrap(),
+        fs::read(paths.under_path(Path::new("/usr/bin/app"))).unwrap(),
         b"old bare"
     );
 }
@@ -180,4 +189,14 @@ fn recovery_removes_crash_temporaries_and_keeps_finished_entries() {
         "an unrelated launcher file was removed"
     );
     assert!(layout::read_manifest(&paths, &id).is_ok());
+}
+
+#[test]
+fn host_symlink_is_not_a_portalis_launcher() {
+    let work = tempfile::tempdir().unwrap();
+    let paths = Paths::at(work.path());
+    let link = paths.under_path(Path::new("/usr/bin/foo"));
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/bin/true", &link).unwrap();
+    assert!(read_bare_launcher(&link).unwrap().is_none());
 }

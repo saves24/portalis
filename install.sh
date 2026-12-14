@@ -6,8 +6,9 @@ umask 022
 #
 #   sh install.sh                 install the latest release for this machine
 #   sh install.sh 1.2.3         install that release
-#   PORTALIS_ALLOW_UNVERIFIED_BINARY=1 sh install.sh ./portalis
-#                               install a local binary without a release signature
+#   PORTALIS_ALLOW_UNVERIFIED_BINARY=1 \
+#   PORTALIS_PORTALISD=./portalisd PORTALIS_PWRAP=./pwrap \
+#   sh install.sh ./portalis       install local binaries without a release signature
 #
 # REPO and PREFIX can be overridden from the environment.
 
@@ -42,9 +43,9 @@ safe_parent() {
 version_text() {
     candidate=$1
     if command -v setpriv >/dev/null 2>&1; then
-        setpriv --reuid=65534 --regid=65534 --clear-groups -- "$candidate" --version 2>/dev/null
+        setpriv --reuid=65534 --regid=65534 --clear-groups -- "$candidate" --version-probe 2>/dev/null
     elif command -v runuser >/dev/null 2>&1; then
-        runuser -u nobody -- "$candidate" --version 2>/dev/null
+        runuser -u nobody -- "$candidate" --version-probe 2>/dev/null
     else
         return 1
     fi
@@ -78,13 +79,13 @@ version_runs() {
             continue
         fi
         if [ "$runner" = setpriv ]; then
-            if setpriv --reuid=65534 --regid=65534 --clear-groups -- "$staged/portalis" --version >/dev/null 2>&1; then
+            if setpriv --reuid=65534 --regid=65534 --clear-groups -- "$staged/portalis" --version-probe >/dev/null 2>&1; then
                 status=0
             else
                 status=$?
             fi
         else
-            if runuser -u nobody -- "$staged/portalis" --version >/dev/null 2>&1; then
+            if runuser -u nobody -- "$staged/portalis" --version-probe >/dev/null 2>&1; then
                 status=0
             else
                 status=$?
@@ -173,6 +174,8 @@ trap cleanup EXIT INT TERM
 
 # Select the release binary and verify its version.
 binary=
+portalisd=
+pwrap=
 version=
 if [ -n "$argument" ] && [ -f "$argument" ]; then
     [ -x "$argument" ] || die "$argument is not executable"
@@ -181,6 +184,12 @@ if [ -n "$argument" ] && [ -f "$argument" ]; then
         || die "refusing a local binary without verification; set PORTALIS_ALLOW_UNVERIFIED_BINARY=1 to accept it"
     say "warning: installing a local binary without a release signature"
     binary=$argument
+    portalisd=${PORTALIS_PORTALISD:-}
+    [ -n "$portalisd" ] && [ -f "$portalisd" ] && [ ! -L "$portalisd" ] \
+        || die "a local install also needs PORTALIS_PORTALISD=/path/to/portalisd"
+    pwrap=${PORTALIS_PWRAP:-}
+    [ -n "$pwrap" ] && [ -f "$pwrap" ] && [ ! -L "$pwrap" ] \
+        || die "a local install also needs PORTALIS_PWRAP=/path/to/pwrap"
 elif [ -n "$argument" ] && [ "$argument" != "latest" ]; then
     case $argument in
         */*|.*) die "$argument does not exist" ;;
@@ -263,26 +272,47 @@ if [ -z "$binary" ]; then
     [ -f "$binary" ] && [ ! -L "$binary" ] \
         || die "the archive does not contain a portalis binary"
     [ -x "$binary" ] || die "the archived portalis is not executable"
+    portalisd="$tmpdir/portalisd"
+    [ -f "$portalisd" ] && [ ! -L "$portalisd" ] \
+        || die "the archive does not contain a portalisd binary"
+    [ -x "$portalisd" ] || die "the archived portalisd is not executable"
+    pwrap="$tmpdir/pwrap"
+    [ -f "$pwrap" ] && [ ! -L "$pwrap" ] \
+        || die "the archive does not contain a pwrap binary"
+    [ -x "$pwrap" ] || die "the archived pwrap is not executable"
 fi
 
-# Create the installation layout. Every persistent Portalis path lives below
-# /var/portalis; the old split paths are only read by the binary during migration.
+# Create only the program and configuration layout. Persistent data below
+# /portalis is created by the binary on the first write command, after it has
+# validated the layout and while it can set the required ownership and modes.
 install -d "$LIBDIR" "$BINDIR" "$UNITDIR" \
-    /etc/portalis/packages /etc/portalis/trusted-keys \
-    /var/portalis /var/portalis/db /var/portalis/state /var/portalis/backup \
-    /var/portalis/containers /var/portalis/host-deps /var/portalis/journals \
-    /var/portalis/builds \
-    /usr/portalis/packages /usr/portalis/appconfig /usr/portalis/etc
-
-# Recipes and sensitive state are closed; containers and the host-dependency
-# CAS are traversable by the generated launchers.
-chmod 750 /etc/portalis /var/portalis/journals /var/portalis/builds
-chmod 751 /var/portalis /var/portalis/state /var/portalis/db
-chmod 700 /var/portalis/backup
-chmod 755 /var/portalis/containers /var/portalis/host-deps
+    /etc/portalis/packages /etc/portalis/trusted-keys
+chmod 750 /etc/portalis
 
 if [ -d /var/lib/portalis ] || [ -d /var/db/portalis ] || [ -d /var/log/portalis ]; then
-    say "note: existing Portalis data will be migrated to /var/portalis on the first command"
+    say "note: existing legacy Portalis data will be migrated to /portalis on the first write command"
+fi
+
+# Install portalisd beside the CLI. It lives outside /portalis so it can repair
+# a deleted data root and cannot be removed with the data directory.
+install -m700 "$portalisd" "$LIBDIR/.portalisd.new" \
+    || die "cannot stage portalisd"
+if ! mv -f "$LIBDIR/.portalisd.new" "$LIBDIR/portalisd"; then
+    rm -f "$LIBDIR/.portalisd.new"
+    die "cannot install portalisd"
+fi
+
+# pwrap is a distribution copy outside /portalis. portalisd copies and verifies
+# it into /portalis/runtime so a damaged data root can be repaired.
+install -m711 "$pwrap" "$LIBDIR/.pwrap.new" \
+    || die "cannot stage pwrap"
+if ! version_runs "$LIBDIR/.pwrap.new"; then
+    rm -f "$LIBDIR/.pwrap.new"
+    die "the new pwrap does not run on this machine"
+fi
+if ! mv -f "$LIBDIR/.pwrap.new" "$LIBDIR/pwrap"; then
+    rm -f "$LIBDIR/.pwrap.new"
+    die "cannot install pwrap"
 fi
 
 # Install beside the target, verify the candidate, then replace the old binary.
@@ -331,12 +361,16 @@ if ! version_runs "$LIBDIR/portalis"; then
 fi
 rm -f "$old"
 
+# Portalisd owns data-root initialization. The release installer will start it
+# here; the CLI must not create data
+# directories and this script must not fall back to doing so.
+
 cat > "$UNITDIR/$UNIT" <<EOF
 [Unit]
 Description=Portalis package activation
 DefaultDependencies=no
 After=local-fs.target
-RequiresMountsFor=/etc/portalis /var/portalis /usr/portalis "$LIBDIR"
+RequiresMountsFor=/etc/portalis /portalis "$LIBDIR"
 Before=shutdown.target reboot.target halt.target kexec.target
 
 [Service]
@@ -353,9 +387,56 @@ RemainAfterExit=yes
 WantedBy=shutdown.target
 EOF
 
-# Enable the unit only for the system unit directory.
+# Install the resident manager. It owns data-root initialization; the CLI and
+# this script must not create /portalis themselves.
+cat > "$UNITDIR/portalisd.service" <<EOF
+[Unit]
+Description=Portalis management daemon
+After=local-fs.target
+RequiresMountsFor=/etc/portalis
+
+[Service]
+Type=simple
+ExecStart="$LIBDIR/portalisd"
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+RuntimeDirectory=portalis
+RuntimeDirectoryMode=0750
+ReadWritePaths=-/portalis -/etc/portalis /run/portalis
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+if ! command -v systemctl >/dev/null 2>&1; then
+    die "portalisd requires systemd to start and supervise the resident manager"
+fi
+systemctl daemon-reload \
+    || die "cannot reload systemd after installing portalisd.service"
+systemctl enable --now portalisd.service \
+    || die "cannot start portalisd.service"
+systemctl restart portalisd.service \
+    || die "cannot restart portalisd.service with the installed binary"
+
+# Wait for the initializer before showing the version. The version command is
+# intentionally read-only and does not create the data root itself.
+attempt=0
+while [ ! -f /portalis/.initialized ]; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 30 ] || die "portalisd did not initialize /portalis"
+    sleep 1
+done
+"$LIBDIR/portalis" --version \
+    || die "cannot print the installed Portalis version"
+
+# pwrap is the normal runtime. The system bwrap path is only a fallback and is
+# never installed automatically.
 if ! command -v bwrap >/dev/null 2>&1; then
-    echo "note: bubblewrap is not installed; container entries require bubblewrap" >&2
+    echo "note: bubblewrap is not installed; pwrap is the normal container runtime" >&2
 fi
 
 if command -v systemctl >/dev/null 2>&1; then

@@ -54,6 +54,8 @@ pub(crate) struct PlanEntry {
     #[serde(skip)]
     pub(crate) source: PathBuf,
     pub(crate) target: String,
+    #[serde(default)]
+    pub(crate) host_path: Option<String>,
     pub(crate) mode: u32,
     pub(crate) kind: PlanEntryKind,
     pub(crate) origin: PlanEntryOrigin,
@@ -80,6 +82,26 @@ pub(crate) fn is_runtime_path(path: &Path) -> bool {
     )
 }
 
+fn is_command_directory(target: &str) -> bool {
+    ["/usr/bin/", "/usr/local/bin/", "/usr/sbin/", "/usr/local/sbin/", "/bin/", "/sbin/"]
+        .iter()
+        .any(|prefix| target.starts_with(prefix))
+}
+
+fn map_link_target(original: &str, link: &str) -> Option<String> {
+    let resolved = if link.starts_with('/') {
+        PathBuf::from(link)
+    } else {
+        Path::new(original).parent()?.join(link)
+    };
+    let text = resolved.to_string_lossy();
+    if !is_command_directory(&text) {
+        return None;
+    }
+    let name = Path::new(&*text).file_name()?.to_str()?;
+    Some(format!("/usr/bin/{name}"))
+}
+
 fn optional_targets(entries: &[String]) -> Result<BTreeSet<String>> {
     let mut targets = BTreeSet::new();
     for entry in entries {
@@ -97,6 +119,61 @@ fn optional_targets(entries: &[String]) -> Result<BTreeSet<String>> {
 impl ContainerPlan {
     pub(crate) fn is_complete(&self) -> bool {
         self.missing.is_empty()
+    }
+
+    /// Moves package-owned command files into `/usr/bin`, preserving the
+    /// original host path on the entry. Dependencies keep their paths.
+    pub(crate) fn unify_commands(&mut self) -> Result<Option<(String, String)>> {
+        let mut primary: Option<(String, String)> = None;
+        let mut commands = Vec::new();
+        for entry in &mut self.entries {
+            if entry.origin != PlanEntryOrigin::Package
+                || entry.mode & 0o111 == 0
+                || !matches!(
+                    entry.kind,
+                    PlanEntryKind::File { .. } | PlanEntryKind::Symlink { .. }
+                )
+            {
+                continue;
+            }
+            let original = entry.target.clone();
+            if !is_command_directory(&original) {
+                continue;
+            }
+            let Some(name) = std::path::Path::new(&original)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let target = format!("/usr/bin/{name}");
+            entry.host_path = Some(original.clone());
+            if let PlanEntryKind::Symlink { target: link } = &mut entry.kind {
+                if let Some(mapped) = map_link_target(&original, link) {
+                    *link = mapped;
+                }
+            }
+            entry.target = target.clone();
+            commands.push((original, target, name));
+        }
+        for (original, target, name) in commands {
+            let existing = self.entries.iter().find(|entry| entry.target == target);
+            if existing.is_some_and(|entry| entry.host_path.as_deref() != Some(original.as_str())) {
+                anyhow::bail!("two command files would both become {target}");
+            }
+            if primary.is_none() && name == self.metadata.name {
+                primary = Some((original, target));
+            }
+        }
+        if primary.is_none() {
+            primary = self
+                .entries
+                .iter()
+                .find(|entry| entry.host_path.is_some())
+                .map(|entry| (entry.host_path.clone().unwrap_or_default(), entry.target.clone()));
+        }
+        Ok(primary)
     }
 
     pub(crate) fn retain_elf_closure(
@@ -237,7 +314,9 @@ pub(crate) fn build_plan(
     let mut by_target: BTreeMap<String, PlanEntry> = BTreeMap::new();
     for package in &resolution.packages {
         for source in &package.files {
-            let entry = plan_entry(source, cas)?;
+            let Some(entry) = plan_entry(source, cas)? else {
+                continue;
+            };
             if let Some(existing) = by_target.get(&entry.target) {
                 if existing != &entry {
                     anyhow::bail!(
@@ -251,7 +330,9 @@ pub(crate) fn build_plan(
         }
     }
     for source in host.libraries()? {
-        let entry = plan_entry(&source, cas)?;
+        let Some(entry) = plan_entry(&source, cas)? else {
+            continue;
+        };
         if let Some(existing) = by_target.get(&entry.target) {
             if existing != &entry {
                 anyhow::bail!(
@@ -271,9 +352,23 @@ pub(crate) fn build_plan(
     })
 }
 
-fn plan_entry(source: &Path, cas: &CasStore) -> Result<PlanEntry> {
-    let metadata = fs::symlink_metadata(source)
-        .map_err(|error| anyhow::anyhow!("reading {}: {error}", source.display()))?;
+fn plan_entry(source: &Path, cas: &CasStore) -> Result<Option<PlanEntry>> {
+    let metadata = match fs::symlink_metadata(source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            crate::util::warn(format_args!(
+                "host file {} is listed by the package database but is missing; skipping it",
+                source.display()
+            ));
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(anyhow::anyhow!(
+                "reading {}: {error}",
+                source.display()
+            ))
+        }
+    };
     let target = source.to_string_lossy().to_string();
     let mode = metadata.permissions().mode();
     let kind = if metadata.is_dir() {
@@ -291,13 +386,14 @@ fn plan_entry(source: &Path, cas: &CasStore) -> Result<PlanEntry> {
     } else {
         anyhow::bail!("unsupported host file type: {}", source.display());
     };
-    Ok(PlanEntry {
+    Ok(Some(PlanEntry {
         source: source.to_path_buf(),
         target,
+        host_path: None,
         mode,
         kind,
         origin: PlanEntryOrigin::Host,
-    })
+    }))
 }
 
 pub(crate) fn resolve(root: &PackageMetadata, host: &dyn HostIndex) -> Result<Resolution> {
@@ -520,6 +616,7 @@ mod tests {
         let mut entries = vec![PlanEntry {
             source: exe.clone(),
             target: exe.to_string_lossy().to_string(),
+            host_path: None,
             mode: 0,
             kind: PlanEntryKind::File {
                 sha256: "root".into(),
@@ -531,6 +628,7 @@ mod tests {
             entries.push(PlanEntry {
                 source: PathBuf::from("/nonexistent"),
                 target: format!("/usr/lib/{name}"),
+                host_path: None,
                 mode: 0,
                 kind: PlanEntryKind::File {
                     sha256: "provider".into(),
@@ -546,6 +644,7 @@ mod tests {
             entries.push(PlanEntry {
                 source: PathBuf::from("/nonexistent"),
                 target: format!("/lib/{name}"),
+                host_path: None,
                 mode: 0,
                 kind: PlanEntryKind::File {
                     sha256: "interpreter".into(),
@@ -597,6 +696,7 @@ mod tests {
             entries: vec![PlanEntry {
                 source: exe.clone(),
                 target: exe.to_string_lossy().to_string(),
+                host_path: None,
                 mode: 0o755,
                 kind: PlanEntryKind::File {
                     sha256: "root".into(),
@@ -629,6 +729,7 @@ mod tests {
         let host = PlanEntry {
             source: PathBuf::from("/etc"),
             target: "/etc".into(),
+            host_path: None,
             mode: 0o755,
             kind: PlanEntryKind::Directory,
             origin: PlanEntryOrigin::Host,
@@ -636,6 +737,7 @@ mod tests {
         let payload = PlanEntry {
             source: PathBuf::from("/tmp/payload/etc"),
             target: "/etc".into(),
+            host_path: None,
             mode: 0o755,
             kind: PlanEntryKind::Directory,
             origin: PlanEntryOrigin::Package,

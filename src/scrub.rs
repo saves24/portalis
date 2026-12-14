@@ -10,7 +10,15 @@ use std::path::{Path, PathBuf};
 
 pub(crate) fn scrub_paths_enabled(paths: &Paths) -> bool {
     match util::load_conf(&paths.config_file()) {
-        Ok(conf) => conf.flag("build.scrub_paths", true).unwrap_or(true),
+        Ok(conf) => {
+            let enabled = conf.flag("build.scrub_paths", true).unwrap_or(true);
+            if !enabled {
+                crate::util::warn(format_args!(
+                    "build path scrubbing is disabled; builder paths may appear in the package"
+                ));
+            }
+            enabled
+        }
         Err(error) => {
             crate::util::warn(format_args!("{error}; scrubbing build paths"));
             true
@@ -529,8 +537,8 @@ mod tests {
     fn a_path_word_is_not_a_leaked_builder_path() {
         // the release binary carries these as its own directory names
         assert!(!super::mentions_path(
-            b"\x7fELF ... /var/portalis/state ...",
-            "/var/portalis/state"
+            b"\x7fELF ... /portalis/db/state ...",
+            "/portalis/db/state"
         ));
         assert!(!super::mentions_path(
             b"... sbin:/bin/root LC_ALL ...",
@@ -538,8 +546,8 @@ mod tests {
         ));
         // a real leak is a prefix of a longer path
         assert!(super::mentions_path(
-            b"... /var/portalis/state/build-abc/src/main.rs ...",
-            "/var/portalis/state/build-abc"
+            b"... /portalis/db/state/build-abc/src/main.rs ...",
+            "/portalis/db/state/build-abc"
         ));
         let parent = std::env::temp_dir().join(format!("portalis-parent-{}", std::process::id()));
         let nested = parent.join("nested/registry");
@@ -572,18 +580,18 @@ mod tests {
 
     #[test]
     fn a_path_that_ends_the_file_counts_as_a_leak() {
-        let data = b"prefix=/var/portalis/state/build-abc";
+        let data = b"prefix=/portalis/db/state/build-abc";
         assert!(
-            mentions_path(data, "/var/portalis/state"),
+            mentions_path(data, "/portalis/db/state"),
             "a leaked path at the end of the file went unnoticed"
         );
         assert!(mentions_path(
-            b"cd /var/portalis/state/x",
-            "/var/portalis/state"
+            b"cd /portalis/db/state/x",
+            "/portalis/db/state"
         ));
         assert!(!mentions_path(
-            b"/var/portalis/state2/x",
-            "/var/portalis/state"
+            b"/portalis/db/state2/x",
+            "/portalis/db/state"
         ));
     }
 

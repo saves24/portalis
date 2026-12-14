@@ -17,8 +17,24 @@ pub(crate) struct OperationJournal {
     file: JournalFile,
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_OPERATION_BEGIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_operation_begin() {
+    FAIL_NEXT_OPERATION_BEGIN.with(|flag| flag.set(true));
+}
+
 impl OperationJournal {
     pub(crate) fn begin(paths: &Paths, label: &str, stores: &[String]) -> Result<Self> {
+        #[cfg(test)]
+        {
+            if FAIL_NEXT_OPERATION_BEGIN.with(|flag| flag.replace(false)) {
+                anyhow::bail!("injected operation journal failure");
+            }
+        }
         let name: String = label
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })

@@ -195,6 +195,9 @@ pub(crate) fn unpack(source: &mut std::fs::File, dest: &Path) -> Result<()> {
     let mut magic = [0u8; 6];
     let read = source.read(&mut magic)?;
     source.seek(SeekFrom::Start(0))?;
+    if crate::archive::is_zip(&magic[..read]) {
+        return crate::archive::unpack_zip(source, dest);
+    }
 
     match decompressor(&magic[..read]) {
         None => {

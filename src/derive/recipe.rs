@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::deb::deb_control;
@@ -129,6 +130,28 @@ pub(crate) fn prebuilt_recipe_text(
     text
 }
 
+/// The recipe a bare ELF executable needs. Its path inside the stage is the
+/// file name, the same layout a prebuilt archive keeps for a payload file.
+pub(crate) fn raw_elf_recipe_text(
+    name: &str,
+    version: &str,
+    file_name: &str,
+    sha256: &str,
+) -> Result<String> {
+    one_line("the package name", name)?;
+    one_line("the package version", version)?;
+    one_line("the file name", file_name)?;
+    Ok(format!(
+        "package.name = {name}\n\
+         package.version = {version}\n\
+         source.kind = binary\n\
+         source.file = {file_name}\n\
+         source.sha256 = {sha256}\n\
+         build.system = custom\n\
+         install.prefix = /\n"
+    ))
+}
+
 pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Derived> {
     let file_name = archive
         .file_name()
@@ -138,7 +161,7 @@ pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Deriv
     one_line("the file name", &file_name)?;
     let suffix = suffix_of(&file_name).ok_or_else(|| {
         anyhow::anyhow!(
-            "{file_name} is not something this can import; use a tar archive or a .deb \
+            "{file_name} is not something this can import; use a tar archive, ZIP, or a .deb \
              (an rpm or .run package has to be converted to a tar first)"
         )
     })?;
@@ -172,13 +195,16 @@ pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Deriv
             temporary = true;
         }
     }
-    let parsed = control.or_else(|| {
-        if suffix == ".deb" {
-            split_deb_name(stem)
-        } else {
-            split_name(stem)
-        }
-    });
+    let parsed = control
+        .as_ref()
+        .map(|control| (control.name.clone(), control.version.clone()))
+        .or_else(|| {
+            if suffix == ".deb" {
+                split_deb_name(stem)
+            } else {
+                split_name(stem)
+            }
+        });
     // the caller takes over the payload on success; anything registered in the
     // guard goes when this returns early
     let scan = privileged_modes(&payload, creds)?;
@@ -193,7 +219,7 @@ pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Deriv
         None if scan.source_like.is_some() => {
             let name = super::naming::source_name(stem).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "cannot read a package name from {file_name}; rename it to <name>.tar.zst or <name>-<version>.tar.gz"
+                    "cannot read a package name from {file_name}; rename it to <name>.tar.zst, <name>.zip, or <name>-<version>.tar.gz"
                 )
             })?;
             (name, "0".to_string())
@@ -220,6 +246,9 @@ pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Deriv
         &scan.setuid,
         &scan.setgid,
     )?;
+    let (deb_depends, deb_maintainer_scripts) = control
+        .map(|control| (control.depends, control.maintainer_scripts))
+        .unwrap_or_default();
     cleanup.disarm();
     Ok(Derived {
         recipe,
@@ -227,6 +256,9 @@ pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Deriv
         temporary,
         work,
         source_like: scan.source_like,
+        prebuilt_like: scan.prebuilt_like,
+        deb_depends,
+        deb_maintainer_scripts,
     })
 }
 
@@ -234,7 +266,102 @@ struct ArchiveScan {
     setuid: Vec<String>,
     setgid: Vec<String>,
     source_like: Option<String>,
+    prebuilt_like: bool,
     release_bundle: bool,
+}
+
+/// Top-level names a package payload may use when it is rooted at `/`.
+const ROOT_ENTRIES: [&str; 21] = [
+    "bin", "boot", "dev", "etc", "home", "lib", "lib32", "lib64", "libexec", "media", "mnt", "opt",
+    "proc", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var",
+];
+
+fn path_parts(path: &str) -> Vec<&str> {
+    path.trim_start_matches("./")
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn is_root_entry(name: &str) -> bool {
+    ROOT_ENTRIES.contains(&name)
+}
+
+fn is_top_level_document(name: &str) -> bool {
+    const DOCS: [&str; 8] = [
+        "README",
+        "LICENSE",
+        "COPYING",
+        "CHANGELOG",
+        "AUTHORS",
+        "INSTALL",
+        "NEWS",
+        "NOTICE",
+    ];
+    let upper = name.to_ascii_uppercase();
+    DOCS.iter().any(|doc| {
+        upper == *doc
+            || upper.starts_with(&format!("{doc}."))
+            || upper.starts_with(&format!("{doc}-"))
+    })
+}
+
+/// True when the payload is laid out like a package rooted at `/`, rather than
+/// an arbitrary source tree. One wrapper directory is allowed, as in a GitHub
+/// source archive; top-level release documents and files do not change the
+/// answer.
+fn looks_like_prebuilt(members: &[crate::archive::MemberMode]) -> bool {
+    let mut roots = BTreeSet::new();
+    for member in members {
+        let parts = path_parts(&member.path);
+        let Some(first) = parts.first() else {
+            continue;
+        };
+        if parts.len() > 1 || is_directory(member) {
+            roots.insert((*first).to_string());
+        }
+    }
+    let roots: Vec<String> = roots
+        .into_iter()
+        .filter(|name| !is_top_level_document(name))
+        .collect();
+    if roots.is_empty() {
+        return false;
+    }
+    if roots.len() > 1 {
+        return roots.iter().all(|name| is_root_entry(name));
+    }
+
+    let wrapper = &roots[0];
+    if is_root_entry(wrapper) {
+        return true;
+    }
+    let mut saw_content = false;
+    for member in members {
+        let parts = path_parts(&member.path);
+        if parts.first().copied() != Some(wrapper.as_str()) {
+            continue;
+        }
+        let Some(second) = parts.get(1) else {
+            continue;
+        };
+        if parts.len() == 2 && !is_directory(member) {
+            continue;
+        }
+        if is_top_level_document(second) {
+            continue;
+        }
+        saw_content = true;
+        if !is_root_entry(second) {
+            return false;
+        }
+    }
+    saw_content
+}
+
+fn is_directory(member: &crate::archive::MemberMode) -> bool {
+    member.path.ends_with('/') || member.mode & 0o170000 == 0o040000
 }
 
 fn privileged_modes(payload: &Path, creds: Option<(u32, u32)>) -> Result<ArchiveScan> {
@@ -244,7 +371,9 @@ fn privileged_modes(payload: &Path, creds: Option<(u32, u32)>) -> Result<Archive
     let mut setgid = Vec::new();
     let mut source_like: Option<String> = None;
     let mut release_bundle = [false; 4];
-    for member in crate::archive::member_modes(&mut file, creds)? {
+    let members = crate::archive::member_modes(&mut file, creds)?;
+    let prebuilt_like = looks_like_prebuilt(&members);
+    for member in members {
         let relative = member
             .path
             .trim_start_matches("./")
@@ -316,6 +445,51 @@ fn privileged_modes(payload: &Path, creds: Option<(u32, u32)>) -> Result<Archive
         setuid,
         setgid,
         source_like,
+        prebuilt_like,
         release_bundle: release_bundle.iter().all(|found| *found),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_prebuilt;
+    use crate::archive::MemberMode;
+
+    fn member(path: &str, mode: u32) -> MemberMode {
+        MemberMode {
+            path: path.to_string(),
+            mode,
+            gid: None,
+            gname: None,
+        }
+    }
+
+    #[test]
+    fn top_level_release_files_do_not_hide_a_prebuilt_layout() {
+        let members = [
+            member("usr/bin/tool", 0o100755),
+            member("install.sh", 0o100755),
+            member("tool.sha256", 0o100644),
+        ];
+        assert!(looks_like_prebuilt(&members));
+    }
+
+    #[test]
+    fn a_wrapper_ignores_its_top_level_release_files() {
+        let members = [
+            member("tool-1.0/usr/bin/tool", 0o100755),
+            member("tool-1.0/install.sh", 0o100755),
+            member("tool-1.0/tool.sha256", 0o100644),
+        ];
+        assert!(looks_like_prebuilt(&members));
+    }
+
+    #[test]
+    fn a_source_tree_is_not_mistaken_for_a_prebuilt_layout() {
+        let members = [
+            member("tool-1.0/src/main.c", 0o100644),
+            member("tool-1.0/README.md", 0o100644),
+        ];
+        assert!(!looks_like_prebuilt(&members));
+    }
 }

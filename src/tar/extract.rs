@@ -277,7 +277,7 @@ fn set_mtime(fd: std::os::fd::RawFd, seconds: i64) -> std::io::Result<()> {
 }
 
 /// Creates a member file under `dir_fd`, replacing an entry of the same name.
-fn open_member_at(
+pub(crate) fn open_member_at(
     dir_fd: std::os::fd::RawFd,
     name: &std::ffi::CString,
 ) -> Result<std::os::fd::RawFd> {
@@ -309,7 +309,7 @@ fn open_member_at(
 /// than the member has depth is refused before the link is created. It cannot
 /// see through an intermediate symlink — `crate::archive::validate_tree_links`
 /// resolves every component after unpacking and is the check that holds.
-fn ensure_link_stays_inside(path: &str, target: &str) -> Result<()> {
+pub(crate) fn ensure_link_stays_inside(path: &str, target: &str) -> Result<()> {
     if target.starts_with('/') {
         return Ok(());
     }
@@ -331,7 +331,7 @@ fn ensure_link_stays_inside(path: &str, target: &str) -> Result<()> {
 }
 
 /// Splits a member path, refusing anything that could leave the tree.
-fn safe_parts(path: &str) -> Result<Vec<String>> {
+pub(crate) fn safe_parts(path: &str) -> Result<Vec<String>> {
     if path.starts_with('/') {
         bail!("archive member has an absolute path: {path:?}");
     }
@@ -347,7 +347,10 @@ fn safe_parts(path: &str) -> Result<Vec<String>> {
 }
 
 /// Opens, creating as needed, every directory in `dirs` without following links.
-fn ensure_dirs(root_fd: std::os::fd::RawFd, dirs: &[String]) -> Result<std::os::fd::OwnedFd> {
+pub(crate) fn ensure_dirs(
+    root_fd: std::os::fd::RawFd,
+    dirs: &[String],
+) -> Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     // Safety: dup gives an independent descriptor for the same directory.

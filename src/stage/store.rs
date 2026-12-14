@@ -1,12 +1,35 @@
 //! Store identity, reuse and placement.
 use crate::archive::{
     collect_dirs, collect_files, copy_tree, digest_of, normalized_dir_mode, tree_digest,
+    STORE_ONLY_MARKER,
 };
 use crate::paths::Paths;
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+
+/// True when this store's files stay in the store and get no live links.
+pub(crate) fn store_only(store: &Path) -> bool {
+    fs::symlink_metadata(store.join(STORE_ONLY_MARKER))
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+/// Marks a finished store as store-only.
+pub(crate) fn mark_store_only(store: &Path) -> Result<()> {
+    let marker = store.join(STORE_ONLY_MARKER);
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.file_type().is_file() => return Ok(()),
+        Ok(_) => bail!("{} is not a regular file", marker.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", marker.display()));
+        }
+    }
+    fs::write(&marker, b"bare elf\n").with_context(|| format!("writing {}", marker.display()))?;
+    Ok(())
+}
 
 pub(super) fn marker_digest_for(marker: &str, recipe_sha: &str) -> Option<String> {
     if crate::archive::marker_recipe(marker).map(str::trim) != Some(recipe_sha) {
@@ -167,9 +190,19 @@ pub(super) fn place_store(
     setgid: &[String],
     paths: &Paths,
 ) -> Result<Vec<crate::recipe::ManifestFile>> {
+    // The marker is manager-owned state; a package that ships it could make an
+    // ordinary archive look like a store-only install.
+    for entry in walkdir::WalkDir::new(stage).follow_links(false) {
+        let entry = entry?;
+        if entry.file_name() == std::ffi::OsStr::new(STORE_ONLY_MARKER) {
+            bail!(
+                "a package may not ship {STORE_ONLY_MARKER}: the name is reserved for the store marker"
+            );
+        }
+    }
     // The groups are resolved before the store check on purpose: a recipe
-    // naming a group this system lacks is invalid even when a matching store
-    // is already present.
+    // naming a group this system lacks is invalid even when a matching store is
+    // already present.
     let groups = crate::util::declared_groups(paths, setgid)?;
     super::normalize_owner(stage, setuid, &groups)?;
     if store_exists(store_path)? {

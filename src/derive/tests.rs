@@ -1,5 +1,32 @@
-use super::naming::{one_line, source_name, split_deb_name, split_name, strip_epoch, suffix_of};
+use super::naming::{
+    one_line, raw_binary_identity, source_name, split_deb_name, split_name, strip_epoch, suffix_of,
+};
 use crate::distro::deb::member_name;
+
+#[test]
+fn reads_a_name_and_version_from_a_bare_program_name() {
+    assert_eq!(
+        raw_binary_identity("hysteria-linux-arm64"),
+        Some(("hysteria".to_string(), None))
+    );
+    assert_eq!(
+        raw_binary_identity("hysteria-2.14.0-linux-amd64"),
+        Some(("hysteria".to_string(), Some("2.14.0".to_string())))
+    );
+    assert_eq!(
+        raw_binary_identity("tool-x86_64-unknown-linux-gnu"),
+        Some(("tool".to_string(), None))
+    );
+    assert_eq!(
+        raw_binary_identity("thing-1.2.0"),
+        Some(("thing".to_string(), Some("1.2.0".to_string())))
+    );
+    assert_eq!(
+        raw_binary_identity("thing"),
+        Some(("thing".to_string(), None))
+    );
+    assert_eq!(raw_binary_identity(""), None);
+}
 
 #[test]
 fn a_member_name_may_not_climb_out_of_the_work_directory() {

@@ -42,7 +42,7 @@ fn trusted_program_in(directories: &[&std::path::Path], name: &str) -> Option<st
             continue;
         };
         let text = canonical.to_string_lossy();
-        if text.starts_with("/usr/portalis/") || text.starts_with("/var/portalis/") {
+        if text.starts_with("/portalis/") {
             continue;
         }
         return Some(path);

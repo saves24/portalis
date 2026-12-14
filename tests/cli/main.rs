@@ -26,9 +26,11 @@ struct Sandbox {
 const PORTALIS_CONTROL_VARS: &[&str] = &[
     "PORTALIS_ALLOW_PATH_LEAK",
     "PORTALIS_ALLOW_PROTECTED_PATHS",
+    "PORTALIS_ALLOW_ROOT_LANDLOCK",
     "PORTALIS_ALLOW_SKIP",
     "PORTALIS_ALLOW_SKIP_HOST_CONFIG",
     "PORTALIS_ALLOW_UNSIGNED",
+    "PORTALIS_ALLOW_UNTRUSTED_BUILD_TOOLS",
     "PORTALIS_ALLOW_UNVERIFIED",
     "PORTALIS_ALLOW_WRITABLE_PARENT",
     "PORTALIS_APPLY_PENDING",
@@ -64,16 +66,18 @@ impl Sandbox {
         let root = tmp.path().join("root");
         for dir in [
             "etc/portalis/packages",
-            "var/portalis/db",
-            "var/portalis/state",
-            "var/portalis/backup",
-            "var/portalis/containers",
-            "var/portalis/host-deps",
-            "var/portalis/journals",
-            "var/portalis/builds",
+            "portalis/db",
+            "portalis/db/state",
+            "portalis/archive/configs",
+            "portalis/containers",
+            "portalis/store",
+            "portalis/db/host-deps",
+            "portalis/db/state/recovery",
+            "portalis/db/builds",
         ] {
             fs::create_dir_all(root.join(dir)).expect("sandbox layout");
         }
+        fs::write(root.join("portalis/.initialized"), b"1\n").expect("initialization marker");
         // a target root carries its own group database
         fs::write(
             root.join("etc/group"),
@@ -87,6 +91,8 @@ impl Sandbox {
         let mut command = Command::new(env!("CARGO_BIN_EXE_portalis"));
         clear_portalis_environment(&mut command);
         command.env("PORTALIS_ROOT", &self.root);
+        // The developer toolchain used by the CLI tests is not root-owned.
+        command.env("PORTALIS_ALLOW_UNTRUSTED_BUILD_TOOLS", "1");
         command
     }
 
@@ -290,14 +296,14 @@ fn allow_skip(hint: &str) -> bool {
 /// Asserts a failed install left no store, no ledger rows, no live file and no
 /// activation marker behind.
 fn assert_failed_install_left_nothing(sb: &Sandbox, live: &[&str]) {
-    let stores = match fs::read_dir(sb.root.join("usr/portalis/packages")) {
+    let stores = match fs::read_dir(sb.root.join("portalis/store")) {
         Ok(entries) => entries.count(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
         Err(error) => panic!("reading the store directory: {error}"),
     };
     assert_eq!(stores, 0, "a failed install left {stores} store(s) behind");
 
-    let ledger = sb.root.join("var/portalis/db/db.sqlite");
+    let ledger = sb.root.join("portalis/db/db.sqlite");
     if ledger.exists() {
         let conn = rusqlite::Connection::open(&ledger).expect("open the ledger");
         for table in ["packages", "files", "pending_packages", "pending_files"] {
@@ -312,14 +318,14 @@ fn assert_failed_install_left_nothing(sb: &Sandbox, live: &[&str]) {
 
     for path in live {
         assert!(
-            !sb.root.join(path).exists(),
+            fs::symlink_metadata(sb.root.join(path)).is_err(),
             "{path} was left behind by a failed install"
         );
     }
 
-    let marker = sb.root.join("var/portalis/state/activating");
+    let marker = sb.root.join("portalis/db/state/activating");
     assert!(
-        !marker.exists(),
+        fs::symlink_metadata(&marker).is_err(),
         "a failed install left an activation marker"
     );
 }
@@ -539,6 +545,99 @@ fn raw_deb_with_control(
     archive
 }
 
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn zip_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn zip_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Builds a stored ZIP archive, so the test does not depend on a `zip` tool.
+fn raw_zip_bytes(members: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let mut local = Vec::new();
+    let mut central = Vec::new();
+    for (name, body, mode) in members {
+        let offset = local.len() as u32;
+        let crc = crc32(body);
+        let name_len = name.len() as u16;
+        zip_u32(&mut local, 0x0403_4b50);
+        zip_u16(&mut local, 20);
+        zip_u16(&mut local, 0);
+        zip_u16(&mut local, 0);
+        zip_u16(&mut local, 0);
+        zip_u16(&mut local, 0);
+        zip_u32(&mut local, crc);
+        zip_u32(&mut local, body.len() as u32);
+        zip_u32(&mut local, body.len() as u32);
+        zip_u16(&mut local, name_len);
+        zip_u16(&mut local, 0);
+        local.extend_from_slice(name.as_bytes());
+        local.extend_from_slice(body);
+
+        zip_u32(&mut central, 0x0201_4b50);
+        zip_u16(&mut central, 0x031e);
+        zip_u16(&mut central, 20);
+        zip_u16(&mut central, 0);
+        zip_u16(&mut central, 0);
+        zip_u16(&mut central, 0);
+        zip_u16(&mut central, 0);
+        zip_u32(&mut central, crc);
+        zip_u32(&mut central, body.len() as u32);
+        zip_u32(&mut central, body.len() as u32);
+        zip_u16(&mut central, name_len);
+        zip_u16(&mut central, 0);
+        zip_u16(&mut central, 0);
+        zip_u16(&mut central, 0);
+        zip_u16(&mut central, 0);
+        zip_u32(&mut central, *mode << 16);
+        zip_u32(&mut central, offset);
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_offset = local.len() as u32;
+    let central_size = central.len() as u32;
+    local.extend_from_slice(&central);
+    zip_u32(&mut local, 0x0605_4b50);
+    zip_u16(&mut local, 0);
+    zip_u16(&mut local, 0);
+    zip_u16(&mut local, members.len() as u16);
+    zip_u16(&mut local, members.len() as u16);
+    zip_u32(&mut local, central_size);
+    zip_u32(&mut local, central_offset);
+    zip_u16(&mut local, 0);
+    local
+}
+
+fn raw_zip(sb: &Sandbox, file_name: &str, members: &[(&str, &[u8])]) -> PathBuf {
+    let members: Vec<(&str, &[u8], u32)> = members
+        .iter()
+        .map(|(name, body)| (*name, *body, 0o100644))
+        .collect();
+    raw_zip_modes(sb, file_name, &members)
+}
+
+fn raw_zip_modes(sb: &Sandbox, file_name: &str, members: &[(&str, &[u8], u32)]) -> PathBuf {
+    let archive = sb.root.join("fixtures").join(file_name);
+    fs::create_dir_all(archive.parent().unwrap()).expect("fixture directory");
+    fs::write(&archive, raw_zip_bytes(members)).expect("write zip");
+    archive
+}
+
 /// Builds a tar archive with member names exactly as given, header and all.
 fn raw_tar(members: &[(&str, &[u8])]) -> Vec<u8> {
     let with_modes: Vec<(&str, &[u8], u64)> = members
@@ -715,7 +814,7 @@ fn raw_archive(sb: &Sandbox, file_name: &str, members: &[(&str, &[u8])]) -> Path
 }
 
 fn manifest_json(sb: &Sandbox, package: &str) -> serde_json::Value {
-    let db = sb.root.join("var/portalis/db/db.sqlite");
+    let db = sb.root.join("portalis/db/db.sqlite");
     let conn = rusqlite::Connection::open(&db).expect("open package database");
     let text: String = conn
         .query_row(
@@ -728,7 +827,7 @@ fn manifest_json(sb: &Sandbox, package: &str) -> serde_json::Value {
 }
 
 fn generation_archives(sb: &Sandbox, package: &str) -> Vec<String> {
-    let db = sb.root.join("var/portalis/db/db.sqlite");
+    let db = sb.root.join("portalis/db/db.sqlite");
     let conn = rusqlite::Connection::open(&db).expect("open package database");
     let mut stmt = conn
         .prepare("SELECT manifest FROM generations ORDER BY id")

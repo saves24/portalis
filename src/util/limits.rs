@@ -92,11 +92,18 @@ pub(crate) const MIN_FREE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Returns an error when the filesystem holding `path` has too little free space.
 pub(crate) fn ensure_free_space(path: &Path) -> Result<()> {
-    if free_bytes(path).is_some_and(|free| free < MIN_FREE_BYTES) {
+    ensure_free_space_for(path, MIN_FREE_BYTES)
+}
+
+/// Like [`ensure_free_space`], but the caller knows how much room the
+/// operation needs. The message names the required headroom instead of the
+/// generic build minimum.
+pub(crate) fn ensure_free_space_for(path: &Path, needed: u64) -> Result<()> {
+    if free_bytes(path).is_some_and(|free| free < needed) {
         anyhow::bail!(
-            "the build stopped because {} has less than {} MiB free",
+            "the operation stopped because {} has less than {} MiB free",
             path.display(),
-            MIN_FREE_BYTES / (1024 * 1024)
+            needed.div_ceil(1024 * 1024)
         );
     }
     Ok(())

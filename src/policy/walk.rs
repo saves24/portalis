@@ -357,6 +357,7 @@ pub(super) fn finish_target_validation(
     store: Option<&Path>,
     store_root: Option<&Path>,
     require_own_store: bool,
+    package: Option<&str>,
 ) -> Result<()> {
     let resolved = resolved_path(&walk.root, &walk.frames);
     if resolved == Path::new("/") {
@@ -372,7 +373,7 @@ pub(super) fn finish_target_validation(
         .unwrap_or(false);
     if !inside_own_store
         && crate::policy::allow_protected_for_prebuilt_active()
-        && crate::policy::prebuilt_forbidden_path(text)
+        && crate::policy::prebuilt_forbidden_path(text, package)
     {
         bail!(
             "link target is reserved for the host or manager: {}",

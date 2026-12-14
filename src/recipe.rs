@@ -383,6 +383,23 @@ install.prefix = /usr
     }
 
     #[test]
+    fn a_prefix_with_whitespace_is_refused() {
+        let text = BASE
+            .replace("{name}", "x")
+            .replace("{file}", "x.tar")
+            .replace("{sha}", &digest())
+            .replace("{prefix}", "/usr x");
+        let recipe = Recipe::parse(&text).expect("parses");
+        let error = recipe
+            .validate()
+            .expect_err("a prefix with whitespace was accepted");
+        assert!(
+            format!("{error}").contains("whitespace"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
     fn manifest_digest_ignores_file_order() {
         let file_a = ManifestFile {
             path: "/usr/bin/a".into(),

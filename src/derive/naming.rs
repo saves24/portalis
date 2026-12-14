@@ -12,12 +12,9 @@ pub(super) fn source_marker(relative: &str) -> Option<&'static str> {
     match *parts.last()? {
         "configure" => Some("configure"),
         "configure.ac" => Some("configure.ac"),
-        "CMakeLists.txt" => Some("CMakeLists.txt"),
         "meson.build" => Some("meson.build"),
         "Cargo.toml" => Some("Cargo.toml"),
         "Makefile" | "makefile" | "GNUmakefile" | "Makefile.am" => Some("Makefile"),
-        "setup.py" => Some("setup.py"),
-        "pyproject.toml" => Some("pyproject.toml"),
         _ => None,
     }
 }
@@ -29,9 +26,7 @@ pub(super) fn marker_rank(marker: &str) -> u8 {
         "configure" | "configure.ac" => 6,
         "Cargo.toml" => 5,
         "meson.build" => 4,
-        "CMakeLists.txt" => 3,
         "Makefile" => 2,
-        "setup.py" | "pyproject.toml" => 1,
         _ => 0,
     }
 }
@@ -55,6 +50,46 @@ pub(super) fn suffix_of(file_name: &str) -> Option<&'static str> {
         .iter()
         .find(|suffix| file_name.ends_with(**suffix))
         .copied()
+}
+
+/// Strips the platform tail of a downloaded program name, for example
+/// `-linux-amd64`, `-linux-arm64`, or `-x86_64-unknown-linux-gnu`.
+fn strip_platform_suffix(stem: &str) -> &str {
+    let mut rest = stem;
+    for suffix in ["-gnu", "-musl"] {
+        if let Some(head) = rest.strip_suffix(suffix) {
+            rest = head;
+        }
+    }
+    let head = match rest.rfind("-linux-") {
+        Some(at) => &rest[..at],
+        None => match rest.strip_suffix("-linux") {
+            Some(head) => head,
+            None => rest,
+        },
+    };
+    head.strip_suffix("-unknown").unwrap_or(head)
+}
+
+/// Reads a package name, and a version when the file name carries one, from a
+/// bare program name.
+pub(crate) fn raw_binary_identity(file_name: &str) -> Option<(String, Option<String>)> {
+    let stem = strip_platform_suffix(file_name.trim_end_matches(".exe"));
+    if stem.is_empty() {
+        return None;
+    }
+    if let Some((name, version)) = split_name(stem) {
+        return Some((name, Some(version)));
+    }
+    let mut parts: Vec<&str> = stem.split('-').filter(|part| !part.is_empty()).collect();
+    if parts.len() > 1 && crate::ARCH_SEGMENTS.contains(parts.last()?) {
+        parts.pop();
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let name = parts.join("-");
+    plain(&name).then_some((name, None))
 }
 
 /// `thing-1.2.0-x86_64` becomes `("thing", "1.2.0")`; a trailing release

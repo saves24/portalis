@@ -17,9 +17,18 @@ pub(super) fn file_problems(
     preserve: &[String],
 ) -> Result<usize> {
     let (rows, mut problems) = collect_problems(db, pkg, signed, preserve)?;
+    let store_only = crate::stage::store::store_only(Path::new(&pkg.store_path));
     for (path, sha, link_target, mode) in rows {
         let live = try_live_path(target_root, &path)?;
         let target = PathBuf::from(&link_target);
+        if store_only {
+            if sha.is_empty() {
+                continue;
+            }
+            problems += hash_problems(&path, &sha, &target);
+            problems += mode_problems(&path, mode, &target);
+            continue;
+        }
         if sha.is_empty() {
             problems += link_problems(
                 target_root,
@@ -162,6 +171,7 @@ fn link_problems(
             path,
             link_target,
             Some(Path::new(store)),
+            None,
         ) {
             say!("UNSAFE   {path} -> {link_target}: {error:#}");
             problems += 1;

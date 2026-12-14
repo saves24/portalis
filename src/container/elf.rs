@@ -115,6 +115,7 @@ mod tests {
         PlanEntry {
             source,
             target: target.to_string(),
+            host_path: None,
             mode: 0,
             kind: PlanEntryKind::File {
                 sha256: "00".into(),

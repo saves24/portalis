@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::container::layout;
 use crate::container::permission_data::PermissionSet;
-use crate::container::plan::{ContainerPlan, PlanEntry, PlanEntryKind};
+use crate::container::plan::{ContainerPlan, PlanEntry, PlanEntryKind, PlanEntryOrigin};
 use crate::paths::Paths;
 
 fn target_path(root: &Path, entry: &PlanEntry) -> Option<PathBuf> {
@@ -131,13 +131,18 @@ fn expected_targets(plan: &ContainerPlan) -> BTreeSet<String> {
     expected
 }
 
-fn extra_files(root: &Path, plan: &ContainerPlan, permissions: &PermissionSet) -> usize {
+fn extra_files(
+    root: &Path,
+    plan: &ContainerPlan,
+    permissions: &PermissionSet,
+    container_id: &str,
+    problems: &mut Vec<String>,
+) {
     let mut expected = expected_targets(plan);
     if root.join("etc/os-release").exists() {
         expected.insert("/etc".into());
     }
     let writable: Vec<PathBuf> = permissions.writable_paths().map(PathBuf::from).collect();
-    let mut problems = 0usize;
     let walker = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -146,15 +151,23 @@ fn extra_files(root: &Path, plan: &ContainerPlan, permissions: &PermissionSet) -
                 return true;
             }
             let relative = entry.path().strip_prefix(root).unwrap_or(Path::new(""));
-            relative != Path::new("etc/os-release")
-                && !crate::container::plan::is_runtime_path(relative)
+            if relative == Path::new("manifest.json")
+                || relative == Path::new("manifest.json.bak")
+                || relative == Path::new("etc/os-release")
+                || crate::container::plan::is_runtime_path(relative)
+            {
+                return false;
+            }
+            true
         });
     for entry in walker {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                crate::say!("CONTAINER could not inspect {}: {error}", root.display());
-                problems += 1;
+                problems.push(format!(
+                    "CONTAINER {container_id}: could not inspect {}: {error}",
+                    root.display()
+                ));
                 continue;
             }
         };
@@ -180,53 +193,126 @@ fn extra_files(root: &Path, plan: &ContainerPlan, permissions: &PermissionSet) -
         } else {
             "unrecorded file"
         };
-        crate::say!(
-            "CONTAINER {} has an {kind}: {target}",
-            root.parent()
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str())
-                .unwrap_or("?")
-        );
-        problems += 1;
+        problems.push(format!(
+            "CONTAINER {container_id} has an {kind}: {}",
+            layout::printable(&target)
+        ));
     }
-    problems
+}
+
+fn check_host_integration(
+    paths: &Paths,
+    container_id: &str,
+    entry: &layout::HostIntegrationEntry,
+    problems: &mut Vec<String>,
+) -> Result<()> {
+    let Some(target) = normalized_target(&entry.path) else {
+        problems.push(format!(
+            "CONTAINER {container_id} has an invalid host integration path {}",
+            layout::printable(&entry.path)
+        ));
+        return Ok(());
+    };
+    if target == "/" {
+        problems.push(format!(
+            "CONTAINER {container_id} has an invalid host integration path /"
+        ));
+        return Ok(());
+    }
+    let live = paths.under_path(Path::new(&target));
+    if let Ok(metadata) = std::fs::symlink_metadata(&live) {
+        if metadata.uid() != 0 {
+            problems.push(format!(
+                "CONTAINER {} host integration {} must be owned by root",
+                container_id,
+                layout::printable(&target)
+            ));
+        }
+    }
+    let expected = PlanEntry {
+        source: PathBuf::new(),
+        target: target.clone(),
+        host_path: None,
+        mode: entry.mode,
+        kind: entry.kind.clone(),
+        origin: PlanEntryOrigin::Package,
+    };
+    if let Some(problem) = check_entry(&live, &expected)? {
+        problems.push(format!(
+            "CONTAINER {container_id} host integration {}: {}",
+            layout::printable(&target),
+            layout::printable(&problem)
+        ));
+    }
+    Ok(())
+}
+
+/// Structured container integrity check. The returned messages use the same
+/// `CONTAINER ...` shape as the CLI verifier and can be consumed by portalisd
+/// without printing them from inside the library.
+pub(crate) fn inspect(paths: &Paths) -> Result<Vec<String>> {
+    let containers = layout::list_entries(paths)?;
+    let mut problems = Vec::new();
+    for container in &containers {
+        let root = layout::root(paths, &container.id);
+        for entry in &container.manifest.plan.entries {
+            let Some(path) = target_path(&root, entry) else {
+                problems.push(format!(
+                    "CONTAINER {} has an invalid target {}",
+                    container.id,
+                    layout::printable(&entry.target)
+                ));
+                continue;
+            };
+            if let Some(problem) = check_entry(&path, entry)? {
+                problems.push(format!(
+                    "CONTAINER {}: {}",
+                    container.id,
+                    layout::printable(&problem)
+                ));
+            }
+        }
+        let active = layout::active_id(paths, &container.manifest.plan.metadata.name)?;
+        let shared_launcher = layout::launcher_path(paths, &container.manifest);
+        for entry in &container.manifest.host_integration {
+            let Some(target) = normalized_target(&entry.path) else {
+                check_host_integration(paths, &container.id, entry, &mut problems)?;
+                continue;
+            };
+            let is_shared_launcher = paths.under_path(Path::new(&target)) == shared_launcher;
+            if is_shared_launcher && active.as_deref() != Some(container.id.as_str()) {
+                // A bare/shared launcher belongs to the current active
+                // container; archived manifests keep their historical entry
+                // but must not fail verification after a switch.
+                continue;
+            }
+            check_host_integration(paths, &container.id, entry, &mut problems)?;
+        }
+        extra_files(
+            &root,
+            &container.manifest.plan,
+            &container.manifest.permissions,
+            &container.id,
+            &mut problems,
+        );
+    }
+    Ok(problems)
 }
 
 /// Checks every file, directory and symlink recorded by every container
 /// manifest, including mode and type changes, and reports unrecorded files
 /// outside the runtime-data directories.
 pub(crate) fn verify(paths: &Paths) -> Result<usize> {
-    let containers = layout::list_entries(paths)?;
-    let mut problems = 0usize;
-    for container in &containers {
-        let root = layout::root(paths, &container.id);
-        for entry in &container.manifest.plan.entries {
-            let Some(path) = target_path(&root, entry) else {
-                crate::say!(
-                    "CONTAINER {} has an invalid target {}",
-                    container.id,
-                    entry.target
-                );
-                problems += 1;
-                continue;
-            };
-            if let Some(problem) = check_entry(&path, entry)? {
-                crate::say!("CONTAINER {}: {problem}", container.id);
-                problems += 1;
-            }
-        }
-        problems += extra_files(
-            &root,
-            &container.manifest.plan,
-            &container.manifest.permissions,
-        );
+    let problems = inspect(paths)?;
+    for problem in &problems {
+        crate::say!("{problem}");
     }
-    Ok(problems)
+    Ok(problems.len())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::verify;
+    use super::{inspect, verify};
     use crate::container::layout;
     use crate::container::permission_data::{PathAccess, PermissionSet};
     use crate::container::plan::{
@@ -234,6 +320,7 @@ mod tests {
     };
     use crate::paths::Paths;
     use std::fs;
+    use std::path::Path;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
@@ -264,6 +351,7 @@ mod tests {
                 PlanEntry {
                     source: PathBuf::new(),
                     target: "/usr".into(),
+                    host_path: None,
                     mode: 0o755,
                     kind: PlanEntryKind::Directory,
                     origin: PlanEntryOrigin::Package,
@@ -271,6 +359,7 @@ mod tests {
                 PlanEntry {
                     source: PathBuf::new(),
                     target: "/usr/bin".into(),
+                    host_path: None,
                     mode: 0o755,
                     kind: PlanEntryKind::Directory,
                     origin: PlanEntryOrigin::Package,
@@ -278,6 +367,7 @@ mod tests {
                 PlanEntry {
                     source: PathBuf::new(),
                     target: "/usr/bin/app".into(),
+                    host_path: None,
                     mode: 0o755,
                     kind: PlanEntryKind::File { sha256 },
                     origin: PlanEntryOrigin::Package,
@@ -285,6 +375,7 @@ mod tests {
                 PlanEntry {
                     source: PathBuf::new(),
                     target: "/usr/bin/app-link".into(),
+                    host_path: None,
                     mode: 0o777,
                     kind: PlanEntryKind::Symlink {
                         target: "app".into(),
@@ -301,8 +392,13 @@ mod tests {
                 id: id.clone(),
                 archive_sha256,
                 entry: Some("/usr/bin/app".into()),
+                commands: Vec::new(),
+                host_entry: None,
                 plan,
                 permissions: PermissionSet::default(),
+                active: false,
+                host_integration: Vec::new(),
+                runtime_capability: None,
             },
         )
         .expect("manifest");
@@ -313,6 +409,32 @@ mod tests {
     fn a_clean_container_has_no_problems() {
         let (_work, paths, _id) = fixture();
         assert_eq!(verify(&paths).expect("verify"), 0);
+    }
+
+    #[test]
+    fn a_clean_container_has_no_structured_problems() {
+        let (_work, paths, _id) = fixture();
+        assert!(inspect(&paths).expect("inspect").is_empty());
+    }
+
+    #[test]
+    fn host_integration_entries_are_checked() {
+        let (_work, paths, id) = fixture();
+        let live = paths.under_path(Path::new("/usr/local/bin/app-host"));
+        fs::create_dir_all(live.parent().unwrap()).expect("host dir");
+        fs::write(&live, b"host launcher").expect("host launcher");
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o755)).expect("host mode");
+        let sha = crate::util::sha256_file(&live).expect("host digest");
+        let mut manifest = layout::read_manifest(&paths, &id).expect("manifest");
+        manifest.host_integration.push(layout::HostIntegrationEntry {
+            path: "/usr/local/bin/app-host".into(),
+            mode: 0o755,
+            kind: PlanEntryKind::File { sha256: sha },
+        });
+        layout::write_manifest(&paths, &id, &manifest).expect("manifest write");
+        assert_eq!(verify(&paths).expect("verify"), 0);
+        fs::write(&live, b"tampered launcher").expect("tamper host launcher");
+        assert!(verify(&paths).expect("verify") >= 1);
     }
 
     #[test]

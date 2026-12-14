@@ -6,10 +6,16 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     name = crate::COMMAND_NAME,
-    version,
+    disable_version_flag = true,
     about = "Portalis package manager (offline, hash-locked)"
 )]
 pub(crate) struct Cli {
+    /// Print the Portalis version
+    #[arg(short = 'V', long = "version", action = clap::ArgAction::SetTrue)]
+    pub(crate) version: bool,
+    /// Internal installer probe: print the version without creating data directories
+    #[arg(long = "version-probe", hide = true, action = clap::ArgAction::SetTrue)]
+    pub(crate) version_probe: bool,
     /// Show one package in detail
     #[arg(long, value_name = "PACKAGE")]
     pub(crate) show: Option<String>,
@@ -54,6 +60,12 @@ pub(crate) enum Commands {
         /// Install an archive into an application container
         #[arg(long)]
         container: bool,
+        /// Package name for a bare ELF executable
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Package version for a bare ELF executable
+        #[arg(long = "version", value_name = "VERSION")]
+        version: Option<String>,
     },
     /// Upgrade one or more installed packages from archives
     Upgrade {
@@ -63,6 +75,12 @@ pub(crate) enum Commands {
         /// Upgrade an application container
         #[arg(long)]
         container: bool,
+        /// Package name for a bare ELF executable
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Package version for a bare ELF executable
+        #[arg(long = "version", value_name = "VERSION")]
+        version: Option<String>,
     },
     /// Unlink a package, optionally deleting its store directory
     Remove {
@@ -255,6 +273,19 @@ pub(crate) struct InstallFlags {
     pub(crate) keep_privileged: bool,
     pub(crate) update_pin: bool,
     pub(crate) allow_path_leak: bool,
+}
+
+/// Name and version taken from the command line; they only apply to a bare ELF.
+#[derive(Default)]
+pub(crate) struct InstallNames {
+    pub(crate) name: Option<String>,
+    pub(crate) version: Option<String>,
+}
+
+impl InstallNames {
+    pub(crate) fn any(&self) -> bool {
+        self.name.is_some() || self.version.is_some()
+    }
 }
 
 pub(crate) fn install_flags() -> InstallFlags {

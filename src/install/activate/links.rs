@@ -60,6 +60,12 @@ pub(super) fn verify_staged_signature(
     if !crate::resolve::require_signature(paths)?
         && !crate::sign::has_trusted_keys(&paths.trusted_keys())?
     {
+        if pkg.signature.as_deref().is_some_and(|sig| !sig.is_empty()) {
+            crate::util::warn(format_args!(
+                "{} carries a signature but no trusted keys are configured; the signature was not verified",
+                pkg.name
+            ));
+        }
         return Ok(());
     }
     let Some(manifest) = db.pending_manifest(&pkg.name)? else {

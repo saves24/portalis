@@ -95,9 +95,9 @@ pub(super) const MAX_METADATA: u64 = 1024 * 1024;
 pub(super) const MAX_METADATA_TOTAL: u64 = 16 * 1024 * 1024;
 
 /// An archive of a source tree or a binary package stays well under these.
-pub(super) const MAX_MEMBERS: usize = 200_000;
+pub(crate) const MAX_MEMBERS: usize = 200_000;
 /// Upper bound on the path components the unpacker will create.
-pub(super) const MAX_PATH_COMPONENTS: usize = 2_000_000;
+pub(crate) const MAX_PATH_COMPONENTS: usize = 2_000_000;
 /// Extended headers count against this too; a header is never smaller than a
 /// block.
 pub(super) const MAX_HEADERS: usize = MAX_MEMBERS;

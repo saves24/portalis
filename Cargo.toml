@@ -1,6 +1,6 @@
 [package]
 name = "portalis"
-version = "0.1.32"
+version = "0.1.33"
 edition = "2021"
 description = "Offline, hash-locked package manager with a Nix-style store"
 license = "MIT"
@@ -8,6 +8,14 @@ license = "MIT"
 [[bin]]
 name = "portalis"
 path = "src/main.rs"
+
+[[bin]]
+name = "portalisd"
+path = "src/portalisd/main.rs"
+
+[[bin]]
+name = "pwrap"
+path = "src/runtime/pwrap/mod.rs"
 
 [dependencies]
 anyhow = "1"
@@ -22,6 +30,7 @@ tempfile = "3"
 walkdir = "2"
 goblin = "0.10.7"
 zeroize = "1"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 lto = true

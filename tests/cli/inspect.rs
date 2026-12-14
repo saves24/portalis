@@ -88,6 +88,34 @@ fn the_machine_stream_reports_a_remove() {
 }
 
 #[test]
+fn the_machine_stream_reports_a_query() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let archive = fixture(
+        &sb,
+        "queries",
+        "1.0",
+        "/usr",
+        "mkdir -p $DESTDIR$PREFIX/bin && cp payload.txt $DESTDIR$PREFIX/bin/queries",
+    );
+    sb.ok(&["install", archive.to_str().unwrap()]);
+    let out = sb.events(&["--show", "queries"]);
+    assert!(
+        out.status.success(),
+        "query failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let event: serde_json::Value = serde_json::from_str(stdout.lines().last().expect("an event"))
+        .expect("the query ends with an event");
+    assert_eq!(event["event"], "done");
+    assert_eq!(event["kind"], "query");
+}
+
+#[test]
 fn a_remove_keeps_a_file_the_user_replaced() {
     if !require_root() {
         return;
@@ -133,14 +161,15 @@ fn a_deferred_upgrade_keeps_verify_clean() {
     }
     let _slot = take_build_slot();
     let sb = Sandbox::new();
-    let body = "mkdir -p $DESTDIR/boot && cp payload.txt $DESTDIR/boot/kernelbit";
+    let body =
+        "mkdir -p $DESTDIR/usr/lib/modules && cp payload.txt $DESTDIR/usr/lib/modules/kernelbit";
 
     let first = fixture(&sb, "kernelbit", "1.0", "/", body);
     assert!(sb
         .ok(&["install", first.to_str().unwrap()])
         .contains("staged"));
     assert!(
-        !sb.root.join("boot/kernelbit").exists(),
+        !sb.root.join("usr/lib/modules/kernelbit").exists(),
         "a deferred install wrote its late path before activation"
     );
     sb.activate_pending();
@@ -405,7 +434,7 @@ fn a_retargeted_store_symlink_fails_verification() {
     sb.ok(&["install", archive.to_str().unwrap()]);
     assert!(sb.ok(&["--verify"]).contains("clean"));
 
-    let packages = sb.root.join("usr/portalis/packages");
+    let packages = sb.root.join("portalis/store");
     let store = fs::read_dir(&packages)
         .expect("store dir")
         .next()
@@ -438,6 +467,9 @@ fn doctor_reports_without_changing_the_sandbox() {
         return;
     }
     let sb = Sandbox::new();
+    let state_dir = sb.root.join("portalis/db/state");
+    let before_state = fs::read_dir(&state_dir).expect("state directory").count();
+    let before_db = sb.root.join("portalis/db/db.sqlite").exists();
     let out = sb.run(&["doctor"]);
     assert!(
         out.status.success(),
@@ -452,6 +484,16 @@ fn doctor_reports_without_changing_the_sandbox() {
     assert!(
         text.contains("Result:"),
         "doctor printed no summary:\n{text}"
+    );
+    let after_state = fs::read_dir(&state_dir).expect("state directory").count();
+    assert_eq!(
+        before_state, after_state,
+        "doctor changed the state directory"
+    );
+    assert_eq!(
+        before_db,
+        sb.root.join("portalis/db/db.sqlite").exists(),
+        "doctor created or removed the database"
     );
 }
 

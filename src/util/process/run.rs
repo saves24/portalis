@@ -87,7 +87,7 @@ fn run_logged_with(
     sandbox_required: bool,
     confine_writes: Option<&[&Path]>,
 ) -> Result<()> {
-    let program = resolve_program(spec.program);
+    let program = resolve_program(spec.program)?;
     let mut sandbox: Vec<String> = Vec::new();
     let network_allowed = policy.map(|p| p.network).unwrap_or(false);
     let sandboxed = sandbox_required && sandbox_enabled();
@@ -266,17 +266,52 @@ mod redaction_tests {
 }
 
 /// Resolves a bare program name against the search path the child receives.
-fn resolve_program(program: &str) -> String {
+fn resolve_program(program: &str) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let allow_untrusted = crate::util::root_env_flag("PORTALIS_ALLOW_UNTRUSTED_BUILD_TOOLS");
+    fn trusted_directory_chain(path: &Path) -> Result<()> {
+        let mut current = path.parent();
+        while let Some(directory) = current {
+            if directory == Path::new("/") {
+                break;
+            }
+            let meta = std::fs::metadata(directory)
+                .with_context(|| format!("reading the directory {}", directory.display()))?;
+            if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                bail!(
+                    "refusing to run a build helper from {}: {} is writable by another account",
+                    path.display(),
+                    directory.display()
+                );
+            }
+            current = directory.parent();
+        }
+        Ok(())
+    }
     if program.contains('/') {
-        return program.to_string();
+        return Ok(program.to_string());
     }
     for directory in BUILD_PATH.split(':') {
         let candidate = Path::new(directory).join(program);
-        if candidate.is_file() {
-            return candidate.to_string_lossy().into_owned();
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
         }
+        if !allow_untrusted && (meta.uid() != 0 || meta.mode() & 0o022 != 0) {
+            bail!(
+                "refusing to run {program} from {}: it is not a root-owned, non-writable file",
+                candidate.display()
+            );
+        }
+        if !allow_untrusted {
+            trusted_directory_chain(&candidate)?;
+        }
+        return Ok(candidate.to_string_lossy().into_owned());
     }
-    program.to_string()
+    // Let the spawn report a missing tool with its own error.
+    Ok(program.to_string())
 }
 
 /// Builds the command with its environment and the landlock tmpdir.
@@ -473,7 +508,7 @@ pub fn capture_unprivileged(
     cwd: &Path,
     credentials: Option<(u32, u32)>,
 ) -> Result<std::process::Output> {
-    let program = resolve_program(program);
+    let program = resolve_program(program)?;
     let mut cmd = Command::new(&program);
     cmd.args(args)
         .current_dir(cwd)

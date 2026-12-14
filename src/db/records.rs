@@ -163,11 +163,14 @@ impl Db {
 
     /// Drops prebuilt-package scopes left by a crashed command. This is only
     /// called after journal recovery while the global state lock is held; a
-    /// fresh command has not set a scope yet, so every remaining row is stale.
+    /// fresh command has not set a scope yet, so every remaining row is stale
+    /// unless its package is still staged for a later activation.
     pub fn clear_protected_scopes(&self) -> Result<usize> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM meta WHERE key LIKE 'protected-scope:%'", [])?)
+        Ok(self.conn.execute(
+            "DELETE FROM meta WHERE key LIKE 'protected-scope:%' \
+             AND substr(key, 17) NOT IN (SELECT name FROM pending_packages)",
+            [],
+        )?)
     }
 
     pub fn adopted_of(&self, pkg: &str) -> Result<Vec<(String, String)>> {
@@ -477,6 +480,37 @@ impl Db {
         Ok(Some(serde_json::from_str(&text)?))
     }
 
+    /// Removes staged paths that activation could not install. The staged
+    /// manifest and its digest are narrowed with the file rows; a partial
+    /// package must not keep claiming files it left untouched.
+    pub fn exclude_pending_paths(
+        &self,
+        pkg: &str,
+        paths: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        for path in paths {
+            self.conn.execute(
+                "DELETE FROM pending_files WHERE pkg = ?1 AND path = ?2",
+                params![pkg, path],
+            )?;
+        }
+        let Some(mut manifest) = self.pending_manifest(pkg)? else {
+            return Ok(());
+        };
+        manifest.files.retain(|file| !paths.contains(&file.path));
+        let canonical = String::from_utf8(manifest.canonical_bytes()?)?;
+        self.conn.execute(
+            "UPDATE pending_packages
+             SET manifest = ?2, manifest_digest = ?3, signature = NULL
+             WHERE name = ?1",
+            params![pkg, canonical, manifest.digest()?],
+        )?;
+        Ok(())
+    }
+
     pub fn pending_owner(&self, path: &str) -> Result<Option<(String, String)>> {
         let mut stmt = self
             .conn
@@ -564,5 +598,45 @@ impl Db {
             out.push(row?);
         }
         Ok(out)
+    }
+}
+
+impl Db {
+    /// Records a payload-derived capability profile. Failure to record is not
+    /// fatal to an install, but the caller reports it.
+    pub fn record_software_profile(
+        &self,
+        name: &str,
+        version: &str,
+        profile: &crate::software_profile::SoftwareProfile,
+        host_support: &str,
+        container_support: &str,
+    ) -> Result<()> {
+        let body = serde_json::to_string(profile)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO software_profiles
+             (name, version, profile, host_support, container_support)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![name, version, body, host_support, container_support],
+        )?;
+        for command in &profile.commands {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO commands
+                 (name, version, host_path, container_path) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    name,
+                    version,
+                    command.path,
+                    format!("/usr/bin/{}", command.name)
+                ],
+            )?;
+        }
+        for unit in &profile.services {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO services (name, version, unit) VALUES (?1, ?2, ?3)",
+                params![name, version, unit],
+            )?;
+        }
+        Ok(())
     }
 }

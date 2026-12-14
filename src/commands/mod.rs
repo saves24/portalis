@@ -159,11 +159,11 @@ mod store_reference_tests {
 
     #[test]
     fn a_runpath_entry_names_the_store_it_lives_in() {
-        let root = Path::new("/usr/portalis/packages");
+        let root = Path::new("/portalis/store");
         assert_eq!(
             crate::install::store_name_under(
                 root,
-                "/usr/portalis/packages/zlib-1.3-abc123/usr/lib",
+                "/portalis/store/zlib-1.3-abc123/usr/lib",
             )
             .as_deref(),
             Some("zlib-1.3-abc123")
@@ -172,7 +172,7 @@ mod store_reference_tests {
 
     #[test]
     fn an_entry_outside_the_store_names_nothing() {
-        let root = Path::new("/usr/portalis/packages");
+        let root = Path::new("/portalis/store");
         assert_eq!(crate::install::store_name_under(root, "/usr/lib"), None);
     }
 
@@ -187,7 +187,7 @@ mod store_reference_tests {
         let live = paths.target_root().join("usr/bin");
         std::fs::create_dir_all(&live).expect("live");
         std::os::unix::fs::symlink(
-            "../../usr/portalis/packages/first-1.0-aaaa/usr/lib/x",
+            "../../portalis/store/first-1.0-aaaa/usr/lib/x",
             live.join("relative"),
         )
         .expect("relative link");

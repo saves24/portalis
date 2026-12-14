@@ -246,6 +246,19 @@ fn push_recorded_target(
     }
 }
 
+/// True when a recorded target names a file inside a store that keeps its files
+/// out of the live tree.
+fn target_in_store_only_store(paths: &Paths, target: &str) -> bool {
+    let Ok(relative) = Path::new(target).strip_prefix(paths.store()) else {
+        return false;
+    };
+    let Some(store_name) = relative.components().next() else {
+        return false;
+    };
+    let store = paths.store().join(store_name.as_os_str());
+    crate::stage::store::store_only(&store)
+}
+
 /// Store directories that something still refers to, plus the number of
 /// unreadable generation manifests and live or recorded references that could
 /// not be inspected. Callers must treat a non-zero count as "unknown".
@@ -276,6 +289,9 @@ pub(crate) fn referenced_stores(paths: &Paths, db: &Db) -> Result<(HashSet<Strin
     }
     let mut unknown = 0usize;
     for (path, link_target, is_symlink) in recorded {
+        if target_in_store_only_store(paths, &link_target) {
+            continue;
+        }
         if push_recorded_target(
             &mut used,
             paths,
@@ -302,13 +318,15 @@ pub(crate) fn referenced_stores(paths: &Paths, db: &Db) -> Result<(HashSet<Strin
 mod activate;
 mod generations;
 mod hooks;
+pub(crate) use hooks::run_profile_hooks;
 pub(crate) mod journal;
 mod links;
 mod marker;
 pub(crate) mod operations;
 mod plan;
 mod preflight;
-mod recovery;
+pub(crate) mod protection;
+pub(crate) mod recovery;
 mod remove;
 mod rollback;
 
@@ -324,6 +342,8 @@ pub(crate) use recovery::recover_before_write;
 /// Ledger kinds a staged entry may carry.
 pub(crate) const KIND_CONFIG: &str = "config";
 pub(crate) const KIND_SYMLINK: &str = "symlink";
+/// A file that stays in the store and gets no live link.
+pub(crate) const KIND_STORE: &str = "store";
 pub use remove::remove;
 pub use rollback::rollback;
 pub use rollback::rollback_version;

@@ -100,7 +100,7 @@ fn removing_a_package_whose_file_is_mapped_is_refused() {
     for _ in 0..60 {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let maps = fs::read_to_string(format!("/proc/{}/maps", holder.id())).unwrap_or_default();
-        if maps.contains("packages/busy-") {
+        if maps.contains("store/busy-") {
             mapped = true;
             break;
         }
@@ -142,17 +142,17 @@ fn a_boot_chain_package_is_not_removed_without_force() {
         "kernelish",
         "1.0",
         "/",
-        "mkdir -p $DESTDIR/boot && cp payload.txt $DESTDIR/boot/kernelish",
+        "mkdir -p $DESTDIR/usr/lib/modules && cp payload.txt $DESTDIR/usr/lib/modules/kernelish",
     );
     assert!(sb
         .ok(&["install", archive.to_str().unwrap()])
         .contains("staged"));
     assert!(
-        !sb.root.join("boot/kernelish").exists(),
+        !sb.root.join("usr/lib/modules/kernelish").exists(),
         "a boot-chain package was written before activation"
     );
     sb.activate_pending();
-    assert!(sb.root.join("boot/kernelish").exists());
+    assert!(sb.root.join("usr/lib/modules/kernelish").exists());
 
     let out = sb.run(&["remove", "kernelish"]);
     let text = format!(
@@ -168,7 +168,7 @@ fn a_boot_chain_package_is_not_removed_without_force() {
         text.contains("boot chain"),
         "the refusal did not name the reason:\n{text}"
     );
-    assert!(sb.root.join("boot/kernelish").exists());
+    assert!(sb.root.join("usr/lib/modules/kernelish").exists());
 
     let out = sb.run(&["remove", "kernelish", "--force"]);
     assert!(
@@ -193,7 +193,7 @@ fn an_unfinished_activation_is_reported() {
     write_unverified_recipe(&sb, "thing", "1.0", &archive);
     sb.ok(&["install", archive.to_str().unwrap()]);
     // what a kill -9 between the first link and the commit leaves behind
-    let marker = sb.root.join("var/portalis/state/activating");
+    let marker = sb.root.join("portalis/db/state/activating");
     fs::write(&marker, b"thing 1.0\n").expect("marker");
 
     let out = sb.run(&["--verify"]);
@@ -232,12 +232,12 @@ fn a_finished_remove_leaves_no_operation_marker() {
     );
     sb.ok(&["install", archive.to_str().unwrap()]);
     sb.ok(&["remove", "clean"]);
-    let marker = sb.root.join("var/portalis/state/operation");
+    let marker = sb.root.join("portalis/db/state/operation");
     assert!(
         !marker.exists(),
         "a finished remove left its operation marker behind"
     );
-    let journals: Vec<String> = fs::read_dir(sb.root.join("var/portalis/journals"))
+    let journals: Vec<String> = fs::read_dir(sb.root.join("portalis/db/state/recovery"))
         .expect("state directory")
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.file_name().to_string_lossy().to_string())
@@ -365,15 +365,15 @@ fn an_activation_that_keeps_an_unmanaged_file_does_not_delete_it() {
         "keptfile",
         "2.0",
         "/usr",
-        "mkdir -p $DESTDIR/usr/share/keptfile $DESTDIR/boot \
+        "mkdir -p $DESTDIR/usr/share/keptfile $DESTDIR/usr/lib/modules \
          && cp payload.txt $DESTDIR/usr/share/keptfile/a.txt \
          && cp payload.txt $DESTDIR/usr/share/keptfile/b.txt \
-         && cp payload.txt $DESTDIR/boot/keptfile",
+         && cp payload.txt $DESTDIR/usr/lib/modules/keptfile",
     );
     let out = sb.ok(&["install", second.to_str().unwrap()]);
     assert!(out.contains("staged"), "expected a staged upgrade:\n{out}");
     assert!(
-        !sb.root.join("boot/keptfile").exists(),
+        !sb.root.join("usr/lib/modules/keptfile").exists(),
         "a staged upgrade wrote its late path before activation"
     );
 
@@ -423,18 +423,18 @@ fn dropping_a_staged_copy_keeps_the_installed_version() {
         .ok(&["install", first.to_str().unwrap()])
         .contains("applied"));
 
-    // the second version writes into /boot and waits for shutdown
+    // the second version writes into a boot-chain path and waits for shutdown
     let second = fixture(
         &sb,
         "dual",
         "2.0",
         "/",
-        "mkdir -p $DESTDIR$PREFIX/share/dual $DESTDIR/boot && cp payload.txt $DESTDIR$PREFIX/share/dual/ && cp payload.txt $DESTDIR/boot/dual",
+        "mkdir -p $DESTDIR$PREFIX/share/dual $DESTDIR/usr/lib/modules && cp payload.txt $DESTDIR$PREFIX/share/dual/ && cp payload.txt $DESTDIR/usr/lib/modules/dual",
     );
     let out = sb.ok(&["install", second.to_str().unwrap()]);
     assert!(out.contains("staged"), "expected a staged upgrade:\n{out}");
     assert!(
-        !sb.root.join("boot/dual").exists(),
+        !sb.root.join("usr/lib/modules/dual").exists(),
         "a staged upgrade wrote its late path before activation"
     );
 
@@ -447,7 +447,7 @@ fn dropping_a_staged_copy_keeps_the_installed_version() {
     assert!(sb.ok(&["--show", "dual"]).contains("1.0"));
     assert!(sb.ok(&["--verify"]).contains("clean"));
     assert!(
-        !sb.root.join("boot/dual").exists(),
+        !sb.root.join("usr/lib/modules/dual").exists(),
         "a staged file was written"
     );
 }
@@ -655,7 +655,7 @@ fn a_staged_package_that_now_requires_a_signature_does_not_reach_the_live_tree()
         "late-signature",
         "1.0",
         "/",
-        "mkdir -p $DESTDIR/boot && cp payload.txt $DESTDIR/boot/late-signature",
+        "mkdir -p $DESTDIR/usr/lib/modules && cp payload.txt $DESTDIR/usr/lib/modules/late-signature",
     );
     let out = sb.ok(&["install", archive.to_str().unwrap()]);
     assert!(out.contains("staged"), "the package was not staged:\n{out}");
@@ -680,7 +680,7 @@ fn a_staged_package_that_now_requires_a_signature_does_not_reach_the_live_tree()
         "the refusal did not name the signature policy:\n{text}"
     );
     assert!(
-        !sb.root.join("boot/late-signature").exists(),
+        !sb.root.join("usr/lib/modules/late-signature").exists(),
         "the staged unsigned package reached the live tree"
     );
 }

@@ -324,6 +324,14 @@ pub(crate) fn member_modes(
     source: &mut std::fs::File,
     creds: Option<(u32, u32)>,
 ) -> Result<Vec<MemberMode>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut magic = [0u8; 4];
+    let read = source.read(&mut magic)?;
+    source.seek(SeekFrom::Start(0))?;
+    if crate::archive::is_zip(&magic[..read]) {
+        return crate::archive::zip_member_modes(source);
+    }
     through_decompressor(source, creds, |reader| {
         let mut reader = reader;
         Ok(crate::tar::members(&mut reader)?

@@ -1,6 +1,7 @@
 //! The per-container permission registry and stored leaf states.
 
 use anyhow::{bail, Context, Result};
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -457,7 +458,13 @@ fn validate_device_path(value: &str) -> Result<String> {
     }
     if matches!(
         canonical.to_string_lossy().as_ref(),
-        "/dev/mem" | "/dev/kmem" | "/dev/port" | "/dev/kcore" | "/dev/kmsg"
+        "/dev/mem"
+            | "/dev/kmem"
+            | "/dev/port"
+            | "/dev/kcore"
+            | "/dev/kmsg"
+            | "/dev/uinput"
+            | "/dev/vhci"
     ) || (canonical.starts_with("/dev/cpu/") && canonical.ends_with("/msr"))
     {
         bail!("this device node is permanently forbidden: {value}");
@@ -726,6 +733,15 @@ fn selected(paths: &Paths, selectors: &[String]) -> Result<Vec<ContainerEntry>> 
     Ok(entries)
 }
 
+struct LauncherChange {
+    qualified: PathBuf,
+    bare: PathBuf,
+    target: String,
+    activate_bare: bool,
+    old_qualified: Option<Vec<u8>>,
+    old_bare: Option<Vec<u8>>,
+}
+
 struct Change {
     entry: ContainerEntry,
     old_manifest: Vec<u8>,
@@ -736,6 +752,7 @@ struct Change {
     qualified_active: bool,
     old_qualified: Option<Vec<u8>>,
     old_bare: Option<Vec<u8>>,
+    command_launchers: Vec<LauncherChange>,
     create_os_release: bool,
 }
 
@@ -748,51 +765,114 @@ where
         bail!("no container selectors");
     }
 
-    // Prepare every change before touching the filesystem. A category or leaf
-    // validation failure therefore leaves all containers unchanged.
+    // Validate and build all changes before writing anything.
+    let all_entries = layout::list_entries(paths)?;
+    let mut planned_bare = BTreeSet::new();
     let mut changes = Vec::new();
     for mut entry in entries {
         let mut next = entry.manifest.clone();
         update(&mut next.permissions)?;
         let policy = next.permissions.policy()?;
         let name = next.plan.metadata.name.clone();
-        let target = next.entry.clone();
         let root = layout::root(paths, &entry.id);
-        let qualified = layout::qualified_launcher(paths, &name, layout::short_id(&entry.id));
-        let bare = layout::bare_launcher(paths, &name);
-        let qualified_active = target.is_some()
-            && layout::active_id(paths, &name)?.as_deref() == Some(entry.id.as_str());
         let manifest_path = layout::manifest_path(paths, &entry.id);
-        let old_manifest = fs::read(&manifest_path)
-            .with_context(|| format!("reading {}", manifest_path.display()))?;
-        let old_qualified = super::install::read_optional_entry(&qualified)?;
-        if old_qualified
-            .as_deref()
-            .is_some_and(|body| !super::install::is_portalis_launcher(body))
-        {
-            bail!(
-                "refusing to replace {}; it is not a Portalis launcher",
-                qualified.display()
-            );
-        }
-        let old_bare = if qualified_active {
-            super::install::read_optional_entry(&bare)?
-        } else {
-            None
-        };
-        if old_bare
-            .as_deref()
-            .is_some_and(|body| !super::install::is_portalis_launcher(body))
-        {
-            bail!(
-                "refusing to replace {}; it is not a Portalis launcher",
-                bare.display()
-            );
-        }
+        let old_manifest = layout::read_manifest_bytes(paths, &entry.id)?;
         let create_os_release = next.permissions.get("system.info.os_release")?
             && !root.join("etc/os-release").exists();
-        if let Some(target) = target {
-            super::launcher::script("container", &name, &root, &target, &policy)?;
+        let mut command_launchers = Vec::new();
+        let mut qualified = PathBuf::new();
+        let mut bare = PathBuf::new();
+        let mut qualified_active = false;
+        let mut old_qualified = None;
+        let mut old_bare = None;
+        if next.commands.is_empty() {
+            let target = next.entry.clone();
+            qualified = layout::qualified_launcher(paths, &name, layout::short_id(&entry.id));
+            bare = layout::launcher_path(paths, &next);
+            qualified_active = target.is_some()
+                && layout::active_id(paths, &name)?.as_deref() == Some(entry.id.as_str());
+            old_qualified = super::install::read_optional_entry(&qualified)?;
+            if old_qualified
+                .as_deref()
+                .is_some_and(|body| !super::install::is_portalis_launcher(body))
+            {
+                bail!(
+                    "refusing to replace {}; it is not a Portalis launcher",
+                    qualified.display()
+                );
+            }
+            old_bare = if qualified_active {
+                super::install::read_optional_entry(&bare)?
+            } else {
+                None
+            };
+            if old_bare
+                .as_deref()
+                .is_some_and(|body| !super::install::is_portalis_launcher(body))
+            {
+                bail!(
+                    "refusing to replace {}; it is not a Portalis launcher",
+                    bare.display()
+                );
+            }
+            if let Some(target) = target {
+                super::launcher::script("container", &name, &root, &target, &policy)?;
+            }
+        } else {
+            let active = layout::active_id(paths, &name)?.as_deref() == Some(entry.id.as_str());
+            for target in layout::launcher_commands(&next) {
+                let Some(command) = layout::command_name(&target) else {
+                    continue;
+                };
+                let qualified_path = layout::command_qualified_launcher(
+                    paths,
+                    &command,
+                    layout::short_id(&entry.id),
+                );
+                let old_qualified = super::install::read_optional_entry(&qualified_path)?;
+                if old_qualified
+                    .as_deref()
+                    .is_some_and(|body| !super::install::is_portalis_launcher(body))
+                {
+                    bail!(
+                        "refusing to replace {}; it is not a Portalis launcher",
+                        qualified_path.display()
+                    );
+                }
+                let bare_path =
+                    super::install::command_bare_path(paths, &next.plan, &target, &command);
+                let mut activate_bare = active
+                    && !super::host_integration::bare_launcher_conflict(
+                        paths,
+                        &command,
+                        &name,
+                        &entry.id,
+                        &all_entries,
+                    )?;
+                if activate_bare && !planned_bare.insert(bare_path.clone()) {
+                    activate_bare = false;
+                }
+                let old_bare = if activate_bare {
+                    super::install::read_optional_entry(&bare_path)?
+                } else {
+                    None
+                };
+                if old_bare
+                    .as_deref()
+                    .is_some_and(|body| !super::install::is_portalis_launcher(body))
+                {
+                    continue;
+                }
+                super::launcher::script("container", &name, &root, &target, &policy)?;
+                command_launchers.push(LauncherChange {
+                    qualified: qualified_path,
+                    bare: bare_path,
+                    target,
+                    activate_bare,
+                    old_qualified,
+                    old_bare,
+                });
+            }
         }
         entry.manifest = next;
         changes.push(Change {
@@ -805,6 +885,7 @@ where
             qualified_active,
             old_qualified,
             old_bare,
+            command_launchers,
             create_os_release,
         });
     }
@@ -816,9 +897,18 @@ where
     let mut journal = super::mutation::MutationJournal::begin(paths, "permissions")?;
     for change in &changes {
         journal.record(paths, &change.manifest_path)?;
-        journal.record(paths, &change.qualified)?;
-        if change.qualified_active {
-            journal.record(paths, &change.bare)?;
+        if !change.command_launchers.is_empty() {
+            for launcher in &change.command_launchers {
+                journal.record(paths, &launcher.qualified)?;
+                if launcher.activate_bare {
+                    journal.record(paths, &launcher.bare)?;
+                }
+            }
+        } else {
+            journal.record(paths, &change.qualified)?;
+            if change.qualified_active {
+                journal.record(paths, &change.bare)?;
+            }
         }
     }
 
@@ -835,24 +925,72 @@ where
                 create_os_release(&layout::root(paths, &change.entry.id))?;
                 created_os_release.push(index);
             }
-            let target = change.entry.manifest.entry.as_deref();
-            if let Some(target) = target {
-                super::install::write_entry_with_policy(
-                    &change.qualified,
+            let root = layout::root(paths, &change.entry.id);
+            if !change.command_launchers.is_empty() {
+                for launcher in &change.command_launchers {
+                    if !launcher.activate_bare {
+                        continue;
+                    }
+                    if let Some(body) = super::install::read_optional_entry(&launcher.bare)? {
+                        if !super::install::is_portalis_launcher(&body) {
+                            bail!(
+                                "refusing to replace {}; it is not a Portalis launcher",
+                                launcher.bare.display()
+                            );
+                        }
+                        if let Some(owner) =
+                            super::host_integration::launcher_owner_id(&body)
+                        {
+                            let same_software = owner == change.entry.id
+                                || all_entries.iter().any(|entry| {
+                                    entry.id == owner
+                                        && entry.manifest.plan.metadata.name
+                                            == change.entry.manifest.plan.metadata.name
+                                });
+                            if !same_software {
+                                bail!(
+                                    "refusing to replace {}; it belongs to another Portalis container",
+                                    launcher.bare.display()
+                                );
+                            }
+                        }
+                    }
+                }
+                let specs: Vec<_> = change
+                    .command_launchers
+                    .iter()
+                    .map(|launcher| super::host_integration::LauncherSpec {
+                        qualified: launcher.qualified.clone(),
+                        bare: Some(launcher.bare.clone()),
+                        target: launcher.target.clone(),
+                        activate_bare: launcher.activate_bare,
+                    })
+                    .collect();
+                super::host_integration::write_launchers(
+                    paths,
+                    &change.entry.id,
+                    &root,
                     &change.entry.manifest.plan.metadata.name,
-                    &layout::root(paths, &change.entry.id),
-                    target,
+                    &specs,
+                    &[],
                     &change.policy,
                 )?;
                 written_entries.push(index);
-                if change.qualified_active {
-                    super::install::write_entry_with_policy(
+            } else {
+                let target = change.entry.manifest.entry.as_deref();
+                if let Some(target) = target {
+                    super::host_integration::write_launcher_pair(
+                        paths,
+                        &change.entry.id,
+                        &change.qualified,
                         &change.bare,
                         &change.entry.manifest.plan.metadata.name,
-                        &layout::root(paths, &change.entry.id),
+                        &root,
                         target,
                         &change.policy,
+                        change.qualified_active,
                     )?;
+                    written_entries.push(index);
                 }
             }
         }
@@ -863,12 +1001,31 @@ where
         let mut rollback_errors = Vec::new();
         for index in written_entries.iter().rev() {
             let change = &changes[*index];
-            if let Err(rollback) = restore(&change.qualified, &change.old_qualified, 0o755) {
-                rollback_errors.push(format!("{}: {rollback:#}", change.qualified.display()));
-            }
-            if change.qualified_active {
-                if let Err(rollback) = restore(&change.bare, &change.old_bare, 0o755) {
-                    rollback_errors.push(format!("{}: {rollback:#}", change.bare.display()));
+            if !change.command_launchers.is_empty() {
+                for launcher in change.command_launchers.iter().rev() {
+                    if let Err(rollback) =
+                        restore(&launcher.qualified, &launcher.old_qualified, 0o755)
+                    {
+                        rollback_errors
+                            .push(format!("{}: {rollback:#}", launcher.qualified.display()));
+                    }
+                    if launcher.activate_bare {
+                        if let Err(rollback) =
+                            restore(&launcher.bare, &launcher.old_bare, 0o755)
+                        {
+                            rollback_errors
+                                .push(format!("{}: {rollback:#}", launcher.bare.display()));
+                        }
+                    }
+                }
+            } else {
+                if let Err(rollback) = restore(&change.qualified, &change.old_qualified, 0o755) {
+                    rollback_errors.push(format!("{}: {rollback:#}", change.qualified.display()));
+                }
+                if change.qualified_active {
+                    if let Err(rollback) = restore(&change.bare, &change.old_bare, 0o755) {
+                        rollback_errors.push(format!("{}: {rollback:#}", change.bare.display()));
+                    }
                 }
             }
         }

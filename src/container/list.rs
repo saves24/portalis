@@ -12,19 +12,33 @@ pub(crate) fn list(paths: &Paths) -> Result<()> {
         return Ok(());
     }
     say!(
-        "{:<32} {:<24} {:<16} ENTRY",
+        "{:<32} {:<24} {:<16} {:<8} ENTRY",
         "SELECTOR",
         "SOFTWARE",
-        "VERSION"
+        "VERSION",
+        "HOST"
     );
     for entry in entries {
         let name = &entry.manifest.plan.metadata.name;
+        let host = match &entry.manifest.runtime_capability {
+            None => "unknown",
+            Some(capability) if capability.host_integration_required() => "pending",
+            Some(_) => "none",
+        };
         say!(
-            "{:<32} {:<24} {:<16} {}",
+            "{:<32} {:<24} {:<16} {:<8} {}",
             layout::selector(name, &entry.id),
             layout::printable(name),
             layout::printable(&entry.manifest.plan.metadata.version),
-            layout::printable(entry.manifest.entry.as_deref().unwrap_or_default())
+            host,
+            layout::printable(&{
+                let commands = layout::launcher_commands(&entry.manifest);
+                match commands.len() {
+                    0 => String::new(),
+                    1 => commands[0].clone(),
+                    count => format!("{count} commands"),
+                }
+            })
         );
     }
     Ok(())

@@ -63,7 +63,7 @@ fn path_mounts() -> Vec<String> {
         bind.push("--tmpfs".into());
         bind.push(crate::paths::ETC_DIR.into());
     }
-    for hidden in ["root", "home", "var/portalis", "usr/portalis"] {
+    for hidden in ["root", "home", "portalis", "var/portalis", "usr/portalis"] {
         let hidden = format!("/{hidden}");
         if std::path::Path::new(&hidden).exists() {
             bind.push("--tmpfs".into());

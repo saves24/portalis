@@ -22,19 +22,19 @@ Portalis не скачивает пакеты и не устанавливает
 Запустите официальный установщик от имени root:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh
 ```
 
 Явная установка последней версии:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh -s -- latest
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh -s -- latest
 ```
 
 Для установки конкретной версии передайте её номер:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh -s -- <version>
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh -s -- <version>
 ```
 
 Проверьте установленную версию:

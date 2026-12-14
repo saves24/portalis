@@ -39,6 +39,9 @@ pub(crate) fn ldconfig_libraries() -> std::collections::HashMap<String, String> 
 /// Fields the manager reads from an ELF file.
 pub(crate) struct ElfInfo {
     pub(crate) bits: u8,
+    pub(crate) machine: u16,
+    pub(crate) e_type: u16,
+    pub(crate) entry: u64,
     pub(crate) needed: Vec<String>,
     pub(crate) runpath: Option<Vec<String>>,
     pub(crate) soname: Option<String>,
@@ -120,11 +123,87 @@ fn parse_elf(bytes: &[u8]) -> Option<ElfInfo> {
     }
     Some(ElfInfo {
         bits: if elf.is_64 { 64 } else { 32 },
+        machine: elf.header.e_machine,
+        e_type: elf.header.e_type,
+        entry: elf.entry,
         needed,
         runpath,
         soname,
         interpreter: elf.interpreter.map(|value| value.to_string()),
     })
+}
+
+/// Host architecture as an ELF machine number, when it is one this build knows.
+fn host_machine() -> Option<u16> {
+    use goblin::elf::header::{
+        EM_386, EM_AARCH64, EM_ARM, EM_LOONGARCH, EM_PPC64, EM_RISCV, EM_S390, EM_X86_64,
+    };
+    match std::env::consts::ARCH {
+        "x86_64" => Some(EM_X86_64),
+        "x86" => Some(EM_386),
+        "aarch64" => Some(EM_AARCH64),
+        "arm" => Some(EM_ARM),
+        "riscv64" => Some(EM_RISCV),
+        "loongarch64" => Some(EM_LOONGARCH),
+        "powerpc64" => Some(EM_PPC64),
+        "s390x" => Some(EM_S390),
+        _ => None,
+    }
+}
+
+/// Reads a bare executable ELF and checks that this host can run it.
+pub(crate) fn runnable_elf(path: &Path) -> Result<Option<ElfInfo>> {
+    use goblin::elf::header::{ET_CORE, ET_DYN, ET_EXEC, ET_REL};
+    if !is_elf(path) {
+        return Ok(None);
+    }
+    let info = elf_info(path).ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot read the ELF header of {} (the file may be larger than 64 MiB)",
+            path.display()
+        )
+    })?;
+    if info.e_type == ET_REL {
+        anyhow::bail!(
+            "{} is a relocatable object, not an executable",
+            path.display()
+        );
+    }
+    if info.e_type == ET_CORE {
+        anyhow::bail!("{} is an ELF core dump, not an executable", path.display());
+    }
+    if info.e_type != ET_EXEC && info.e_type != ET_DYN {
+        anyhow::bail!(
+            "{} is not an executable ELF (e_type {})",
+            path.display(),
+            info.e_type
+        );
+    }
+    if info.e_type == ET_DYN && info.entry == 0 && info.interpreter.is_none() {
+        anyhow::bail!("{} is a shared library, not an executable", path.display());
+    }
+    let host_bits = usize::BITS as u8;
+    if info.bits != host_bits {
+        anyhow::bail!(
+            "{} is a {}-bit ELF, but this host runs {}-bit programs",
+            path.display(),
+            info.bits,
+            host_bits
+        );
+    }
+    match host_machine() {
+        Some(machine) if machine == info.machine => Ok(Some(info)),
+        Some(_) => anyhow::bail!(
+            "{} targets ELF machine {}, but this host is {}",
+            path.display(),
+            info.machine,
+            std::env::consts::ARCH
+        ),
+        None => anyhow::bail!(
+            "cannot check a bare ELF architecture on {}",
+            std::env::consts::ARCH
+        ),
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -261,6 +262,29 @@ fn unwrap_single_directory(stage: &Path) -> Result<()> {
     Ok(())
 }
 
+fn place_bare_elf(source_path: &Path, stage: &Path, file_name: &str) -> Result<()> {
+    let actual = source_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if actual != file_name {
+        bail!("the bare ELF is named {actual}, but the recipe names {file_name}");
+    }
+    crate::elf::runnable_elf(source_path)?
+        .ok_or_else(|| anyhow::anyhow!("{} is not an ELF executable", source_path.display()))?;
+    let destination = stage.join(file_name);
+    fs::copy(source_path, &destination).with_context(|| {
+        format!(
+            "copying {} to {}",
+            source_path.display(),
+            destination.display()
+        )
+    })?;
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("setting the mode of {}", destination.display()))?;
+    Ok(())
+}
+
 pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
     let BinaryJob {
         recipe,
@@ -292,6 +316,12 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
     }
     let stage = work.join("stage");
     fs::create_dir_all(&stage)?;
+    let source_size = fs::metadata(source_path)?.len();
+    let headroom = source_size
+        .saturating_mul(2)
+        .saturating_add(32 * 1024 * 1024)
+        .max(64 * 1024 * 1024);
+    crate::util::ensure_free_space_for(&stage, headroom)?;
     if fs::symlink_metadata(&stage)?.file_type().is_symlink() {
         bail!("binary stage is a symlink; refusing to unpack into it");
     }
@@ -300,7 +330,12 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
     if let Some((uid, gid)) = creds {
         crate::util::chown_tree(work, uid, gid)?;
     }
-    unpack_archive(source, &stage, creds, log)?;
+    let bare_elf = crate::elf::is_elf(source_path);
+    if bare_elf {
+        place_bare_elf(source_path, &stage, &recipe.source.file)?;
+    } else {
+        unpack_archive(source, &stage, creds, log)?;
+    }
     if let Some((uid, _)) = creds {
         crate::util::stop_build_descendants(uid)?;
         // The unpack account owns the workspace root; do not let it replace
@@ -331,6 +366,9 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
         paths.package_store_path(&recipe.package.name, &recipe.package.version, recipe_sha);
     let (setuid, setgid): (&[String], &[String]) = (&recipe.install.setuid, &recipe.install.setgid);
     let files = store::place_store(&stage, &store_path, recipe_sha, setuid, setgid, paths)?;
+    if bare_elf {
+        store::mark_store_only(&store_path)?;
+    }
     let dirs = collect_dirs(&store_path)?;
     let manifest = BuildManifest::prebuilt(recipe, recipe_sha, source_sha, files)
         .with_dirs(dirs)

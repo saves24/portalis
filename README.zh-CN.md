@@ -22,19 +22,19 @@ Portalis 不下载软件包，也不自动安装依赖。软件包需要用户�
 以 root 身份运行官方安装脚本：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh
 ```
 
 显式安装最新版本：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh -s -- latest
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh -s -- latest
 ```
 
 安装指定版本时，传入版本号：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saves24/portalis/main/install.sh | sudo sh -s -- <version>
+curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh | sudo sh -s -- <version>
 ```
 
 安装完成后检查版本：

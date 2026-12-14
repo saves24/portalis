@@ -14,7 +14,8 @@ mod tests;
 pub(crate) use targets::is_protected_link_target;
 pub(crate) use targets::{
     allow_protected_for_prebuilt, allow_protected_for_prebuilt_active, allow_protected_links,
-    allow_protected_paths, is_protected_path, prebuilt_forbidden_path,
+    allow_protected_paths, installed_systemd_unit_name, is_protected_path, is_systemd_unit_file,
+    prebuilt_forbidden_path,
 };
 
 use targets::validate_sensitive_path;
@@ -34,15 +35,21 @@ pub fn validate(recipe: &Recipe, outcome: &BuildOutcome) -> Result<()> {
 pub fn validate_at(recipe: &Recipe, outcome: &BuildOutcome, target_root: &Path) -> Result<()> {
     for file in &outcome.manifest.files {
         validate_path(&file.path)?;
-        validate_sensitive_path(&file.path)?;
+        validate_sensitive_path(&file.path, Some(&recipe.package.name))?;
         validate_privileged(recipe, file)?;
         if let Some(target) = &file.link {
-            validate_link(&file.path, target, target_root, &outcome.store_path)?;
+            validate_link(
+                &file.path,
+                target,
+                target_root,
+                &outcome.store_path,
+                &recipe.package.name,
+            )?;
         }
     }
     for dir in &outcome.manifest.dirs {
         validate_directory_path(&dir.path)?;
-        validate_sensitive_path(&dir.path)?;
+        validate_sensitive_path(&dir.path, Some(&recipe.package.name))?;
     }
     Ok(())
 }
@@ -117,6 +124,7 @@ pub(crate) fn validate_link_target(
     live_path: &str,
     target: &str,
     store_path: Option<&Path>,
+    package: Option<&str>,
 ) -> Result<()> {
     if target.is_empty() || target.chars().any(char::is_control) {
         bail!("link target is empty or holds a control character: {target:?}");
@@ -143,10 +151,17 @@ pub(crate) fn validate_link_target(
         store.as_deref(),
         store_root.as_deref(),
         require_own_store,
+        package,
     )
 }
 
-fn validate_link(path: &str, target: &str, target_root: &Path, store_path: &Path) -> Result<()> {
+fn validate_link(
+    path: &str,
+    target: &str,
+    target_root: &Path,
+    store_path: &Path,
+    package: &str,
+) -> Result<()> {
     let raw_target = target;
     if target.is_empty() || target.chars().any(char::is_control) {
         bail!("manifest link has an invalid target: {path} -> {target:?}");
@@ -167,7 +182,7 @@ fn validate_link(path: &str, target: &str, target_root: &Path, store_path: &Path
     let inside_own_store = Path::new(&target).starts_with(store_path);
     if allow_protected_for_prebuilt_active()
         && !inside_own_store
-        && prebuilt_forbidden_path(&target)
+        && prebuilt_forbidden_path(&target, Some(package))
     {
         bail!(
             "manifest link points at a path reserved for the host or manager: {path} -> {target}"
@@ -186,6 +201,12 @@ fn validate_link(path: &str, target: &str, target_root: &Path, store_path: &Path
     {
         bail!("manifest link points at a protected host path: {path} -> {target}");
     }
-    validate_link_target(target_root, path, raw_target, Some(store_path))?;
+    validate_link_target(
+        target_root,
+        path,
+        raw_target,
+        Some(store_path),
+        Some(package),
+    )?;
     Ok(())
 }

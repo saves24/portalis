@@ -24,7 +24,7 @@ pub(crate) fn recover_before_write(paths: &Paths, db: &Db, discard: bool) -> Res
     clear_activation_marker(paths)?;
     super::operations::recover_operations(db, paths)
         .map_err(|error| blocked("operation", error))?;
-    recover_integrity_records(db).map_err(|error| blocked("integrity record", error))?;
+    recover_integrity_records(db, paths).map_err(|error| blocked("integrity record", error))?;
     db.clear_protected_scopes()
         .map_err(|error| blocked("protected scope cleanup", error))?;
     if restored > 0 {
@@ -37,7 +37,7 @@ pub(crate) fn recover_before_write(paths: &Paths, db: &Db, discard: bool) -> Res
 /// retained generation still carries the same package and the same digest.
 /// Current store contents are deliberately not used as a replacement baseline:
 /// a changed file must not become its own new trust record.
-fn recover_integrity_records(db: &Db) -> Result<usize> {
+fn recover_integrity_records(db: &Db, paths: &Paths) -> Result<usize> {
     let packages = db.packages()?;
     if packages.is_empty() {
         return Ok(0);
@@ -95,7 +95,26 @@ fn recover_integrity_records(db: &Db) -> Result<usize> {
                 restored += 1;
             }
             if files.is_empty() {
+                let recipe = crate::recipe::Recipe::load(&paths.recipe_file(&pkg.name)).ok();
+                let all_preserved = recipe.as_ref().is_some_and(|recipe| {
+                    !manifest.files.is_empty()
+                        && manifest.files.iter().all(|file| {
+                            crate::verify::is_preserved(&recipe.files.preserve, &file.path)
+                        })
+                });
+                if all_preserved {
+                    continue;
+                }
                 for file in &manifest.files {
+                    if let Some((owner, _)) = db.owner(&file.path)? {
+                        if owner != pkg.name {
+                            crate::util::warn(format_args!(
+                                "{} is already recorded by {owner}; its record was not rebuilt from {}'s manifest",
+                                file.path, pkg.name
+                            ));
+                            continue;
+                        }
+                    }
                     let target = match file.link.as_deref() {
                         Some(link) => link.to_string(),
                         None => {

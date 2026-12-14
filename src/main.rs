@@ -1,5 +1,7 @@
+#![allow(dead_code)]
 #[macro_use]
 mod json;
+mod software_profile;
 mod archive;
 mod build;
 mod build_types;
@@ -11,6 +13,7 @@ mod config;
 mod container;
 mod db;
 mod db_edges;
+mod db_schema;
 mod derive;
 mod distro;
 mod elf;
@@ -22,12 +25,14 @@ mod landlock;
 mod landlock_compat;
 mod links;
 mod migration;
+mod portalisd;
 mod paths;
 mod policy;
 mod proc;
 mod query;
 mod recipe;
 mod resolve;
+mod runtime;
 mod scrub;
 mod sign;
 mod stage;
@@ -36,7 +41,7 @@ mod tar;
 mod util;
 mod verify;
 
-use crate::cli::{Cli, Commands, PermissionAction};
+use crate::cli::{Cli, Commands, InstallNames, PermissionAction};
 use crate::commands::clean_cmd;
 use crate::commands::install::{
     install_dispatch, remove_dispatch, upgrade_dispatch, RemoveOptions,
@@ -137,18 +142,33 @@ fn recover_before_write(db: &mut db::Db, paths: &Paths, discard: bool) -> Result
 fn run_query(args: QueryArgs, paths: &Paths, db: &mut db::Db) -> Result<()> {
     if util::env_flag("PORTALIS_APPLY_PENDING") {
         install::activate_pending(db, paths)?;
+        crate::json::done(serde_json::json!({ "kind": "activation" }));
         return Ok(());
     }
-    query_cmd(paths, db, args)
+    query_cmd(paths, db, args)?;
+    crate::json::done(serde_json::json!({ "kind": "query" }));
+    Ok(())
 }
 
 fn dispatch(command: Commands, paths: &Paths, db: &mut db::Db) -> Result<()> {
     match command {
-        Commands::Install { targets, container } => {
-            install_dispatch(targets, container, paths, db)?;
+        Commands::Install {
+            targets,
+            container,
+            name,
+            version,
+        } => {
+            let names = InstallNames { name, version };
+            install_dispatch(targets, container, &names, paths, db)?;
         }
-        Commands::Upgrade { targets, container } => {
-            upgrade_dispatch(targets, container, paths, db)?;
+        Commands::Upgrade {
+            targets,
+            container,
+            name,
+            version,
+        } => {
+            let names = InstallNames { name, version };
+            upgrade_dispatch(targets, container, &names, paths, db)?;
         }
         Commands::Remove {
             name,
@@ -303,6 +323,12 @@ fn permission_request(action: &PermissionAction) -> crate::container::permission
     }
 }
 
+fn warn_runtime_reconcile(paths: &Paths) {
+    for warning in crate::container::runtime_policy::reconcile(paths) {
+        crate::util::warn(format_args!("{warning}"));
+    }
+}
+
 fn dispatch_container_command(command: Option<&Commands>, paths: &Paths) -> Result<bool> {
     match command {
         Some(Commands::Switch {
@@ -316,6 +342,7 @@ fn dispatch_container_command(command: Option<&Commands>, paths: &Paths) -> Resu
             crate::container::remove::recover_pending(paths)?;
             let selector = crate::container::switch::switch(paths, selector)?;
             say!("container {selector}");
+            warn_runtime_reconcile(paths);
             Ok(true)
         }
         Some(Commands::Which {
@@ -355,7 +382,7 @@ fn dispatch_container_command(command: Option<&Commands>, paths: &Paths) -> Resu
                 bail!("--container does not combine with --logs, --store or --backups");
             }
             if *yes {
-                paths.ensure_layout()?;
+                paths.require_initialized()?;
                 let _lock = util::lock_state(paths)?;
                 crate::container::remove::recover_pending(paths)?;
             }
@@ -365,6 +392,7 @@ fn dispatch_container_command(command: Option<&Commands>, paths: &Paths) -> Resu
         Some(Commands::Install {
             targets,
             container: true,
+            ..
         }) => {
             // Source-built containers still need the package database to
             // resolve dependencies; prebuilt formats do not.
@@ -378,15 +406,17 @@ fn dispatch_container_command(command: Option<&Commands>, paths: &Paths) -> Resu
             if crate::cli::install_flags().dry_run {
                 bail!("--dry-run is not supported with --container");
             }
-            paths.ensure_layout()?;
+            paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
             crate::container::remove::recover_pending(paths)?;
             crate::commands::install::install_container_archives(paths, targets.clone())?;
+            warn_runtime_reconcile(paths);
             Ok(true)
         }
         Some(Commands::Upgrade {
             targets,
             container: true,
+            ..
         }) => {
             if !targets.iter().all(|target| {
                 crate::commands::install::is_container_archive(std::path::Path::new(
@@ -398,10 +428,11 @@ fn dispatch_container_command(command: Option<&Commands>, paths: &Paths) -> Resu
             if crate::cli::install_flags().dry_run {
                 bail!("--dry-run is not supported with --container");
             }
-            paths.ensure_layout()?;
+            paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
             crate::container::remove::recover_pending(paths)?;
             crate::commands::install::upgrade_container_archives(paths, targets.clone())?;
+            warn_runtime_reconcile(paths);
             Ok(true)
         }
         Some(Commands::Rollback {
@@ -412,11 +443,12 @@ fn dispatch_container_command(command: Option<&Commands>, paths: &Paths) -> Resu
             let Some(version) = version else {
                 bail!("rollback --container needs a version");
             };
-            paths.ensure_layout()?;
+            paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
             crate::container::remove::recover_pending(paths)?;
             let selector = crate::container::switch::rollback_version(paths, target, version)?;
             say!("switched {selector}");
+            warn_runtime_reconcile(paths);
             Ok(true)
         }
         Some(Commands::Remove {
@@ -432,7 +464,7 @@ fn dispatch_container_command(command: Option<&Commands>, paths: &Paths) -> Resu
                 force: *force,
                 container: true,
             };
-            paths.ensure_layout()?;
+            paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
             crate::container::remove::recover_pending(paths)?;
             crate::commands::install::container_remove(name, &options, paths)?;
@@ -447,6 +479,14 @@ fn run() -> Result<()> {
     util::set_quiet(cli.quiet);
     util::report_security_overrides();
     json::enable(util::env_flag("PORTALIS_JSON"));
+    if cli.version_probe {
+        println!("{} {}", COMMAND_NAME, env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if cli.version {
+        println!("{} {}", COMMAND_NAME, env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if let Some(Commands::LandlockExec {
         root,
         package,
@@ -456,7 +496,18 @@ fn run() -> Result<()> {
     {
         return crate::landlock_compat::exec(root, package, target, args);
     }
+    let paths = Paths::new();
+    paths.validate()?;
+    // Data-root creation belongs to portalisd. CLI commands only require the
+    // marker; they never create or repair the data root by themselves.
+    paths.require_initialized()?;
     check_listing(&cli)?;
+    if util::env_flag("PORTALIS_DRY_RUN") {
+        match cli.command.as_ref() {
+            Some(Commands::Install { .. }) | Some(Commands::Upgrade { .. }) => {}
+            _ => bail!("PORTALIS_DRY_RUN is only supported for install and upgrade"),
+        }
+    }
     if util::env_flag("PORTALIS_APPLY_PENDING") && query_requested(&cli) {
         bail!(
             "PORTALIS_APPLY_PENDING cannot be combined with query flags or commands; \
@@ -466,14 +517,42 @@ fn run() -> Result<()> {
     if cli.discard_recovery && query_requested(&cli) {
         bail!("--discard-recovery cannot be combined with query flags or commands");
     }
+    if cli.discard_recovery {
+        let supported = cli.command.is_none()
+            || matches!(
+                cli.command.as_ref(),
+                Some(Commands::Install {
+                    container: false,
+                    ..
+                }) | Some(Commands::Upgrade {
+                    container: false,
+                    ..
+                }) | Some(Commands::Remove {
+                    container: false,
+                    ..
+                }) | Some(Commands::Rollback {
+                    container: false,
+                    ..
+                })
+            );
+        if !supported {
+            bail!("--discard-recovery cannot be combined with this command");
+        }
+    }
     if let Some(Commands::Config { action }) = &cli.command {
         return crate::config::run(action);
     }
     if cli.discard_recovery && matches!(&cli.command, Some(Commands::Clean { .. })) {
         bail!("--discard-recovery cannot be combined with clean");
     }
-    let paths = Paths::new();
-    paths.validate()?;
+    // These two reads do not use the database or the live tree; keep them
+    // available while a migration is pending or the database is unreadable.
+    if cli.check {
+        return query::check_recipes(&paths);
+    }
+    if let Some(name) = cli.logs.as_deref() {
+        return query::print_logs(&paths, name, cli.tail);
+    }
     if dispatch_container_command(cli.command.as_ref(), &paths)? {
         json::done(serde_json::json!({ "kind": "container" }));
         return Ok(());
@@ -497,7 +576,9 @@ fn run() -> Result<()> {
         }
     }
     if matches!(&cli.command, Some(Commands::Doctor)) {
-        return crate::commands::doctor(&paths);
+        crate::commands::doctor(&paths)?;
+        crate::json::done(serde_json::json!({ "kind": "doctor" }));
+        return Ok(());
     }
     if cli.discard_recovery && clean_preview {
         bail!("--discard-recovery cannot be combined with a clean preview");
@@ -514,7 +595,11 @@ fn run() -> Result<()> {
         (dry_run || cli.command.is_none() || clean_preview || list_command || which_command)
             && !util::env_flag("PORTALIS_APPLY_PENDING")
             && !cli.discard_recovery;
-    if reading && !paths.db_file().exists() {
+    let db_present = match paths.db_file().try_exists() {
+        Ok(present) => present,
+        Err(error) => bail!("cannot inspect {}: {error}", paths.db_file().display()),
+    };
+    if reading && !db_present {
         if clean_preview {
             say!("nothing  to clean");
             return Ok(());
@@ -546,7 +631,7 @@ fn run() -> Result<()> {
         }
     }
     if !reading {
-        paths.ensure_layout()?;
+        paths.require_initialized()?;
     }
     // The write connection migrates the schema; the lock is taken first.
     let _lock = if reading {
@@ -561,7 +646,15 @@ fn run() -> Result<()> {
     if !reading {
         recover_before_write(&mut db, &paths, cli.discard_recovery)?;
     }
-    match cli.command {
+    let reconcile = matches!(
+        &cli.command,
+        Some(Commands::Install { .. })
+            | Some(Commands::Upgrade { .. })
+            | Some(Commands::Rollback { .. })
+            | Some(Commands::Switch { .. })
+    );
+    let command = cli.command;
+    let result = match command {
         Some(command) => dispatch(command, &paths, &mut db),
         None => run_query(
             QueryArgs {
@@ -577,7 +670,11 @@ fn run() -> Result<()> {
             &paths,
             &mut db,
         ),
+    };
+    if result.is_ok() && reconcile {
+        warn_runtime_reconcile(&paths);
     }
+    result
 }
 
 #[cfg(test)]
@@ -611,7 +708,7 @@ mod target_tests {
     fn orphans_are_reported_by_category() {
         let root = std::env::temp_dir().join(format!("portalis-orphans-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("var/portalis/db")).unwrap();
+        std::fs::create_dir_all(root.join("portalis/db")).unwrap();
         let paths = Paths::at(root.clone());
         let db = db::Db::open(&paths, db::Access::Write).unwrap();
 

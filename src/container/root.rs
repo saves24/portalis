@@ -170,6 +170,7 @@ mod tests {
         PlanEntry {
             source: PathBuf::from("/nonexistent"),
             target: target.into(),
+            host_path: None,
             mode,
             kind,
             origin: PlanEntryOrigin::Host,

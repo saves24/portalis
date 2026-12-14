@@ -72,12 +72,39 @@ fn validate_rollback(
         Some(s) => s,
         None => bail!("generation not found: {id}"),
     };
+    let store_only: std::collections::BTreeSet<&str> = state
+        .packages
+        .iter()
+        .filter(|pkg| crate::stage::store::store_only(Path::new(&pkg.store_path)))
+        .map(|pkg| pkg.name.as_str())
+        .collect();
+    for file in &state.files {
+        if file.sha256.is_empty() || !Path::new(&file.link_target).is_absolute() {
+            continue;
+        }
+        if !Path::new(&file.link_target).exists() {
+            bail!(
+                "generation {id} references a store file that no longer exists: {}",
+                file.link_target
+            );
+        }
+    }
     let desired: std::collections::BTreeMap<String, String> = state
         .files
         .iter()
+        .filter(|file| !store_only.contains(file.pkg.as_str()))
         .map(|f| (f.path.clone(), f.link_target.clone()))
         .collect();
-    let current = db.current_files()?;
+    let mut current = Vec::new();
+    for row in db.current_files()? {
+        let current_store_only = db
+            .package(&row.pkg)?
+            .map(|pkg| crate::stage::store::store_only(Path::new(&pkg.store_path)))
+            .unwrap_or(false);
+        if !current_store_only {
+            current.push(row);
+        }
+    }
     refuse_busy_rollback(id, &current, &desired, paths)?;
     Ok((state, desired, current))
 }
@@ -194,7 +221,25 @@ pub fn rollback(id: i64, db: &mut Db, paths: &Paths) -> Result<()> {
     ) {
         Ok(recovery) => recovery,
         Err((error, _keep_marker)) => {
-            return Err(error);
+            // The live tree was already rewritten; bring the links back in
+            // step with whichever database state won before reporting.
+            if let Err(repair) = repair_links(db, paths) {
+                if let Some(journal) = record.take() {
+                    journal.keep();
+                }
+                return Err(error.context(format!(
+                    "rollback failed and the links could not be reconciled: {repair:#}"
+                )));
+            }
+            if let Some(journal) = record.take() {
+                journal.keep();
+            }
+            if let Err(error) = crate::install::reindex(db, paths) {
+                crate::util::warn(format_args!("derived tables not rebuilt: {error}"));
+            }
+            return Err(error.context(
+                "rollback did not finish; links were rebuilt from the database and the operation record was kept for recovery",
+            ));
         }
     };
     commit_generation(
@@ -259,6 +304,10 @@ fn reapply_links(
         .iter()
         .map(|file| (file.path.as_str(), file.link_target.as_str()))
         .collect();
+    let current_files: std::collections::BTreeMap<&str, &crate::db::FileRow> = current
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect();
     let mut unlinked: Vec<(String, String)> = Vec::new();
     for file in current {
         if desired.contains_key(&file.path) {
@@ -273,6 +322,21 @@ fn reapply_links(
                 if current_target.as_str() != file.link_target.as_str() {
                     say!("skip     {} (user owned symlink)", file.path);
                     continue;
+                }
+                if crate::policy::is_systemd_unit_file(&file.path) {
+                    let state = crate::install::protection::unit_state(
+                        target_root,
+                        &file.path,
+                        &file.sha256,
+                        &file.link_target,
+                    );
+                    if !matches!(state, crate::install::protection::UnitState::Pristine) {
+                        say!(
+                            "skip     {} (systemd unit may have been modified or is uncertain)",
+                            file.path
+                        );
+                        continue;
+                    }
                 }
                 if let Some(journal) = record.as_mut() {
                     journal.record(&super::journal::Entry {
@@ -291,6 +355,34 @@ fn reapply_links(
     let mut linked: Vec<String> = Vec::new();
     for (path, link_target) in desired {
         let live = live_path(target_root, path);
+        // A rollback must not replace a unit the user may have edited through
+        // the link. Compare against the current package's recorded digest, not
+        // only against the generation's link target.
+        if crate::policy::is_systemd_unit_file(path) {
+            let state = match current_files.get(path.as_str()) {
+                Some(row) => crate::install::protection::unit_state(
+                    target_root,
+                    path,
+                    &row.sha256,
+                    &row.link_target,
+                ),
+                None => match fs::symlink_metadata(&live) {
+                    Ok(_) => crate::install::protection::UnitState::Unknown,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        crate::install::protection::UnitState::Missing
+                    }
+                    Err(_) => crate::install::protection::UnitState::Unknown,
+                },
+            };
+            if !matches!(
+                state,
+                crate::install::protection::UnitState::Missing
+                    | crate::install::protection::UnitState::Pristine
+            ) {
+                say!("skip     {path} (systemd unit may have been modified or is uncertain)");
+                continue;
+            }
+        }
         if let Ok(meta) = fs::symlink_metadata(&live) {
             if !meta.file_type().is_symlink() {
                 say!("skip     {path} (user owned file)");
@@ -330,7 +422,13 @@ fn reapply_links(
         let store = link_target
             .strip_suffix(path.as_str())
             .map(std::path::PathBuf::from);
-        crate::policy::validate_link_target(target_root, path, link_target, store.as_deref())?;
+        crate::policy::validate_link_target(
+            target_root,
+            path,
+            link_target,
+            store.as_deref(),
+            None,
+        )?;
         if let Err(error) = safe_symlink(target_root, path, link_target) {
             // Links created by this attempt are dropped, then the ones it removed
             // are recreated.
@@ -340,9 +438,14 @@ fn reapply_links(
                 }
             }
             for (old_path, old_target) in unlinked.iter().rev() {
-                if let Err(cleanup) =
-                    crate::policy::validate_link_target(target_root, old_path, old_target, None)
-                        .and_then(|()| safe_symlink(target_root, old_path, old_target))
+                if let Err(cleanup) = crate::policy::validate_link_target(
+                    target_root,
+                    old_path,
+                    old_target,
+                    None,
+                    None,
+                )
+                .and_then(|()| safe_symlink(target_root, old_path, old_target))
                 {
                     crate::util::warn(format_args!("{old_path} was not pointed back: {cleanup:#}"));
                 }

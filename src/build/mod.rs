@@ -556,7 +556,7 @@ mod tests {
         let work = paths.state_dir().join("build-RPATH");
         let stage = work.join("stage");
         std::fs::create_dir_all(stage.join("usr/bin")).expect("stage dir");
-        let store = root.path().join("usr/portalis/packages/git-1.0");
+        let store = root.path().join("portalis/store/git-1.0");
         let binary = stage.join("usr/bin/git");
         let mut payload = b"\x7fELF".to_vec();
         payload.extend_from_slice(format!("{}/usr/lib", store.display()).as_bytes());

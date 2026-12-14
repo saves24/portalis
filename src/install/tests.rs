@@ -133,6 +133,341 @@ fn an_operation_journal_uses_the_common_header() {
 }
 
 #[test]
+fn a_failed_operation_journal_leaves_the_old_package_active() {
+    use crate::recipe::{BuildManifest, Hooks, ManifestFile};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let paths = Paths::at(root);
+    paths.ensure_layout().expect("layout");
+    let old_store = paths.store().join("pkg-1.0-old");
+    let new_store = paths.store().join("pkg-2.0-new");
+    fs::create_dir_all(old_store.join("usr/bin")).expect("old store");
+    fs::create_dir_all(new_store.join("usr/bin")).expect("new store");
+    let old_file = old_store.join("usr/bin/app");
+    let new_file = new_store.join("usr/bin/new");
+    fs::write(&old_file, b"old").expect("old binary");
+    fs::write(&new_file, b"new").expect("new binary");
+    fs::create_dir_all(root.join("usr/bin")).expect("live bin");
+    std::os::unix::fs::symlink(&old_file, root.join("usr/bin/app")).expect("old link");
+
+    let mut db = Db::open(&paths, crate::db::Access::Write).expect("db");
+    db.conn
+        .execute(
+            "INSERT INTO packages (name, version, store_path, recipe_sha256, manifest_digest, \
+             installed_at, build_log) VALUES ('pkg', '1.0', ?1, ?2, '', 'now', 'log')",
+            rusqlite::params![old_store.to_string_lossy().to_string(), "a".repeat(64)],
+        )
+        .expect("old package row");
+    let old_entry = ManifestFile {
+        path: "/usr/bin/app".into(),
+        sha256: crate::util::sha256_file(&old_file).expect("old sha"),
+        mode: 0o755,
+        link: None,
+    };
+    db.insert_file("pkg", &old_entry, old_file.to_str().expect("old target"))
+        .expect("old file row");
+
+    let manifest = BuildManifest {
+        patches: Vec::new(),
+        name: "pkg".into(),
+        version: "2.0".into(),
+        recipe_sha256: "b".repeat(64),
+        source_sha256: "c".repeat(64),
+        archive_sha256: String::new(),
+        cflags: String::new(),
+        rustflags: String::new(),
+        rpath: Vec::new(),
+        network: false,
+        writable: Vec::new(),
+        read: Vec::new(),
+        confinement: "none".into(),
+        check_command: None,
+        check_timeout: None,
+        check_required: None,
+        files: vec![ManifestFile {
+            path: "/usr/bin/new".into(),
+            sha256: crate::util::sha256_file(&new_file).expect("new sha"),
+            mode: 0o755,
+            link: None,
+        }],
+        dirs: Vec::new(),
+    };
+    db.stage_package(
+        &manifest,
+        new_store.to_str().expect("new store"),
+        "log",
+        None,
+        &Hooks::default(),
+        false,
+    )
+    .expect("staged package");
+    db.stage_file(
+        "pkg",
+        &manifest.files[0],
+        new_file.to_str().expect("new target"),
+        "file",
+    )
+    .expect("staged file");
+
+    super::operations::fail_next_operation_begin();
+    let error = super::activate_pending_named(&mut db, &paths, "pkg")
+        .expect_err("activation succeeded despite the failed operation journal");
+    assert!(format!("{error:#}").contains("injected"), "{error:#}");
+
+    let current = db.package("pkg").expect("package query").expect("package");
+    assert_eq!(
+        current.version, "1.0",
+        "the failed activation committed the new version"
+    );
+    assert_eq!(
+        fs::read_link(root.join("usr/bin/app")).expect("old link"),
+        old_file,
+        "the failed activation changed the active link"
+    );
+    assert!(
+        !root.join("usr/bin/new").exists(),
+        "the failed activation left its new link behind"
+    );
+}
+
+struct ActivationTrace {
+    _dir: tempfile::TempDir,
+    paths: Paths,
+    db: Db,
+    old_store: PathBuf,
+}
+
+fn activation_trace(old_files: &[&str], new_files: &[&str]) -> ActivationTrace {
+    use crate::db::Access;
+    use crate::recipe::{BuildManifest, Hooks, ManifestFile};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let paths = Paths::at(root);
+    paths.ensure_layout().expect("layout");
+    let old_store = paths.store().join("pkg-1.0-old");
+    let new_store = paths.store().join("pkg-2.0-new");
+    fs::create_dir_all(&old_store).expect("old store");
+    fs::create_dir_all(&new_store).expect("new store");
+    let db = Db::open(&paths, Access::Write).expect("db");
+    db.conn
+        .execute(
+            "INSERT INTO packages (name, version, store_path, recipe_sha256, manifest_digest, \
+             installed_at, build_log) VALUES ('pkg', '1.0', ?1, ?2, '', 'now', 'log')",
+            rusqlite::params![old_store.to_string_lossy().to_string(), "a".repeat(64)],
+        )
+        .expect("old package row");
+
+    for path in old_files {
+        let relative = path.trim_start_matches('/');
+        let file = old_store.join(relative);
+        fs::create_dir_all(file.parent().expect("old parent")).expect("old parent");
+        fs::write(&file, b"old").expect("old file");
+        let live = root.join(relative);
+        fs::create_dir_all(live.parent().expect("live parent")).expect("live parent");
+        std::os::unix::fs::symlink(&file, &live).expect("old link");
+        let entry = ManifestFile {
+            path: (*path).to_string(),
+            sha256: crate::util::sha256_file(&file).expect("old sha"),
+            mode: 0o755,
+            link: None,
+        };
+        db.insert_file("pkg", &entry, file.to_str().expect("old target"))
+            .expect("old file row");
+    }
+
+    let mut new_manifest_files = Vec::new();
+    for path in new_files {
+        let relative = path.trim_start_matches('/');
+        let file = new_store.join(relative);
+        fs::create_dir_all(file.parent().expect("new parent")).expect("new parent");
+        fs::write(&file, b"new").expect("new file");
+        new_manifest_files.push(ManifestFile {
+            path: (*path).to_string(),
+            sha256: crate::util::sha256_file(&file).expect("new sha"),
+            mode: 0o755,
+            link: None,
+        });
+    }
+    let manifest = BuildManifest {
+        patches: Vec::new(),
+        name: "pkg".into(),
+        version: "2.0".into(),
+        recipe_sha256: "b".repeat(64),
+        source_sha256: "c".repeat(64),
+        archive_sha256: String::new(),
+        cflags: String::new(),
+        rustflags: String::new(),
+        rpath: Vec::new(),
+        network: false,
+        writable: Vec::new(),
+        read: Vec::new(),
+        confinement: "none".into(),
+        check_command: None,
+        check_timeout: None,
+        check_required: None,
+        files: new_manifest_files,
+        dirs: Vec::new(),
+    };
+    db.stage_package(
+        &manifest,
+        new_store.to_str().expect("new store"),
+        "log",
+        None,
+        &Hooks::default(),
+        false,
+    )
+    .expect("staged package");
+    for file in &manifest.files {
+        let relative = file.path.trim_start_matches('/');
+        db.stage_file(
+            "pkg",
+            file,
+            new_store.join(relative).to_str().expect("new target"),
+            "file",
+        )
+        .expect("staged file");
+    }
+
+    ActivationTrace {
+        _dir: dir,
+        paths,
+        db,
+        old_store,
+    }
+}
+
+fn has_operation_journal(paths: &Paths) -> bool {
+    fs::read_dir(paths.journals_dir())
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("operation-journal-")
+            })
+        })
+        .unwrap_or(false)
+}
+
+#[test]
+fn a_cleanup_failure_restores_the_deleted_old_link_and_keeps_the_old_version() {
+    let mut trace = activation_trace(&["/usr/bin/app"], &["/usr/bin/new"]);
+    super::activate::fail_after_dropped(1);
+    let error = super::activate_pending_named(&mut trace.db, &trace.paths, "pkg")
+        .expect_err("the injected cleanup failure was swallowed");
+    assert!(format!("{error:#}").contains("injected"), "{error:#}");
+
+    let current = trace
+        .db
+        .package("pkg")
+        .expect("package query")
+        .expect("package");
+    assert_eq!(
+        current.version, "1.0",
+        "the failed activation changed the version"
+    );
+    assert_eq!(
+        fs::read_link(trace.paths.target_root().join("usr/bin/app")).expect("old link"),
+        trace.old_store.join("usr/bin/app"),
+        "the deleted old link was not restored"
+    );
+    assert!(
+        !trace.paths.target_root().join("usr/bin/new").exists(),
+        "the failed activation left its new link behind"
+    );
+    assert!(
+        has_operation_journal(&trace.paths),
+        "the failed cleanup left no operation journal"
+    );
+    assert!(
+        trace.paths.activation_marker().exists(),
+        "the failed activation removed its recovery marker"
+    );
+
+    recover_before_write(&trace.paths, &trace.db, false).expect("recovery");
+    let applied = super::activate_pending_named(&mut trace.db, &trace.paths, "pkg")
+        .expect("retry activation");
+    assert_eq!(applied, 1, "the retry did not activate the package");
+    let current = trace
+        .db
+        .package("pkg")
+        .expect("package query")
+        .expect("package");
+    assert_eq!(
+        current.version, "2.0",
+        "the retry did not commit the new version"
+    );
+    assert!(
+        !trace.paths.target_root().join("usr/bin/app").exists(),
+        "the retry left an old link behind"
+    );
+    assert!(
+        trace.paths.target_root().join("usr/bin/new").exists(),
+        "the retry did not install the new link"
+    );
+    assert!(
+        !trace.paths.activation_marker().exists(),
+        "the retry left its activation marker"
+    );
+}
+
+#[test]
+fn a_commit_failure_rolls_back_the_activation_and_keeps_a_replayable_record() {
+    let mut trace = activation_trace(&["/usr/bin/app"], &["/usr/bin/new"]);
+    crate::db::fail_next_commit();
+    let error = super::activate_pending_named(&mut trace.db, &trace.paths, "pkg")
+        .expect_err("the injected commit failure was swallowed");
+    assert!(format!("{error:#}").contains("injected"), "{error:#}");
+
+    let current = trace
+        .db
+        .package("pkg")
+        .expect("package query")
+        .expect("package");
+    assert_eq!(
+        current.version, "1.0",
+        "the failed commit changed the version"
+    );
+    assert_eq!(
+        fs::read_link(trace.paths.target_root().join("usr/bin/app")).expect("old link"),
+        trace.old_store.join("usr/bin/app"),
+        "the old link was not restored after the commit failure"
+    );
+    assert!(
+        !trace.paths.target_root().join("usr/bin/new").exists(),
+        "the failed commit left its new link behind"
+    );
+    assert!(
+        has_operation_journal(&trace.paths),
+        "the failed commit left no operation journal"
+    );
+
+    recover_before_write(&trace.paths, &trace.db, false).expect("recovery");
+    let applied = super::activate_pending_named(&mut trace.db, &trace.paths, "pkg")
+        .expect("retry activation");
+    assert_eq!(applied, 1, "the retry did not activate the package");
+    let current = trace
+        .db
+        .package("pkg")
+        .expect("package query")
+        .expect("package");
+    assert_eq!(
+        current.version, "2.0",
+        "the retry did not commit the new version"
+    );
+    assert!(
+        trace.paths.target_root().join("usr/bin/new").exists(),
+        "the retry did not install the new link"
+    );
+    assert!(
+        !has_operation_journal(&trace.paths),
+        "the successful retry left an operation journal"
+    );
+}
+
+#[test]
 fn a_path_whose_backup_is_missing_is_left_alone() {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path();
@@ -354,11 +689,11 @@ fn a_hook_that_cannot_start_is_reported() {
 
 #[test]
 fn a_backup_path_never_escapes_the_backup_directory() {
-    let backup_root = Path::new("/var/portalis/backup");
+    let backup_root = Path::new("/portalis/archive/configs");
     for path in ["/etc/rpc", "etc/rpc", "/usr/lib/libc.so.6"] {
         let backup = backup_root.join(path.trim_start_matches('/'));
         assert!(
-            backup.starts_with("/var/portalis/backup/"),
+            backup.starts_with("/portalis/archive/configs/"),
             "{path} produced {backup:?}"
         );
     }
@@ -389,11 +724,11 @@ fn elf_info_reads_the_running_binary() {
 
 #[test]
 fn runpath_entries_reaching_host_library_dirs_are_not_isolated() {
-    let store = PathBuf::from("/usr/portalis/packages/pkg-1.0-abcdef123456");
+    let store = PathBuf::from("/portalis/store/pkg-1.0-abcdef123456");
     let host = vec![PathBuf::from("/usr/lib"), PathBuf::from("/usr/lib64")];
     assert!(crate::elf::runpath_is_isolated(
         &store,
-        "/usr/portalis/packages/pkg-1.0-abcdef123456/usr/lib",
+        "/portalis/store/pkg-1.0-abcdef123456/usr/lib",
         &host
     ));
     assert!(!crate::elf::runpath_is_isolated(
@@ -427,7 +762,7 @@ fn live_paths_are_derived_from_store_locations() {
     assert_eq!(
         crate::proc::live_from_store(
             &paths,
-            "/usr/portalis/packages/systemd-261.2-abc/usr/lib/systemd/systemd"
+            "/portalis/store/systemd-261.2-abc/usr/lib/systemd/systemd"
         ),
         Some("/usr/lib/systemd/systemd".into())
     );
@@ -470,7 +805,7 @@ fn a_failed_remove_recreates_the_links_it_deleted() {
         "store/x/bin".to_string(),
         0o755u32,
     )];
-    let (relinked, skipped) = relink_after_failed_remove(&root, &files);
+    let (relinked, skipped) = relink_after_failed_remove(&root, &files, false);
     assert_eq!(
         (relinked, skipped),
         (1, 0),
@@ -495,7 +830,7 @@ fn a_restored_original_survives_a_failed_remove() {
         "store/conf".to_string(),
         0o644u32,
     )];
-    let (relinked, skipped) = relink_after_failed_remove(&root, &files);
+    let (relinked, skipped) = relink_after_failed_remove(&root, &files, false);
     assert_eq!(
         (relinked, skipped),
         (0, 1),
@@ -544,7 +879,7 @@ fn only_theme_directories_under_share_are_accepted() {
 
 #[test]
 fn a_link_that_cannot_be_read_makes_the_scan_inconclusive() {
-    let store = Path::new("/usr/portalis/packages");
+    let store = Path::new("/portalis/store");
     let link = Path::new("/usr/bin/tool");
     for kind in [
         std::io::ErrorKind::PermissionDenied,

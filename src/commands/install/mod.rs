@@ -2,7 +2,7 @@
 
 use crate::build;
 use crate::check;
-use crate::cli::{install_flags, InstallFlags};
+use crate::cli::{install_flags, InstallFlags, InstallNames};
 use crate::commands::{housekeeping, report_reclaimable_stores, store_in_use};
 use crate::db;
 use crate::elf;
@@ -41,7 +41,7 @@ fn apply_pending_pin(
     pending: &PendingRecipe,
     update_pin: bool,
 ) -> Result<()> {
-    if recipe.source.sha256 != pending.sha && !update_pin {
+    if recipe.source.sha256 != pending.sha && !update_pin && !pending.follow_source {
         let version_note = match &pending.version {
             Some(version) if *version != recipe.package.version => format!(
                 "\n  the recipe pins version {}, this archive is {}",
@@ -83,6 +83,7 @@ fn resolve_install(
     target: &str,
     flags: &InstallFlags,
     mode: HostMode,
+    names: &InstallNames,
 ) -> Result<ResolvedInstall> {
     let archive_input = std::path::Path::new(target);
     let (archive_sha256, archive_copy) = if archive_input.is_file() {
@@ -102,7 +103,7 @@ fn resolve_install(
         .map(|copy| copy.archive.as_path())
         .unwrap_or(archive_input);
     let (name, derived, pending_recipe, sidecar, recipe_temporary) = if archive_copy.is_some() {
-        crate::resolve::resolve_target_from(paths, target, content, flags.keep_privileged)?
+        crate::resolve::resolve_target_from(paths, target, content, flags.keep_privileged, names)?
     } else {
         resolve_target(paths, target, flags.keep_privileged)?
     };
@@ -173,6 +174,7 @@ fn resolve_install(
     if let Some(derived) = &derived {
         payload.path = derived.temporary.then(|| derived.payload.clone());
         payload.work = Some(derived.work.clone());
+        warn_deb_compatibility(derived, mode);
     }
     if derived.is_some() && flags.local {
         bail!("{name} is a prebuilt package; --local compiler flags do not apply");
@@ -239,6 +241,30 @@ fn resolve_install(
         recipe_temporary,
         archive_copy,
     ))
+}
+
+fn warn_deb_compatibility(derived: &crate::derive::Derived, mode: HostMode) {
+    if derived.deb_depends.is_empty() && derived.deb_maintainer_scripts.is_empty() {
+        return;
+    }
+    let package = &derived.recipe.package;
+    if mode != HostMode::Container && !derived.deb_depends.is_empty() {
+        crate::util::warn(format_args!(
+            "Debian Depends/Pre-Depends for {} {} are not installed automatically: {}; \
+             install the required packages separately if they are not already present",
+            package.name,
+            package.version,
+            derived.deb_depends.join("; ")
+        ));
+    }
+    if !derived.deb_maintainer_scripts.is_empty() {
+        crate::util::warn(format_args!(
+            "Debian maintainer scripts for {} {} are present but are not executed: {}",
+            package.name,
+            package.version,
+            derived.deb_maintainer_scripts.join(", ")
+        ));
+    }
 }
 
 fn dependency_stores(
@@ -407,7 +433,10 @@ fn report_install_plan(
             *top_level.entry(component).or_default() += 1;
         }
     }
-    let locations = if top_level.is_empty() {
+    let store_only = crate::stage::store::store_only(&outcome.store_path);
+    let locations = if store_only {
+        format!("store only ({})", outcome.store_path.display())
+    } else if top_level.is_empty() {
         "none".to_string()
     } else {
         top_level.keys().cloned().collect::<Vec<_>>().join(", ")
@@ -486,18 +515,42 @@ fn report_activation(
             "applied": false,
         }));
     } else if install::activate_pending_named(db, paths, &recipe.package.name)? > 0 {
+        let units = installed_systemd_units(db, paths, &recipe.package.name)?;
+        let expected_units = outcome
+            .manifest
+            .files
+            .iter()
+            .filter_map(|file| crate::policy::installed_systemd_unit_name(&file.path))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let complete = units.len() == expected_units;
+        let installed_files = db.files_of(&recipe.package.name)?.len();
         say!(
             "applied  {} {} from {}",
             recipe.package.name,
             recipe.package.version,
             outcome.store_path.display()
         );
+        if !complete {
+            say!(
+                "         {} systemd unit(s) were not installed; the package is incomplete",
+                expected_units.saturating_sub(units.len())
+            );
+        }
+        if !units.is_empty() {
+            say!("Installed systemd units:");
+            for unit in &units {
+                say!("  {unit}");
+            }
+        }
         json::done(serde_json::json!({
             "package": recipe.package.name,
             "version": recipe.package.version,
             "store": outcome.store_path.display().to_string(),
-            "files": outcome.manifest.files.len(),
+            "files": installed_files,
             "applied": true,
+            "complete": complete,
+            "systemd_units": units,
         }));
     } else {
         // the activation kept the package staged and said why
@@ -509,6 +562,24 @@ fn report_activation(
         }));
     }
     Ok(())
+}
+
+/// Unit names whose live link exists for this package. Skipped units are not
+/// in the ledger, so they are not reported as installed.
+fn installed_systemd_units(db: &db::Db, paths: &Paths, package: &str) -> Result<Vec<String>> {
+    let root = paths.target_root();
+    let mut units = Vec::new();
+    for (path, _sha, _target, _mode) in db.files_of(package)? {
+        let Some(name) = crate::policy::installed_systemd_unit_name(&path) else {
+            continue;
+        };
+        if crate::links::live_path(&root, &path).exists() {
+            units.push(name);
+        }
+    }
+    units.sort();
+    units.dedup();
+    Ok(units)
 }
 
 fn finish_pending_recipe(pending: Option<&PendingRecipe>) {
@@ -535,12 +606,22 @@ fn finish_pending_recipe(pending: Option<&PendingRecipe>) {
     }
 }
 
-pub(crate) fn install_cmd(paths: &Paths, db: &mut db::Db, target: String) -> Result<()> {
-    install_cmd_mode(paths, db, target, HostMode::Install)
+pub(crate) fn install_cmd(
+    paths: &Paths,
+    db: &mut db::Db,
+    target: String,
+    names: &InstallNames,
+) -> Result<()> {
+    install_cmd_mode(paths, db, target, names, HostMode::Install)
 }
 
-pub(crate) fn upgrade_cmd(paths: &Paths, db: &mut db::Db, target: String) -> Result<()> {
-    install_cmd_mode(paths, db, target, HostMode::Upgrade)
+pub(crate) fn upgrade_cmd(
+    paths: &Paths,
+    db: &mut db::Db,
+    target: String,
+    names: &InstallNames,
+) -> Result<()> {
+    install_cmd_mode(paths, db, target, names, HostMode::Upgrade)
 }
 
 fn require_prebuilt_trust(
@@ -574,7 +655,13 @@ fn require_prebuilt_trust(
     Ok(())
 }
 
-fn install_cmd_mode(paths: &Paths, db: &mut db::Db, target: String, mode: HostMode) -> Result<()> {
+fn install_cmd_mode(
+    paths: &Paths,
+    db: &mut db::Db,
+    target: String,
+    names: &InstallNames,
+    mode: HostMode,
+) -> Result<()> {
     // the command line only names the archive; every mode that changes what an
     // install accepts is set where the other internal switches live
     let flags = install_flags();
@@ -589,7 +676,7 @@ fn install_cmd_mode(paths: &Paths, db: &mut db::Db, target: String, mode: HostMo
         archive_sha256,
         _recipe_temporary,
         _archive_copy,
-    ) = resolve_install(paths, db, &target, &flags, mode)?;
+    ) = resolve_install(paths, db, &target, &flags, mode, names)?;
     if recipe.source.kind == "binary" {
         require_prebuilt_trust(
             paths,
@@ -637,6 +724,22 @@ fn install_cmd_mode(paths: &Paths, db: &mut db::Db, target: String, mode: HostMo
         allow_path_leak: flags.allow_path_leak,
         db,
     })?;
+    let profile = crate::software_profile::SoftwareProfile::from_manifest(
+        &recipe.package.name,
+        &recipe.package.version,
+        &outcome.manifest,
+        &outcome.store_path,
+    )?;
+    say!("profile  {}", profile.summary());
+    if let Err(error) = db.record_software_profile(
+        &recipe.package.name,
+        &recipe.package.version,
+        &profile,
+        &format!("{:?}", profile.host_support),
+        &format!("{:?}", profile.container_support),
+    ) {
+        crate::util::warn(format_args!("software profile was not recorded: {error:#}"));
+    }
     let result = (|| -> Result<()> {
         policy::validate_at(&recipe, &outcome, &paths.target_root())?;
         check::run(&recipe, &outcome, paths, &check_stores)?;
@@ -682,6 +785,9 @@ fn install_cmd_mode(paths: &Paths, db: &mut db::Db, target: String, mode: HostMo
             &install::InstallOptions { force: flags.force },
             signature.as_deref(),
         )?;
+        for warning in crate::install::run_profile_hooks(&profile, &paths.target_root()) {
+            crate::util::warn(format_args!("{warning}"));
+        }
         if recipe.source.kind == "binary"
             && db
                 .package(&recipe.package.name)?
@@ -782,6 +888,48 @@ fn report_container(paths: &Paths, installed: &crate::container::install::Instal
     if let Some(entry) = &installed.entry {
         say!("entry     {}", crate::container::layout::printable(entry));
     }
+    if let Ok(manifest) = crate::container::layout::read_manifest(paths, &installed.id) {
+        if let Some(capability) = manifest.runtime_capability.as_ref() {
+            if capability.command_count > 1 {
+                say!(
+                    "commands  {} executable command(s) exposed as host launchers",
+                    capability.command_count
+                );
+            }
+            if capability.host_integration_required() {
+                let mut pending = Vec::new();
+                if !capability.services.is_empty() {
+                    pending.push(format!("{} service unit(s)", capability.services.len()));
+                }
+                if !capability.sysusers.is_empty() {
+                    pending.push(format!("{} sysusers file(s)", capability.sysusers.len()));
+                }
+                if !capability.tmpfiles.is_empty() {
+                    pending.push(format!("{} tmpfiles file(s)", capability.tmpfiles.len()));
+                }
+                if !capability.udev.is_empty() {
+                    pending.push(format!("{} udev rule(s)", capability.udev.len()));
+                }
+                if !capability.dbus.is_empty() {
+                    pending.push(format!("{} D-Bus file(s)", capability.dbus.len()));
+                }
+                if !capability.firmware.is_empty() {
+                    pending.push(format!("{} firmware file(s)", capability.firmware.len()));
+                }
+                if !capability.kernel_modules.is_empty() {
+                    pending.push(format!("{} kernel module(s)", capability.kernel_modules.len()));
+                }
+                if capability.requires_init {
+                    pending.push("init/systemd boot integration".into());
+                }
+                say!("host integration pending: {}", pending.join(", "));
+                say!("         container body is installed; host-side integration is not complete");
+            }
+        }
+    }
+    if !installed.runtime_available {
+        say!("runtime   unavailable: install pwrap, then switch to publish the launcher");
+    }
 }
 
 /// Builds a source archive in the build sandbox and turns the result into a container.
@@ -799,6 +947,11 @@ fn install_source_container_mode(
     target: String,
     upgrade: bool,
 ) -> Result<()> {
+    let input = std::path::Path::new(&target);
+    if input.is_file() && !crate::derive::has_archive_suffix(&target) && crate::elf::is_elf(input) {
+        bail!("a bare ELF executable cannot be installed into a container");
+    }
+    let names = InstallNames::default();
     let flags = install_flags();
     let (
         _name,
@@ -811,7 +964,7 @@ fn install_source_container_mode(
         archive_sha256,
         _recipe_temporary,
         _archive_copy,
-    ) = resolve_install(paths, db, &target, &flags, HostMode::Container)?;
+    ) = resolve_install(paths, db, &target, &flags, HostMode::Container, &names)?;
     if recipe.source.kind == "binary" {
         require_prebuilt_trust(
             paths,
@@ -850,6 +1003,22 @@ fn install_source_container_mode(
         db,
     })?;
     check::run(&recipe, &outcome, paths, &check_stores)?;
+    let profile = crate::software_profile::SoftwareProfile::from_manifest(
+        &recipe.package.name,
+        &recipe.package.version,
+        &outcome.manifest,
+        &outcome.store_path,
+    )?;
+    say!("profile  {}", profile.summary());
+    if let Err(error) = db.record_software_profile(
+        &recipe.package.name,
+        &recipe.package.version,
+        &profile,
+        &format!("{:?}", profile.host_support),
+        &format!("{:?}", profile.container_support),
+    ) {
+        crate::util::warn(format_args!("software profile was not recorded: {error:#}"));
+    }
     let host = source_container_host();
     let installed = crate::container::source::install(paths, &recipe, &outcome, host.as_ref())?;
     if upgrade {
@@ -1079,32 +1248,21 @@ pub(crate) fn upgrade_container_archives(paths: &Paths, targets: Vec<String>) ->
 }
 
 fn preflight_failures(targets: &[String]) -> BTreeMap<String, String> {
-    let workers = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .min(4)
-        .min(targets.len().max(1));
-    let failures = std::sync::Mutex::new(BTreeMap::new());
-    for chunk in targets.chunks(workers.max(1)) {
-        std::thread::scope(|scope| {
-            for target in chunk {
-                let failures = &failures;
-                scope.spawn(move || {
-                    let path = std::path::Path::new(target);
-                    if !path.is_file() {
-                        return;
-                    }
-                    if let Err(error) = crate::integrity::inspect_quiet(path) {
-                        failures
-                            .lock()
-                            .expect("preflight lock")
-                            .insert(target.clone(), format!("{error:#}"));
-                    }
-                });
-            }
-        });
+    // Keep preflight in the current thread. A scoped worker thread can leave
+    // its /proc/self/task entry visible briefly after join; a subsequent
+    // package unpack must fork, and the fork guard correctly refuses when it
+    // observes that transient entry.
+    let mut failures = BTreeMap::new();
+    for target in targets {
+        let path = std::path::Path::new(target);
+        if !path.is_file() {
+            continue;
+        }
+        if let Err(error) = crate::integrity::inspect_quiet(path) {
+            failures.insert(target.clone(), format!("{error:#}"));
+        }
     }
-    failures.into_inner().expect("preflight lock")
+    failures
 }
 
 fn finish_batch(results: Vec<(String, Result<()>)>) -> Result<()> {
@@ -1168,11 +1326,18 @@ fn run_batch(
 pub(crate) fn install_dispatch(
     targets: Vec<String>,
     container: bool,
+    names: &InstallNames,
     paths: &Paths,
     db: &mut db::Db,
 ) -> Result<()> {
     if container && crate::cli::install_flags().dry_run {
         bail!("--dry-run is not supported with --container");
+    }
+    if names.any() && targets.len() > 1 {
+        bail!("--name and --version accept a single bare ELF executable");
+    }
+    if container && names.any() {
+        bail!("--name and --version apply only to a bare ELF host install, not --container");
     }
     let preflight = preflight_failures(&targets);
     run_batch(targets, preflight, |target| {
@@ -1186,7 +1351,7 @@ pub(crate) fn install_dispatch(
                 install_source_container(paths, db, target.to_string())
             }
         } else {
-            install_cmd(paths, db, target.to_string())
+            install_cmd(paths, db, target.to_string(), names)
         }
     })
 }
@@ -1194,11 +1359,18 @@ pub(crate) fn install_dispatch(
 pub(crate) fn upgrade_dispatch(
     targets: Vec<String>,
     container: bool,
+    names: &InstallNames,
     paths: &Paths,
     db: &mut db::Db,
 ) -> Result<()> {
     if container && crate::cli::install_flags().dry_run {
         bail!("--dry-run is not supported with --container");
+    }
+    if names.any() && targets.len() > 1 {
+        bail!("--name and --version accept a single bare ELF executable");
+    }
+    if container && names.any() {
+        bail!("--name and --version apply only to a bare ELF host install, not --container");
     }
     let preflight = preflight_failures(&targets);
     run_batch(targets, preflight, |target| {
@@ -1212,7 +1384,7 @@ pub(crate) fn upgrade_dispatch(
                 upgrade_source_container(paths, db, target.to_string())
             }
         } else {
-            upgrade_cmd(paths, db, target.to_string())
+            upgrade_cmd(paths, db, target.to_string(), names)
         }
     })
 }

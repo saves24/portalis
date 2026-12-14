@@ -8,6 +8,7 @@ pub(crate) mod sandbox;
 pub use config::{load_conf, Conf};
 pub(crate) use limits::apply_limits;
 pub(crate) use limits::ensure_free_space;
+pub(crate) use limits::ensure_free_space_for;
 pub use limits::{build_timeout_seconds, default_limits, set_limits, Limits};
 pub(crate) use process::{become_subreaper, stop_build_descendants, trusted_program, BUILD_PATH};
 pub use process::{capture_unprivileged, jobs, run_logged_as, run_unprivileged, set_jobs};
@@ -65,7 +66,10 @@ fn hex(bytes: &[u8]) -> String {
 /// Held for the lifetime of a mutating command; serializes install, upgrade,
 /// remove, rollback and the container mutations that share the state lock.
 pub struct StateLock {
+    // Fields drop in declaration order. Keep the external lock last so it is
+    // still held while the state lock is released.
     _file: std::fs::File,
+    _external: std::fs::File,
 }
 
 static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -452,18 +456,7 @@ pub(crate) fn open_private(path: &Path) -> Result<std::fs::File> {
 
 pub fn lock_state(paths: &crate::paths::Paths) -> Result<StateLock> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::os::unix::io::AsRawFd;
-    std::fs::create_dir_all(paths.state_dir())?;
-    let path = paths.lock_file();
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+
     // 300 s when applying pending, 30 s for other commands.
     let default_secs = if env_flag("PORTALIS_APPLY_PENDING") {
         300
@@ -475,6 +468,50 @@ pub fn lock_state(paths: &crate::paths::Paths) -> Result<StateLock> {
         .and_then(|value| value.parse::<u64>().ok())
         .map(std::time::Duration::from_secs)
         .unwrap_or(std::time::Duration::from_secs(default_secs));
+
+    // The external lock survives deletion of /portalis and excludes the
+    // initializer. Acquire it before the state lock so a writer cannot hold
+    // the state lock while portalisd recreates the data root.
+    let external_path = paths.cross_process_lock_file();
+    if let Some(parent) = external_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let external = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&external_path)
+        .with_context(|| format!("opening {}", external_path.display()))?;
+    let _ = external.set_permissions(std::fs::Permissions::from_mode(0o600));
+    lock_exclusive(&external, &external_path, timeout)?;
+
+    std::fs::create_dir_all(paths.state_dir())?;
+    let path = paths.lock_file();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    lock_exclusive(&file, &path, timeout)?;
+    Ok(StateLock {
+        _external: external,
+        _file: file,
+    })
+}
+
+fn lock_exclusive(
+    file: &std::fs::File,
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
     let started = std::time::Instant::now();
     let mut waiting = false;
     loop {
@@ -482,13 +519,13 @@ pub fn lock_state(paths: &crate::paths::Paths) -> Result<StateLock> {
         // memory and the descriptor stays open through the returned guard.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
-            break;
+            return Ok(());
         }
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::WouldBlock && !waiting {
             waiting = true;
             note(&format!(
-                "waiting  another command holds {}",
+                "waiting  another operation holds {}",
                 path.display()
             ));
         }
@@ -508,7 +545,6 @@ pub fn lock_state(paths: &crate::paths::Paths) -> Result<StateLock> {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Ok(StateLock { _file: file })
 }
 
 /// True when the log file was written for this package. The first line carries

@@ -103,7 +103,11 @@ static MOVE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 pub(super) fn relink_after_failed_remove(
     target_root: &Path,
     files: &[(String, String, String, u32)],
+    store_only: bool,
 ) -> (usize, usize) {
+    if store_only {
+        return (0, 0);
+    }
     let mut relinked = 0usize;
     let mut skipped = 0usize;
     for (path, _sha, link_target, _mode) in files {
@@ -117,7 +121,7 @@ pub(super) fn relink_after_failed_remove(
             skipped += 1;
             continue;
         }
-        match crate::policy::validate_link_target(target_root, path, link_target, None)
+        match crate::policy::validate_link_target(target_root, path, link_target, None, None)
             .and_then(|()| safe_symlink(target_root, path, link_target))
         {
             Ok(()) => relinked += 1,

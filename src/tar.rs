@@ -7,15 +7,15 @@
 use anyhow::{bail, Result};
 use std::io::{Read, Write};
 
-mod extract;
+pub(crate) mod extract;
 mod parse;
 pub use extract::extract;
 
-pub(crate) use parse::max_unpacked_bytes;
 use parse::{
     c_string, header_name, padding, parse_number, pax_records, read_block, read_body, read_text,
     skip_bytes, verify_checksum, MAX_HEADERS, MAX_METADATA_TOTAL,
 };
+pub(crate) use parse::{max_unpacked_bytes, MAX_MEMBERS, MAX_PATH_COMPONENTS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

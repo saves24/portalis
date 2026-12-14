@@ -217,9 +217,9 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("portalis-journal-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("var/portalis/state")).unwrap();
-        fs::create_dir_all(root.join("var/portalis/journals")).unwrap();
-        fs::create_dir_all(root.join("var/portalis/backup")).unwrap();
+        fs::create_dir_all(root.join("portalis/db/state")).unwrap();
+        fs::create_dir_all(root.join("portalis/db/state/recovery")).unwrap();
+        fs::create_dir_all(root.join("portalis/archive/configs")).unwrap();
         fs::create_dir_all(root.join("usr/bin")).unwrap();
         root
     }
@@ -235,13 +235,13 @@ mod tests {
         let root = scratch("displaced");
         let paths = Paths::at(&root);
         fs::write(root.join("usr/bin/tool"), "original\n").unwrap();
-        let backup = root.join("var/portalis/backup/usr/bin/tool");
+        let backup = root.join("portalis/archive/configs/usr/bin/tool");
         fs::create_dir_all(backup.parent().unwrap()).unwrap();
         fs::rename(root.join("usr/bin/tool"), &backup).unwrap();
         // the activation got as far as placing its own file
         fs::write(root.join("usr/bin/tool"), "installed\n").unwrap();
 
-        let mut journal = journal_for(&paths, "/usr/portalis/packages/tool-1.0-aaa");
+        let mut journal = journal_for(&paths, "/portalis/store/tool-1.0-aaa");
         journal
             .write_plan(&[Entry {
                 path: "/usr/bin/tool".to_string(),
@@ -259,7 +259,7 @@ mod tests {
             "the original did not come back"
         );
         assert!(!root
-            .join("var/portalis/journals/activation-journal-tool.jsonl")
+            .join("portalis/db/state/recovery/activation-journal-tool.jsonl")
             .exists());
         let _ = fs::remove_dir_all(&root);
     }
@@ -268,13 +268,13 @@ mod tests {
     fn a_link_that_was_there_points_where_it_did() {
         let root = scratch("relink");
         let paths = Paths::at(&root);
-        let store = root.join("usr/portalis/packages/tool-1.0/usr/bin/tool");
+        let store = root.join("portalis/store/tool-1.0/usr/bin/tool");
         fs::create_dir_all(store.parent().unwrap()).unwrap();
         fs::write(&store, "payload\n").unwrap();
         // the activation replaced an older link with its own
         std::os::unix::fs::symlink(&store, root.join("usr/bin/tool")).unwrap();
 
-        let mut journal = journal_for(&paths, "/usr/portalis/packages/tool-1.0-aaa");
+        let mut journal = journal_for(&paths, "/portalis/store/tool-1.0-aaa");
         journal
             .write_plan(&[Entry {
                 path: "/usr/bin/tool".to_string(),
@@ -298,12 +298,12 @@ mod tests {
     fn a_journal_that_reached_the_database_is_not_replayed() {
         let root = scratch("committed");
         let paths = Paths::at(&root);
-        let store = root.join("usr/portalis/packages/tool-1.0");
+        let store = root.join("portalis/store/tool-1.0");
         fs::create_dir_all(store.join("usr/bin")).unwrap();
         fs::write(store.join("usr/bin/tool"), "payload\n").unwrap();
         std::os::unix::fs::symlink(store.join("usr/bin/tool"), root.join("usr/bin/tool")).unwrap();
 
-        let mut journal = journal_for(&paths, "/usr/portalis/packages/tool-1.0-aaa");
+        let mut journal = journal_for(&paths, "/portalis/store/tool-1.0-aaa");
         journal
             .write_plan(&[Entry {
                 path: "/usr/bin/tool".to_string(),
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn a_record_is_committed_when_the_database_holds_that_store() {
         let header =
-            "# tool 1.0 /usr/portalis/packages/tool-1.0-aaa\n{\"path\":\"/usr/bin/tool\",\"previous\":{\"kind\":\"missing\"}}\n";
+            "# tool 1.0 /portalis/store/tool-1.0-aaa\n{\"path\":\"/usr/bin/tool\",\"previous\":{\"kind\":\"missing\"}}\n";
         assert!(
             committed(header, true),
             "an installed store was not treated as committed"
@@ -352,11 +352,11 @@ mod tests {
     fn a_written_header_names_the_activation_and_its_store() {
         let root = scratch("written-header");
         let paths = Paths::at(&root);
-        let journal = journal_for(&paths, "/usr/portalis/packages/tool-1.0-aaa");
+        let journal = journal_for(&paths, "/portalis/store/tool-1.0-aaa");
         let text = fs::read_to_string(journal.file.path()).unwrap();
         journal.finish();
         assert!(
-            text.starts_with("# journal activation tool 1.0 /usr/portalis/packages/tool-1.0-aaa\n"),
+            text.starts_with("# journal activation tool 1.0 /portalis/store/tool-1.0-aaa\n"),
             "the written header did not use the common format:\n{text}"
         );
         let _ = fs::remove_dir_all(&root);
@@ -390,9 +390,9 @@ mod tests {
 
     #[test]
     fn a_journal_header_names_the_package_and_its_store() {
-        let header = header_of("# tool 1.0 /usr/portalis/packages/tool-1.0-aaa\n").unwrap();
+        let header = header_of("# tool 1.0 /portalis/store/tool-1.0-aaa\n").unwrap();
         assert_eq!(header.package, "tool");
-        assert_eq!(header.store, "/usr/portalis/packages/tool-1.0-aaa");
+        assert_eq!(header.store, "/portalis/store/tool-1.0-aaa");
         assert!(
             header_of("# tool 1.0\n").is_none(),
             "a header without a store was read as naming one"
@@ -405,7 +405,7 @@ mod tests {
         let root = scratch("lost");
         let paths = Paths::at(&root);
         let backup = paths.backup_root().join("usr/bin/tool");
-        let mut journal = journal_for(&paths, "/usr/portalis/packages/tool-1.0-aaa");
+        let mut journal = journal_for(&paths, "/portalis/store/tool-1.0-aaa");
         journal
             .write_plan(&[Entry {
                 path: "/usr/bin/tool".to_string(),
@@ -435,7 +435,7 @@ mod tests {
         let paths = Paths::at(&root);
         fs::write(root.join("usr/bin/tool"), "original\n").unwrap();
         let backup = paths.backup_root().join("usr/bin/tool");
-        let mut journal = journal_for(&paths, "/usr/portalis/packages/tool-1.0-aaa");
+        let mut journal = journal_for(&paths, "/portalis/store/tool-1.0-aaa");
         journal
             .write_plan(&[Entry {
                 path: "/usr/bin/tool".to_string(),
@@ -458,7 +458,7 @@ mod tests {
     fn a_header_naming_another_store_is_not_committed_against_the_ledger() {
         let root = scratch("landed");
         let paths = Paths::at(&root);
-        fs::create_dir_all(root.join("var/portalis/db")).unwrap();
+        fs::create_dir_all(root.join("portalis/db")).unwrap();
         let db = crate::db::Db::open(&paths, crate::db::Access::Write).unwrap();
         db.conn
             .execute(
@@ -498,9 +498,9 @@ mod tests {
         // the ledger names the first store while the activation installs the second
         let root = scratch("rebuild");
         let paths = Paths::at(&root);
-        fs::create_dir_all(root.join("var/portalis/db")).unwrap();
-        let old = root.join("usr/portalis/packages/tool-1.0-old");
-        let new = root.join("usr/portalis/packages/tool-1.0-new");
+        fs::create_dir_all(root.join("portalis/db")).unwrap();
+        let old = root.join("portalis/store/tool-1.0-old");
+        let new = root.join("portalis/store/tool-1.0-new");
         for store in [&old, &new] {
             fs::create_dir_all(store.join("usr/bin")).unwrap();
             fs::write(store.join("usr/bin/tool"), "payload\n").unwrap();
@@ -547,7 +547,7 @@ mod tests {
     fn a_damaged_record_keeps_the_journal_and_blocks_the_next_write() {
         let root = scratch("torn");
         let paths = Paths::at(&root);
-        let store = root.join("usr/portalis/packages/tool-1.0");
+        let store = root.join("portalis/store/tool-1.0");
         fs::create_dir_all(store.join("usr/bin")).unwrap();
         fs::write(store.join("usr/bin/tool"), "payload\n").unwrap();
         std::os::unix::fs::symlink(store.join("usr/bin/tool"), root.join("usr/bin/tool")).unwrap();
@@ -594,7 +594,7 @@ mod tests {
         let backup = paths.backup_root().join("usr/bin/tool");
         fs::create_dir_all(backup.parent().unwrap()).unwrap();
         fs::write(&backup, "original\n").unwrap();
-        let store = root.join("usr/portalis/packages/tool-1.0/usr/bin/tool");
+        let store = root.join("portalis/store/tool-1.0/usr/bin/tool");
         fs::create_dir_all(store.parent().unwrap()).unwrap();
         fs::write(&store, "payload\n").unwrap();
 
@@ -644,7 +644,7 @@ mod tests {
     fn a_torn_last_record_is_discarded_and_the_journal_dropped() {
         let root = scratch("torn-tail");
         let paths = Paths::at(&root);
-        let store = root.join("usr/portalis/packages/tool-1.0");
+        let store = root.join("portalis/store/tool-1.0");
         fs::create_dir_all(store.join("usr/bin")).unwrap();
         fs::write(store.join("usr/bin/tool"), "payload\n").unwrap();
         std::os::unix::fs::symlink(store.join("usr/bin/tool"), root.join("usr/bin/tool")).unwrap();
@@ -670,14 +670,14 @@ mod tests {
     fn a_recorded_new_link_is_removed() {
         let root = scratch("created");
         let paths = Paths::at(&root);
-        let store = root.join("usr/portalis/packages/tool-1.0");
+        let store = root.join("portalis/store/tool-1.0");
         fs::create_dir_all(&store).unwrap();
         let target = store.join("usr/bin/tool");
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(&target, "payload\n").unwrap();
         std::os::unix::fs::symlink(&target, root.join("usr/bin/tool")).unwrap();
 
-        let mut journal = journal_for(&paths, "/usr/portalis/packages/tool-1.0-aaa");
+        let mut journal = journal_for(&paths, "/portalis/store/tool-1.0-aaa");
         journal
             .write_plan(&[Entry {
                 path: "/usr/bin/tool".to_string(),

@@ -28,8 +28,26 @@ struct RemovalRecord {
     id: String,
     name: String,
     qualified: Option<Vec<u8>>,
+    #[serde(default)]
+    bare_path: Option<String>,
     removes_bare: bool,
     bare: Option<Vec<u8>>,
+    #[serde(default)]
+    runtime_views: Vec<RuntimeViewRemoval>,
+    #[serde(default)]
+    launchers: Vec<RemovedLauncher>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RemovedLauncher {
+    path: String,
+    body: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RuntimeViewRemoval {
+    path: String,
+    body: Option<Vec<u8>>,
 }
 
 pub(crate) fn remove(paths: &Paths, selector: &str) -> Result<String> {
@@ -77,6 +95,17 @@ pub(crate) fn validate_active_entry(
     Ok(active_id)
 }
 
+fn read_bare_launcher(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            super::install::read_optional_entry(path)
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
+    }
+}
+
 pub(crate) fn remove_entries(paths: &Paths, entries: &[ContainerEntry]) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
@@ -85,6 +114,14 @@ pub(crate) fn remove_entries(paths: &Paths, entries: &[ContainerEntry]) -> Resul
     let mut ids = BTreeSet::new();
     let mut active: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut records = Vec::with_capacity(entries.len());
+    let removed_ids: BTreeSet<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+    let all_entries = layout::list_entries(paths)?;
+    let retained_runtime_views: BTreeSet<String> = all_entries
+        .iter()
+        .filter(|entry| !removed_ids.contains(entry.id.as_str()))
+        .flat_map(|entry| entry.manifest.host_integration.iter().map(|item| item.path.clone()))
+        .collect();
+    let mut assigned_runtime_views: BTreeSet<String> = BTreeSet::new();
     for entry in entries {
         let name = &entry.manifest.plan.metadata.name;
         if !valid_removal_id(&entry.id) {
@@ -118,40 +155,132 @@ pub(crate) fn remove_entries(paths: &Paths, entries: &[ContainerEntry]) -> Resul
                 id
             }
         };
-        let removes_bare = active_id.as_deref() == Some(entry.id.as_str());
         let short = layout::short_id(&entry.id);
+        let mut removed_launchers = Vec::new();
         let qualified = layout::qualified_launcher(paths, name, short);
-        let bare = layout::bare_launcher(paths, name);
-        let qualified_body = super::install::read_optional_entry(&qualified)?;
-        if qualified_body
-            .as_deref()
-            .is_some_and(|body| !super::install::is_portalis_launcher(body))
-        {
-            bail!(
-                "refusing to remove {}; it is not a Portalis launcher",
-                qualified.display()
-            );
-        }
-        let bare_body = if removes_bare {
-            super::install::read_optional_entry(&bare)?
+        let bare = layout::launcher_path(paths, &entry.manifest);
+        let bare_text = entry
+            .manifest
+            .host_entry
+            .clone()
+            .unwrap_or_else(|| format!("/usr/local/bin/{name}"));
+        let mut removes_bare = false;
+        let mut qualified_body = None;
+        let mut bare_body = None;
+        if !entry.manifest.commands.is_empty() {
+            for target in layout::launcher_commands(&entry.manifest) {
+                let Some(command) = layout::command_name(&target) else {
+                    continue;
+                };
+                let qualified_path = layout::command_qualified_launcher(paths, &command, short);
+                let body = super::install::read_optional_entry(&qualified_path)?;
+                if body
+                    .as_deref()
+                    .is_some_and(|body| !super::install::is_portalis_launcher(body))
+                {
+                    bail!(
+                        "refusing to remove {}; it is not a Portalis launcher",
+                        qualified_path.display()
+                    );
+                }
+                if body.is_some() {
+                    let logical = if paths.root == Path::new("/") {
+                        qualified_path.to_string_lossy().to_string()
+                    } else {
+                        format!(
+                            "/{}",
+                            qualified_path
+                                .strip_prefix(&paths.root)
+                                .unwrap_or(&qualified_path)
+                                .to_string_lossy()
+                        )
+                    };
+                    removed_launchers.push(RemovedLauncher { path: logical, body });
+                }
+                let bare_path = super::install::command_bare_path(
+                    paths,
+                    &entry.manifest.plan,
+                    &target,
+                    &command,
+                );
+                let bare_body = read_bare_launcher(&bare_path)?;
+                let owned = bare_body
+                    .as_deref()
+                    .and_then(super::host_integration::launcher_owner_id)
+                    .is_some_and(|owner| owner == entry.id);
+                if owned {
+                    let logical = super::install::logical_path(paths, &bare_path);
+                    removed_launchers.push(RemovedLauncher {
+                        path: logical,
+                        body: bare_body,
+                    });
+                }
+            }
         } else {
-            None
-        };
-        if bare_body
-            .as_deref()
-            .is_some_and(|body| !super::install::is_portalis_launcher(body))
-        {
-            bail!(
-                "refusing to remove {}; it is not a Portalis launcher",
-                bare.display()
-            );
+            let bare_body_all = read_bare_launcher(&bare)?;
+            let marker = format!("# portalis-container-id={}", entry.id);
+            let bare_is_portalis = bare_body_all
+                .as_deref()
+                .is_some_and(super::install::is_portalis_launcher);
+            let bare_matches = bare_body_all
+                .as_deref()
+                .and_then(|body| std::str::from_utf8(body).ok())
+                .is_some_and(|text| text.lines().any(|line| line == marker));
+            removes_bare = (active_id.as_deref() == Some(entry.id.as_str())
+                && bare_is_portalis)
+                || bare_matches;
+            qualified_body = super::install::read_optional_entry(&qualified)?;
+            if qualified_body
+                .as_deref()
+                .is_some_and(|body| !super::install::is_portalis_launcher(body))
+            {
+                bail!(
+                    "refusing to remove {}; it is not a Portalis launcher",
+                    qualified.display()
+                );
+            }
+            bare_body = if removes_bare { bare_body_all } else { None };
+            if bare_body
+                .as_deref()
+                .is_some_and(|body| !super::install::is_portalis_launcher(body))
+            {
+                bail!(
+                    "refusing to remove {}; it is not a Portalis launcher",
+                    bare.display()
+                );
+            }
+        }
+        let mut runtime_views = Vec::new();
+        for item in &entry.manifest.host_integration {
+            if !item.path.starts_with('/')
+                || item.path.contains('\0')
+                || item.path.contains('\n')
+                || retained_runtime_views.contains(&item.path)
+                || !assigned_runtime_views.insert(item.path.clone())
+            {
+                continue;
+            }
+            let actual = paths.under_path(Path::new(&item.path));
+            let Ok(body) = fs::read(&actual) else {
+                continue;
+            };
+            if !super::host_integration::is_runtime_view_body(&body) {
+                continue;
+            }
+            runtime_views.push(RuntimeViewRemoval {
+                path: item.path.clone(),
+                body: Some(body),
+            });
         }
         records.push(RemovalRecord {
             id: entry.id.clone(),
             name: name.clone(),
             qualified: qualified_body,
+            bare_path: Some(bare_text),
             removes_bare,
             bare: bare_body,
+            runtime_views,
+            launchers: removed_launchers,
         });
     }
 
@@ -172,11 +301,25 @@ pub(crate) fn remove_entries(paths: &Paths, entries: &[ContainerEntry]) -> Resul
 
     let result = (|| -> Result<()> {
         for record in &journal.entries {
-            let qualified =
-                layout::qualified_launcher(paths, &record.name, layout::short_id(&record.id));
-            remove_file_if_present(&qualified)?;
+            for launcher in &record.launchers {
+                remove_file_if_present(&paths.under_path(Path::new(&launcher.path)))?;
+            }
+            if record.qualified.is_some() {
+                let qualified =
+                    layout::qualified_launcher(paths, &record.name, layout::short_id(&record.id));
+                remove_file_if_present(&qualified)?;
+            }
             if record.removes_bare {
-                remove_file_if_present(&layout::bare_launcher(paths, &record.name))?;
+                let bare = record
+                    .bare_path
+                    .as_deref()
+                    .map(Path::new)
+                    .map(|path| paths.under_path(path))
+                    .unwrap_or_else(|| layout::bare_launcher(paths, &record.name));
+                remove_file_if_present(&bare)?;
+            }
+            for view in &record.runtime_views {
+                remove_file_if_present(&paths.under_path(Path::new(&view.path)))?;
             }
         }
         for record in &journal.entries {
@@ -257,12 +400,27 @@ pub(crate) fn recover_pending(paths: &Paths) -> Result<()> {
         let mut launchers = BTreeSet::new();
         for entry in entries {
             let name = &entry.manifest.plan.metadata.name;
-            launchers.insert(layout::bare_launcher(paths, name));
+            launchers.insert(layout::launcher_path(paths, &entry.manifest));
             launchers.insert(layout::qualified_launcher(
                 paths,
                 name,
                 layout::short_id(&entry.id),
             ));
+            for target in layout::launcher_commands(&entry.manifest) {
+                if let Some(command) = layout::command_name(&target) {
+                    launchers.insert(layout::command_qualified_launcher(
+                        paths,
+                        &command,
+                        layout::short_id(&entry.id),
+                    ));
+                    launchers.insert(super::install::command_bare_path(
+                        paths,
+                        &entry.manifest.plan,
+                        &target,
+                        &command,
+                    ));
+                }
+            }
         }
         for launcher in launchers {
             cleanup_launcher_temporaries(&launcher)?;
@@ -427,6 +585,19 @@ fn validate_journal(journal: &RemovalJournal) -> Result<()> {
         {
             bail!("invalid container removal journal entry");
         }
+        for view in &record.runtime_views {
+            if !view.path.starts_with('/') || view.path.contains('\0') || view.path.contains('\n') {
+                bail!("invalid runtime-view path in container removal journal");
+            }
+        }
+        for launcher in &record.launchers {
+            if !launcher.path.starts_with('/')
+                || launcher.path.contains('\0')
+                || launcher.path.contains('\n')
+            {
+                bail!("invalid launcher path in container removal journal");
+            }
+        }
     }
     Ok(())
 }
@@ -499,15 +670,38 @@ fn rollback_transaction(paths: &Paths, transaction: &Path, journal: &RemovalJour
     }
 
     for record in journal.entries.iter().rev() {
-        let qualified =
-            layout::qualified_launcher(paths, &record.name, layout::short_id(&record.id));
-        if let Err(error) = super::install::restore_entry(&qualified, record.qualified.as_deref()) {
-            rollback_errors.push(format!("restoring {}: {error:#}", qualified.display()));
+        if record.qualified.is_some() {
+            let qualified =
+                layout::qualified_launcher(paths, &record.name, layout::short_id(&record.id));
+            if let Err(error) = super::install::restore_entry(&qualified, record.qualified.as_deref()) {
+                rollback_errors.push(format!("restoring {}: {error:#}", qualified.display()));
+            }
         }
         if record.removes_bare {
-            let bare = layout::bare_launcher(paths, &record.name);
+            let bare = record
+                .bare_path
+                .as_deref()
+                .map(Path::new)
+                .map(|path| paths.under_path(path))
+                .unwrap_or_else(|| layout::bare_launcher(paths, &record.name));
             if let Err(error) = super::install::restore_entry(&bare, record.bare.as_deref()) {
                 rollback_errors.push(format!("restoring {}: {error:#}", bare.display()));
+            }
+        }
+    }
+    for record in journal.entries.iter().rev() {
+        for launcher in record.launchers.iter().rev() {
+            let actual = paths.under_path(Path::new(&launcher.path));
+            if let Err(error) = super::install::restore_entry(&actual, launcher.body.as_deref()) {
+                rollback_errors.push(format!("restoring {}: {error:#}", actual.display()));
+            }
+        }
+    }
+    for record in journal.entries.iter().rev() {
+        for view in &record.runtime_views {
+            let actual = paths.under_path(Path::new(&view.path));
+            if let Err(error) = restore_runtime_view(&actual, view.body.as_deref()) {
+                rollback_errors.push(format!("restoring {}: {error:#}", actual.display()));
             }
         }
     }
@@ -526,6 +720,9 @@ fn cleanup_committed_transaction(
     journal: &RemovalJournal,
 ) -> Result<()> {
     for record in &journal.entries {
+        for view in &record.runtime_views {
+            remove_file_if_present(&paths.under_path(Path::new(&view.path)))?;
+        }
         let staged = transaction.join(&record.id);
         match fs::remove_dir_all(&staged) {
             Ok(()) => {}
@@ -620,6 +817,37 @@ fn remove_empty_transaction(transaction: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("removing {}", transaction.display())),
     }
+}
+
+fn restore_runtime_view(path: &Path, body: Option<&[u8]>) -> Result<()> {
+    let Some(body) = body else {
+        return remove_file_if_present(path);
+    };
+    let Some(parent) = path.parent() else {
+        bail!("runtime-view path has no parent: {}", path.display());
+    };
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut created = false;
+    let result = (|| -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut file = crate::util::create_private(&temporary)?;
+        created = true;
+        file.write_all(body)
+            .with_context(|| format!("writing {}", temporary.display()))?;
+        file.sync_all()
+            .with_context(|| format!("flushing {}", temporary.display()))?;
+        drop(file);
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&temporary, path).with_context(|| format!("publishing {}", path.display()))?;
+        crate::util::sync_dir(parent)?;
+        Ok(())
+    })();
+    if result.is_err() && created {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn remove_file_if_present(path: &Path) -> Result<()> {

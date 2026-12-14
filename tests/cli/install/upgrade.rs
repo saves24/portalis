@@ -5,29 +5,42 @@ fn sidecar(archive: &Path) -> PathBuf {
 }
 
 fn container_archives(sb: &Sandbox) -> Vec<String> {
-    let containers = sb.root.join("var/portalis/containers");
-    let entries = match fs::read_dir(&containers) {
+    let containers = sb.root.join("portalis/containers");
+    let _entries = match fs::read_dir(&containers) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(error) => panic!("reading containers: {error}"),
     };
     let mut digests = Vec::new();
-    for entry in entries {
-        let entry = entry.expect("container entry");
-        if !entry.file_type().expect("container type").is_dir() {
-            continue;
+    fn visit(dir: &Path, digests: &mut Vec<String>) {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("reading {}: {error}", dir.display()),
+        };
+        for entry in entries {
+            let entry = entry.expect("container entry");
+            if !entry.file_type().expect("container type").is_dir() {
+                continue;
+            }
+            let manifest = entry.path().join("manifest.json");
+            if manifest.is_file() {
+                let body = fs::read_to_string(&manifest).expect("container manifest");
+                let value: serde_json::Value = serde_json::from_str(&body).expect("container JSON");
+                digests.push(
+                    value
+                        .get("archive_sha256")
+                        .and_then(|value| value.as_str())
+                        .expect("container archive digest")
+                        .to_string(),
+                );
+            } else {
+                visit(&entry.path(), digests);
+            }
         }
-        let manifest = entry.path().join("manifest.json");
-        let body = fs::read_to_string(&manifest).expect("container manifest");
-        let value: serde_json::Value = serde_json::from_str(&body).expect("container JSON");
-        digests.push(
-            value
-                .get("archive_sha256")
-                .and_then(|value| value.as_str())
-                .expect("container archive digest")
-                .to_string(),
-        );
     }
+    visit(&containers, &mut digests);
+    visit(&sb.root.join("portalis/archive/containers"), &mut digests);
     digests.sort();
     digests
 }
@@ -426,6 +439,20 @@ fn upgrade_handles_multiple_packages_and_isolates_a_failure() {
     sb.ok(&["rollback", "batch-b", "1.0"]);
 }
 
+
+fn active_container_root(sb: &Sandbox, name: &str) -> PathBuf {
+    let group = sb.root.join("portalis/containers").join(name);
+    let mut versions: Vec<_> = fs::read_dir(&group)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", group.display()))
+        .map(|entry| entry.expect("version entry").path())
+        .collect();
+    versions.sort();
+    versions
+        .into_iter()
+        .find(|path| path.join("manifest.json").is_file())
+        .unwrap_or_else(|| panic!("no active container for {name}"))
+}
+
 #[test]
 fn a_container_upgrade_keeps_independent_archive_digests_and_rolls_back() {
     if !require_root() {
@@ -463,4 +490,111 @@ fn a_container_upgrade_keeps_independent_archive_digests_and_rolls_back() {
     let archives = container_archives(&sb);
     assert!(archives.contains(&first_sha));
     assert!(archives.contains(&second_sha));
+}
+
+#[test]
+fn a_container_upgrade_keeps_modified_configuration_and_persistent_data() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let first = raw_deb_with_control(
+        &sb,
+        "keepconf_1.0_amd64.deb",
+        b"Package: keepconf\nVersion: 1.0\nArchitecture: amd64\n",
+        &[
+            ("usr/bin/keepconf", b"#!/bin/sh\necho one\n".as_slice(), 0o755),
+            ("etc/keepconf.conf", b"default-one\n".as_slice(), 0o644),
+            ("var/lib/keepconf/state", b"seed\n".as_slice(), 0o644),
+        ],
+    );
+    sb.ok(&["install", "--container", first.to_str().unwrap()]);
+    let first_root = active_container_root(&sb, "keepconf");
+    fs::write(first_root.join("etc/keepconf.conf"), b"user-config\n").expect("user config");
+    fs::write(first_root.join("var/lib/keepconf/state"), b"persisted-data\n")
+        .expect("persistent data");
+
+    let second = raw_deb_with_control(
+        &sb,
+        "keepconf_2.0_amd64.deb",
+        b"Package: keepconf\nVersion: 2.0\nArchitecture: amd64\n",
+        &[
+            ("usr/bin/keepconf", b"#!/bin/sh\necho two\n".as_slice(), 0o755),
+            ("etc/keepconf.conf", b"default-two\n".as_slice(), 0o644),
+        ],
+    );
+    sb.ok(&["upgrade", "--container", second.to_str().unwrap()]);
+    let second_root = active_container_root(&sb, "keepconf");
+    assert_eq!(
+        fs::read(second_root.join("etc/keepconf.conf")).unwrap(),
+        b"user-config\n",
+        "the modified configuration did not survive the upgrade"
+    );
+    assert_eq!(
+        fs::read(second_root.join("var/lib/keepconf/state")).unwrap(),
+        b"persisted-data\n",
+        "persistent data did not survive the upgrade"
+    );
+
+    sb.ok(&["rollback", "--container", "keepconf", "1.0"]);
+    let rolled_back = active_container_root(&sb, "keepconf");
+    assert_eq!(
+        fs::read(rolled_back.join("etc/keepconf.conf")).unwrap(),
+        b"user-config\n",
+        "the modified configuration did not survive the rollback"
+    );
+    assert_eq!(
+        fs::read(rolled_back.join("var/lib/keepconf/state")).unwrap(),
+        b"persisted-data\n",
+        "persistent data did not survive the rollback"
+    );
+}
+
+#[test]
+fn a_container_does_not_overwrite_an_existing_host_program() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let host_program = sb.root.join("usr/bin/conflict");
+    fs::create_dir_all(host_program.parent().unwrap()).unwrap();
+    fs::write(&host_program, b"host program\n").unwrap();
+    let archive = raw_deb_with_control(
+        &sb,
+        "conflict_1.0_amd64.deb",
+        b"Package: conflict\\nVersion: 1.0\\nArchitecture: amd64\\n",
+        &[("usr/bin/conflict", b"#!/bin/sh\\necho container\\n".as_slice(), 0o755)],
+    );
+    let digest = sha256_file(&archive);
+    let installed = sb.ok(&["install", "--container", archive.to_str().unwrap()]);
+    assert_eq!(
+        fs::read(&host_program).unwrap(),
+        b"host program\n",
+        "container install overwrote the host program"
+    );
+    let qualified = sb
+        .root
+        .join("usr/local/bin")
+        .join(format!("conflict@{}", &digest[..12]));
+    if installed.contains("runtime   unavailable") {
+        assert!(
+            !qualified.exists(),
+            "a runtime-unavailable install created an executable launcher"
+        );
+    } else {
+        assert!(
+            qualified.is_file(),
+            "the qualified launcher was not created: {}",
+            qualified.display()
+        );
+    }
+    sb.ok(&[
+        "remove",
+        "--container",
+        &format!("conflict@{}", &digest[..12]),
+    ]);
+    assert_eq!(fs::read(&host_program).unwrap(), b"host program\n");
+    assert!(!qualified.exists(), "remove left the qualified launcher");
 }

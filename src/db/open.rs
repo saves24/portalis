@@ -4,36 +4,16 @@ use rusqlite::Connection;
 
 use super::*;
 
-fn create_pending_tables(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS pending_packages (
-             name TEXT PRIMARY KEY,
-             version TEXT NOT NULL,
-             store_path TEXT NOT NULL,
-             recipe_sha256 TEXT NOT NULL,
-             manifest_digest TEXT NOT NULL,
-             installed_at TEXT NOT NULL,
-             build_log TEXT NOT NULL,
-             signature TEXT,
-             rpath TEXT NOT NULL DEFAULT '[]',
-             hooks TEXT NOT NULL DEFAULT '{}',
-             force INTEGER NOT NULL DEFAULT 0,
-             manifest TEXT NOT NULL DEFAULT ''
-         );",
-    )?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS pending_files (
-             pkg TEXT NOT NULL,
-             path TEXT NOT NULL,
-             sha256 TEXT NOT NULL,
-             link_target TEXT NOT NULL,
-             mode INTEGER NOT NULL DEFAULT 0,
-             kind TEXT NOT NULL DEFAULT 'link',
-             PRIMARY KEY (pkg, path)
-         );",
-    )?;
-    Ok(())
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+#[cfg(test)]
+pub(crate) fn fail_next_commit() {
+    FAIL_NEXT_COMMIT.with(|flag| flag.set(true));
+}
+
 
 impl Db {
     /// True when this connection may write.
@@ -112,57 +92,7 @@ impl Db {
                  other accounts may be unable to read it"
             ));
         }
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS packages (
-                 name TEXT PRIMARY KEY,
-                 version TEXT NOT NULL,
-                 store_path TEXT NOT NULL,
-                 recipe_sha256 TEXT NOT NULL,
-                 manifest_digest TEXT NOT NULL,
-                 installed_at TEXT NOT NULL,
-                 build_log TEXT NOT NULL,
-                 signature TEXT,
-                 rpath TEXT NOT NULL DEFAULT '[]',
-                 state TEXT NOT NULL DEFAULT 'active',
-                 hooks TEXT NOT NULL DEFAULT '{}'
-             );
-             CREATE TABLE IF NOT EXISTS manifests (
-                 pkg TEXT PRIMARY KEY,
-                 canonical TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS adopted (
-                 pkg TEXT NOT NULL,
-                 path TEXT NOT NULL,
-                 backup TEXT NOT NULL,
-                 PRIMARY KEY (pkg, path)
-             );
-             CREATE TABLE IF NOT EXISTS files (
-                 pkg TEXT NOT NULL,
-                 path TEXT NOT NULL,
-                 sha256 TEXT NOT NULL,
-                 link_target TEXT NOT NULL,
-                 mode INTEGER NOT NULL DEFAULT 0,
-                 PRIMARY KEY (pkg, path)
-             );
-             CREATE TABLE IF NOT EXISTS generations (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 created_at TEXT NOT NULL,
-                 note TEXT NOT NULL,
-                 manifest TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS meta (
-                 key TEXT PRIMARY KEY,
-                 value TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS depends (
-                 pkg TEXT NOT NULL,
-                 dep TEXT NOT NULL,
-                 PRIMARY KEY (pkg, dep)
-             );
-",
-        )?;
-        conn.execute_batch(LINK_TABLES_SQL)?;
-        create_pending_tables(&conn)?;
+        crate::db_schema::ensure(&conn)?;
         let tx =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
         for sql in [
@@ -293,6 +223,11 @@ impl Db {
     }
 
     pub fn commit(&self) -> Result<()> {
+        #[cfg(test)]
+        if FAIL_NEXT_COMMIT.with(|flag| flag.replace(false)) {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            anyhow::bail!("injected database commit failure");
+        }
         if let Err(error) = self.conn.execute_batch("COMMIT") {
             let _ = self.conn.execute_batch("ROLLBACK");
             return Err(error).context("committing the transaction");

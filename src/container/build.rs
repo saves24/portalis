@@ -33,6 +33,7 @@ pub(crate) fn build(
     if !missing.is_empty() {
         bail!("missing shared libraries: {}", missing.join(", "));
     }
+    plan.unify_commands()?;
     root::assemble(&plan, cas, root_path)?;
     Ok(plan)
 }

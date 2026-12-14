@@ -1,4 +1,5 @@
 //! Turning what the caller asked for into the recipe and paths an install uses.
+use crate::cli::InstallNames;
 use crate::db;
 use crate::paths::Paths;
 use crate::recipe;
@@ -22,6 +23,8 @@ pub(crate) struct PendingRecipe {
     pub(crate) version: Option<String>,
     pub(crate) file: String,
     pub(crate) sha: String,
+    /// A bare ELF brings its own new binary; its pin follows the file.
+    pub(crate) follow_source: bool,
 }
 
 /// The basic declaration written when a source archive arrives without one.
@@ -31,12 +34,6 @@ fn basic_source_recipe(derived: &derive::Derived, file_name: &str, sha: &str) ->
         Some("Cargo.toml") => ("cargo", ""),
         Some("meson.build") => ("meson", ""),
         Some("Makefile") => ("custom", "build.args = make, make install\n"),
-        Some(marker @ ("CMakeLists.txt" | "setup.py" | "pyproject.toml")) => {
-            bail!(
-                "automatic source import does not support {marker}; \
-                 add a .port recipe with explicit build and install steps"
-            );
-        }
         _ => ("custom", ""),
     };
     let marker = derived.source_like.as_deref().unwrap_or("source tree");
@@ -278,7 +275,16 @@ fn scan_recipes(paths: &Paths, file_name: &str) -> Result<RecipeScan> {
     let mut exact: Option<(String, PathBuf)> = None;
     let mut prefixed: Vec<(String, PathBuf, String)> = Vec::new();
     let mut broken: Vec<(String, PathBuf, String)> = Vec::new();
-    for entry in std::fs::read_dir(paths.recipes())? {
+    let entries = match std::fs::read_dir(paths.recipes()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((None, Vec::new(), Vec::new()));
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", paths.recipes().display()))
+        }
+    };
+    for entry in entries {
         let entry = entry?;
         let recipe_path = entry.path();
         if recipe_path.extension().and_then(|e| e.to_str()) != Some(paths::RECIPE_EXTENSION) {
@@ -389,12 +395,73 @@ fn select_recipe(
     Ok(None)
 }
 
+fn is_bare_elf(file_name: &str, content: &std::path::Path) -> bool {
+    !derive::has_archive_suffix(file_name) && crate::elf::is_elf(content)
+}
+
+fn bare_elf_version(file_name: &str) -> Option<String> {
+    derive::raw_binary_identity(file_name).and_then(|(_, version)| version)
+}
+
+/// Imports a bare ELF executable with the same recipe fields a prebuilt package
+/// carries. The file name is its path inside the stage.
+fn import_bare_elf(
+    paths: &Paths,
+    file_name: &str,
+    content: &std::path::Path,
+    sha: &str,
+    names: &InstallNames,
+) -> Result<ResolvedTarget> {
+    crate::elf::runnable_elf(content)?
+        .ok_or_else(|| anyhow::anyhow!("{} is not an ELF file", content.display()))?;
+    let identity = derive::raw_binary_identity(file_name);
+    let name = match &names.name {
+        Some(name) => name.clone(),
+        None => identity
+            .as_ref()
+            .map(|(name, _)| name.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot read a package name from {file_name}; rename it or pass --name"
+                )
+            })?,
+    };
+    let version = match &names.version {
+        Some(version) => version.clone(),
+        None => match bare_elf_version(file_name) {
+            Some(version) => version,
+            None => {
+                util::warn(format_args!(
+                    "the version of {file_name} is unknown; using 0"
+                ));
+                "0".to_string()
+            }
+        },
+    };
+    let text = derive::raw_elf_recipe_text(&name, &version, file_name, sha)?;
+    let (recipe, recipe_path, temporary) =
+        persist_generated_recipe(paths, &text, file_name, sha, "binary")?;
+    Ok((
+        recipe.package.name.clone(),
+        None,
+        None,
+        Some((recipe, recipe_path)),
+        temporary,
+    ))
+}
+
 pub(crate) fn resolve_target(
     paths: &Paths,
     target: &str,
     keep_privileged: bool,
 ) -> Result<ResolvedTarget> {
-    resolve_target_from(paths, target, std::path::Path::new(target), keep_privileged)
+    resolve_target_from(
+        paths,
+        target,
+        std::path::Path::new(target),
+        keep_privileged,
+        &InstallNames::default(),
+    )
 }
 
 /// Resolves a recipe from the caller's directory but reads package content from
@@ -405,17 +472,36 @@ pub(crate) fn resolve_target_from(
     target: &str,
     content: &std::path::Path,
     keep_privileged: bool,
+    names: &InstallNames,
 ) -> Result<ResolvedTarget> {
     let (path, file_name) = archive_identity(target)?;
     let sha =
         util::sha256_file(content).with_context(|| format!("hashing {}", content.display()))?;
     if let Some((name, recipe_path)) = sidecar_recipe(&path)? {
+        let bare_elf = is_bare_elf(&file_name, content);
+        if names.name.is_some() {
+            bail!(
+                "{} already names this package; --name applies only when importing a bare ELF",
+                recipe_path.display()
+            );
+        }
+        if names.any() && !bare_elf {
+            bail!(
+                "{} already declares this package; --name and --version apply only to a bare ELF",
+                recipe_path.display()
+            );
+        }
         let recipe = recipe::Recipe::load(&recipe_path)?;
         let pending = (recipe.source.sha256 != sha).then(|| PendingRecipe {
             path: recipe_path.clone(),
-            version: archive_version(&file_name, &name),
+            version: names
+                .version
+                .clone()
+                .or_else(|| bare_elf.then(|| bare_elf_version(&file_name)).flatten())
+                .or_else(|| archive_version(&file_name, &name)),
             file: file_name.clone(),
             sha: sha.clone(),
+            follow_source: bare_elf,
         });
         // A `.deb` is an ar container around the actual payload. Keep the
         // existing declaration, but derive the payload stream here so every
@@ -432,6 +518,14 @@ pub(crate) fn resolve_target_from(
     let Some((name, recipe_path)) =
         select_recipe(paths, &file_name, &path, exact, matching, &broken)?
     else {
+        if is_bare_elf(&file_name, content) {
+            return import_bare_elf(paths, &file_name, content, &sha, names);
+        }
+        if names.any() {
+            bail!(
+                "--name and --version apply only to a bare ELF executable; {file_name} is an archive"
+            );
+        }
         // A source archive can establish its own initial pin. Debian packages
         // are a self-describing prebuilt format; a tar without source markers
         // is imported as a prebuilt package so a downloaded archive remains
@@ -461,6 +555,15 @@ pub(crate) fn resolve_target_from(
                 temporary,
             ));
         }
+        if !derived.prebuilt_like {
+            derived.discard();
+            bail!(
+                "{file_name} has no supported build marker and does not look like a prebuilt package;\n  \
+                 add a .port recipe with explicit build steps, or include a top-level source marker\n  \
+                 (configure, Cargo.toml, meson.build, Makefile).\n  \
+                 A prebuilt archive must keep its files below root directories such as usr, etc, or opt."
+            );
+        }
         let imported = import_prebuilt_recipe(paths, &derived, &file_name, &sha);
         let name = derived.recipe.package.name.clone();
         let (recipe, recipe_path, temporary) = imported?;
@@ -473,11 +576,29 @@ pub(crate) fn resolve_target_from(
         ));
     };
     let recipe = recipe::Recipe::load(&recipe_path)?;
+    let bare_elf = is_bare_elf(&file_name, content);
+    if names.name.is_some() {
+        bail!(
+            "{} already names this package; --name applies only when importing a bare ELF",
+            recipe_path.display()
+        );
+    }
+    if names.any() && !bare_elf {
+        bail!(
+            "{} already declares this package; --name and --version apply only to a bare ELF",
+            recipe_path.display()
+        );
+    }
     let pending = (recipe.source.sha256 != sha).then(|| PendingRecipe {
         path: recipe_path.clone(),
-        version: archive_version(&file_name, &name),
+        version: names
+            .version
+            .clone()
+            .or_else(|| bare_elf.then(|| bare_elf_version(&file_name)).flatten())
+            .or_else(|| archive_version(&file_name, &name)),
         file: file_name.clone(),
         sha: sha.clone(),
+        follow_source: bare_elf,
     });
     let derived = file_name
         .to_ascii_lowercase()

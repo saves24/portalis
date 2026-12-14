@@ -43,8 +43,7 @@ fn bindable_runtime_path(path: &Path) -> bool {
         "/var/lib/portalis",
         "/var/db/portalis",
         "/var/log/portalis",
-        "/var/portalis",
-        "/usr/portalis",
+        "/portalis",
         "/etc/portalis",
     ] {
         if text == root || text.starts_with(&format!("{root}/")) {
@@ -92,7 +91,7 @@ fn bind_path(item: &str, write: bool) -> Result<LegacyBind> {
         "/var/lib/portalis",
         "/var/db/portalis",
         "/var/log/portalis",
-        "/usr/portalis",
+        "/portalis",
         "/etc/portalis",
     ] {
         if normalized == forbidden
@@ -311,8 +310,8 @@ pub(crate) fn exec(root: &str, package: &str, target: &str, args: &[String]) -> 
         && !crate::util::root_env_flag("PORTALIS_ALLOW_ROOT_LANDLOCK")
     {
         bail!(
-            "refusing to run a legacy container as root without bubblewrap; install bubblewrap \
-             or set PORTALIS_ALLOW_ROOT_LANDLOCK=1 after reviewing the weaker isolation"
+            "refusing to run a legacy container as root without a container runtime; install pwrap or \
+             bubblewrap, or set PORTALIS_ALLOW_ROOT_LANDLOCK=1 after reviewing the weaker isolation"
         );
     }
     let policy = load_policy(&canonical_root, package)?;

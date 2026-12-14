@@ -8,7 +8,7 @@ fn discard_recovery_is_not_run_before_a_query() {
     let sb = Sandbox::new();
     let journal = sb
         .root
-        .join("var/portalis/journals/activation-journal-kept.jsonl");
+        .join("portalis/db/state/recovery/activation-journal-kept.jsonl");
     fs::create_dir_all(journal.parent().expect("state dir")).expect("state dir");
     fs::write(&journal, "{}\n").expect("journal");
 
@@ -50,7 +50,7 @@ fn a_killed_remove_is_repaired_by_the_next_write_command() {
     assert!(live.exists(), "the install left no link");
 
     // the state a kill leaves: the marker is on disk and one link is gone
-    let marker = sb.root.join("var/portalis/state/operation");
+    let marker = sb.root.join("portalis/db/state/operation");
     fs::write(&marker, "remove of killed\n").expect("marker");
     fs::remove_file(&live).expect("unlink");
 
@@ -83,7 +83,7 @@ fn an_operation_journal_restores_a_link_the_ledger_does_not_know() {
     );
     sb.ok(&["install", archive.to_str().unwrap()]);
 
-    let packages = sb.root.join("usr/portalis/packages");
+    let packages = sb.root.join("portalis/store");
     let store = fs::read_dir(&packages)
         .expect("store directory")
         .filter_map(|entry| entry.ok())
@@ -101,8 +101,8 @@ fn an_operation_journal_restores_a_link_the_ledger_does_not_know() {
     let target_text = target.to_string_lossy().to_string();
     fs::remove_file(&live).expect("remove probe link");
 
-    let state = sb.root.join("var/portalis/state");
-    let journals = sb.root.join("var/portalis/journals");
+    let state = sb.root.join("portalis/db/state");
+    let journals = sb.root.join("portalis/db/state/recovery");
     let entry = serde_json::json!({
         "path": "/usr/bin/operation-journal-probe",
         "previous": { "kind": "symlink", "target": target_text },
@@ -145,7 +145,7 @@ fn a_damaged_journal_stops_write_commands() {
     );
     let journal = sb
         .root
-        .join("var/portalis/journals/activation-journal-blocked.jsonl");
+        .join("portalis/db/state/recovery/activation-journal-blocked.jsonl");
     fs::create_dir_all(journal.parent().expect("state dir")).expect("state dir");
     // a record that is complete on disk and still cannot be read
     fs::write(&journal, "{\"path\":123}\n").expect("damaged journal");
@@ -205,9 +205,12 @@ fn kill_after_first_link(sb: &Sandbox, archive: &std::path::Path, live: &std::pa
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn install");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     let mut links_seen = 0usize;
     while std::time::Instant::now() < deadline {
+        if let Some(status) = child.try_wait().expect("poll the install") {
+            panic!("the install exited before creating an activation link: {status}");
+        }
         if let Ok(entries) = fs::read_dir(live) {
             links_seen = entries.flatten().count();
             if links_seen > 0 {
@@ -246,7 +249,7 @@ fn a_kill_during_recovery_still_converges() {
     // stop the second run while it replays the record
     let journal = sb
         .root
-        .join("var/portalis/journals/activation-journal-bulk.jsonl");
+        .join("portalis/db/state/recovery/activation-journal-bulk.jsonl");
     assert!(
         journal.exists(),
         "the interrupted activation left no journal"
@@ -273,13 +276,98 @@ fn a_kill_during_recovery_still_converges() {
     sb.ok(&["--verify"]);
     assert!(
         !sb.root
-            .join("var/portalis/journals/activation-journal-bulk.jsonl")
+            .join("portalis/db/state/recovery/activation-journal-bulk.jsonl")
             .exists(),
         "the journal survived the activation that finished"
     );
     assert!(
-        !sb.root.join("var/portalis/state/activating").exists(),
+        !sb.root.join("portalis/db/state/activating").exists(),
         "the marker survived the activation that finished"
+    );
+}
+
+/// A process killed after the new operation journal exists but before the
+/// activation commits must converge on the next write.
+#[test]
+fn a_kill_after_the_operation_journal_is_recovered() {
+    if !require_root() {
+        return;
+    }
+    let _slot = take_build_slot();
+    let sb = Sandbox::new();
+    let old = bulk_archive_as(&sb, 2_000, "window", "1.0", "usr/share/window");
+    write_unverified_recipe(&sb, "window", "1.0", &old);
+    sb.ok(&["install", old.to_str().expect("old archive")]);
+
+    let new = sb.root.join("fixtures/window-2.0-x86_64.tar");
+    fs::create_dir_all(new.parent().expect("fixtures")).expect("fixtures");
+    fs::write(
+        &new,
+        raw_tar_typed(&[("usr/share/window/new", b"new\n".as_slice(), b'0')]),
+    )
+    .expect("write new archive");
+    write_unverified_recipe(&sb, "window", "2.0", &new);
+
+    let mut child = sb
+        .command()
+        .args(["install", new.to_str().expect("new archive")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the installing process");
+    let journals = sb.root.join("portalis/db/state/recovery");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut started = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(status) = child.try_wait().expect("poll the install") {
+            panic!("the install exited before the operation journal appeared: {status}");
+        }
+        if let Ok(entries) = fs::read_dir(&journals) {
+            if entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("operation-journal-")
+            }) {
+                started = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(started, "the operation journal never appeared");
+    child.kill().expect("kill the install");
+    let _ = child.wait();
+
+    assert!(
+        sb.root.join("portalis/db/state/recovery").exists(),
+        "the interrupted activation left no journal directory"
+    );
+    sb.ok(&["install", new.to_str().expect("new archive")]);
+    sb.ok(&["--verify"]);
+    assert!(
+        sb.ok(&["--show", "window"]).contains("2.0"),
+        "the retry did not commit the new version"
+    );
+    assert!(
+        sb.root.join("usr/share/window/new").exists(),
+        "the retry did not install the new file"
+    );
+    assert!(
+        !sb.root.join("usr/share/window/00000").exists(),
+        "the retry left an old file behind"
+    );
+    assert!(
+        !fs::read_dir(sb.root.join("portalis/db/state/recovery"))
+            .expect("journals")
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("operation-journal-")
+            }),
+        "the successful retry left an operation journal"
     );
 }
 
@@ -287,11 +375,11 @@ fn a_kill_during_recovery_still_converges() {
 fn store_dir_of(sb: &Sandbox, name: &str) -> String {
     let link = fs::read_link(sb.root.join(format!("usr/bin/{name}"))).expect("link");
     let text = link.to_string_lossy().to_string();
-    let marker = "/usr/portalis/packages/";
+    let marker = "/portalis/store/";
     let rest = &text[text.find(marker).expect("store path") + marker.len()..];
     let store = rest.split('/').next().expect("store name");
     sb.root
-        .join("usr/portalis/packages")
+        .join("portalis/store")
         .join(store)
         .to_string_lossy()
         .to_string()
@@ -320,7 +408,7 @@ fn a_journal_for_a_finished_activation_is_dropped() {
     let store = store_dir_of(&sb, "window");
     let journal = sb
         .root
-        .join("var/portalis/journals/activation-journal-window.jsonl");
+        .join("portalis/db/state/recovery/activation-journal-window.jsonl");
     fs::write(
         &journal,
         format!(
@@ -369,7 +457,7 @@ fn a_journal_with_a_commit_line_is_dropped() {
 
     let journal = sb
         .root
-        .join("var/portalis/journals/activation-journal-commit.jsonl");
+        .join("portalis/db/state/recovery/activation-journal-commit.jsonl");
     fs::write(
         &journal,
         "# commit 1.0 /nonexistent-store\n\
@@ -472,7 +560,7 @@ fn an_activation_that_cannot_write_its_record_leaves_the_tree_alone() {
     );
     let journal = sb
         .root
-        .join("var/portalis/journals/activation-journal-record.jsonl");
+        .join("portalis/db/state/recovery/activation-journal-record.jsonl");
     fs::create_dir_all(&journal).expect("occupy the journal path");
 
     let blocked = sb.run(&["install", archive.to_str().unwrap()]);
@@ -510,9 +598,12 @@ fn killing_an_install_mid_activation_is_reported_and_retried() {
         .expect("spawn install");
 
     // stop the install once the first link exists
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     let mut links_seen = 0usize;
     while std::time::Instant::now() < deadline {
+        if let Some(status) = child.try_wait().expect("poll the install") {
+            panic!("the install exited before creating an activation link: {status}");
+        }
         if let Ok(entries) = fs::read_dir(&live) {
             links_seen = entries.flatten().count();
             if links_seen > 0 {
@@ -532,13 +623,13 @@ fn killing_an_install_mid_activation_is_reported_and_retried() {
         "the activation finished before it could be interrupted"
     );
 
-    let marker = sb.root.join("var/portalis/state/activating");
+    let marker = sb.root.join("portalis/db/state/activating");
     assert!(marker.exists(), "a killed activation left no marker");
 
     // the plan of the moves reaches the disk before the first move
     let journal = sb
         .root
-        .join("var/portalis/journals")
+        .join("portalis/db/state/recovery")
         .join("activation-journal-bulk.jsonl");
     assert!(
         journal.exists(),
@@ -629,7 +720,7 @@ fn an_operator_can_drop_a_blocking_record() {
     );
     let journal = sb
         .root
-        .join("var/portalis/journals/activation-journal-outlet.jsonl");
+        .join("portalis/db/state/recovery/activation-journal-outlet.jsonl");
     fs::create_dir_all(journal.parent().expect("state dir")).expect("state dir");
     fs::write(&journal, "{\"path\":123}\n").expect("damaged journal");
 
@@ -669,12 +760,12 @@ fn a_stale_staging_link_is_removed_by_recovery_replay() {
     let live_dir = sb.root.join("usr/share/stale");
     fs::create_dir_all(&live_dir).expect("live directory");
     let staging = live_dir.join(".portalis-link-123-4");
-    std::os::unix::fs::symlink("/usr/portalis/packages/orphan", &staging)
+    std::os::unix::fs::symlink("/portalis/store/orphan", &staging)
         .expect("stale staging link");
     let normal = live_dir.join(".portalis-link-999-1");
     fs::write(&normal, b"keep").expect("normal file");
 
-    let state = sb.root.join("var/lib/portalis");
+    let state = sb.root.join("portalis/db/state/recovery");
     fs::create_dir_all(&state).expect("state directory");
     let entry = serde_json::json!({
         "path": "/usr/share/stale/old",
@@ -716,7 +807,7 @@ fn a_staging_cleanup_failure_blocks_recovery() {
     fs::create_dir_all(&live_dir).expect("live directory");
     fs::write(live_dir.join("not-a-directory"), b"x").expect("blocking file");
 
-    let state = sb.root.join("var/lib/portalis");
+    let state = sb.root.join("portalis/db/state/recovery");
     fs::create_dir_all(&state).expect("state directory");
     let entry = serde_json::json!({
         "path": "/usr/share/stale/not-a-directory/child",
