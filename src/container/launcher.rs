@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use std::path::Path;
 
 use super::policy::{BindPath, Policy};
-use crate::runtime::backend::{self, LaunchSpec, RuntimeBackend, RuntimeName, RuntimeSelection};
+use crate::runtime::backend::{self, LaunchSpec, RuntimeName, RuntimeSelection};
 use crate::runtime::protocol::{
     Mount as PwrapMount, Namespace as PwrapNamespace, Process as PwrapProcess,
     PwrapConfig, PROTOCOL as PWRAP_PROTOCOL,
@@ -689,9 +689,7 @@ fn pwrap_script(
     ))
 }
 
-/// Renders a launcher through an already-selected backend. This is the
-/// `RuntimeBackend` implementation entry point; keeping the dispatch here lets
-/// the backend trait stay independent from shell rendering details.
+/// Renders a launcher through an already-selected runtime.
 pub(crate) fn render_selected(runtime: &RuntimeSelection, spec: &LaunchSpec<'_>) -> Result<String> {
     match runtime.name {
         RuntimeName::Pwrap => pwrap_script(
@@ -740,7 +738,7 @@ pub(crate) fn script(
         target,
         policy,
     };
-    runtime.launch(&spec)
+    render_selected(&runtime, &spec)
 }
 
 #[cfg(test)]

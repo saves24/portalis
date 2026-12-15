@@ -49,22 +49,6 @@ pub(crate) struct LaunchSpec<'a> {
     pub(crate) policy: &'a crate::container::policy::Policy,
 }
 
-/// A single backend interface used by the launcher renderer.
-pub(crate) trait RuntimeBackend {
-    fn selection(&self) -> &RuntimeSelection;
-    fn launch(&self, spec: &LaunchSpec<'_>) -> Result<String>;
-}
-
-impl RuntimeBackend for RuntimeSelection {
-    fn selection(&self) -> &RuntimeSelection {
-        self
-    }
-
-    fn launch(&self, spec: &LaunchSpec<'_>) -> Result<String> {
-        crate::container::launcher::render_selected(self, spec)
-    }
-}
-
 pub(crate) fn select() -> Result<Option<RuntimeSelection>> {
     let paths = Paths::new();
     let pwrap = paths.pwrap();

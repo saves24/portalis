@@ -498,9 +498,20 @@ fn run() -> Result<()> {
     }
     let paths = Paths::new();
     paths.validate()?;
-    // Data-root creation belongs to portalisd. CLI commands only require the
-    // marker; they never create or repair the data root by themselves.
-    paths.require_initialized()?;
+    let dry_run = crate::cli::install_flags().dry_run;
+    let clean_preview = matches!(&cli.command, Some(Commands::Clean { yes: false, .. }));
+    let read_only = query_requested(&cli) || cli.command.is_none() || clean_preview || dry_run;
+    let migration_needed = crate::migration::needs_migration(&paths)?;
+    let migrating_write = migration_needed
+        && !read_only
+        && !matches!(cli.command, Some(Commands::Config { .. }))
+        && cli.logs.is_none()
+        && !cli.check;
+    // Data-root creation belongs to portalisd. A legacy layout is migrated by
+    // a write command before the new root has its initialization markers.
+    if !migrating_write {
+        paths.require_initialized()?;
+    }
     check_listing(&cli)?;
     if util::env_flag("PORTALIS_DRY_RUN") {
         match cli.command.as_ref() {
@@ -557,10 +568,6 @@ fn run() -> Result<()> {
         json::done(serde_json::json!({ "kind": "container" }));
         return Ok(());
     }
-    let dry_run = crate::cli::install_flags().dry_run;
-    let clean_preview = matches!(&cli.command, Some(Commands::Clean { yes: false, .. }));
-    let read_only = query_requested(&cli) || cli.command.is_none() || clean_preview || dry_run;
-    let migration_needed = crate::migration::needs_migration(&paths)?;
     if migration_needed {
         if dry_run {
             bail!("dry-run cannot migrate legacy Portalis data; run a write command first");
