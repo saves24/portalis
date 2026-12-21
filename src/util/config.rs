@@ -1,7 +1,6 @@
-//! Reading the `key = value` configuration files recipes and the panel use.
-use anyhow::{bail, Context, Result};
+//! Reading `key = value` configuration files used by build defaults and the controller.
+use anyhow::{bail, Result};
 use std::collections::BTreeMap;
-use std::path::Path;
 
 /// Line-oriented settings: `key = value`, comma separated lists, `<<END` blocks
 /// for multi-line text, `#` comments.
@@ -154,36 +153,6 @@ pub(super) fn strip_comment(value: &str) -> &str {
         }
     }
     value
-}
-
-const CONFIG_KEYS: [&str; 12] = [
-    "security.require_signature",
-    "maintenance.retain_generations",
-    "maintenance.backup_retention_days",
-    "maintenance.stale_build_age_seconds",
-    "maintenance.build_logs_per_package",
-    "build.scrub_paths",
-    "build.jobs",
-    "build.limit_memory_mb",
-    "build.limit_file_mb",
-    "build.limit_cpu_seconds",
-    "build.limit_open_files",
-    "build.limit_processes",
-];
-
-/// Reads a settings file; a missing file yields empty settings.
-pub fn load_conf(path: &Path) -> Result<Conf> {
-    let conf = match std::fs::read_to_string(path) {
-        Ok(text) => Conf::parse(&text).with_context(|| format!("parsing {}", path.display()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Conf::default()),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-    };
-    for key in conf.keys() {
-        if !CONFIG_KEYS.contains(&key) {
-            bail!("unknown configuration key {key}");
-        }
-    }
-    Ok(conf)
 }
 
 pub(super) fn unquote(value: &str) -> String {

@@ -24,7 +24,7 @@ pub struct IntegrityState {
     /// Definite tampering, missing files or broken manifests/live links.
     #[serde(default)]
     pub failures: Vec<String>,
-    /// Signed or manifest conditions that cannot be verified with current keys.
+    /// Manifest conditions that cannot be verified.
     #[serde(default)]
     pub unverified: Vec<String>,
     /// Packages with no stored manifest; distinct from a changed manifest.
@@ -33,8 +33,6 @@ pub struct IntegrityState {
     /// Interrupted transactions and recovery records; not integrity failures.
     #[serde(default)]
     pub interrupted: Vec<String>,
-    pub pending_packages: usize,
-    pub pending_files: usize,
     pub pending_journals: usize,
     #[serde(default)]
     pub pending_switches: usize,
@@ -46,32 +44,26 @@ pub fn refresh(paths: &Paths) -> Result<IntegrityState> {
     }
     let _read = match ReadLock::try_acquire(paths)? {
         Some(lock) => lock,
-        None => {
-            let record = busy_record();
-            write(paths, &record)?;
-            return Ok(record);
-        }
+        None => return Ok(busy_record()),
     };
     let findings = integrity::findings(paths)?;
     let pending = pending::inspect(paths)?;
-    let pending_switches = crate::container::pending_switch::count(paths)?;
+    let pending_switches = crate::store::pending_switch::count(paths)?;
     let mut problems = findings.messages();
     problems.extend(pending.messages());
     if pending_switches > 0 {
         problems.push(format!(
-            "pending: {pending_switches} deferred container switch(es)"
+            "pending: {pending_switches} deferred store switch(es)"
         ));
     }
-    let state = if paths.data_root().join("needs-reinstall").is_file()
-        || findings.has_failures()
-    {
+    let state = if paths.data_root().join("needs-reinstall").is_file() || findings.has_failures() {
         "integrity-failure"
     } else if pending.journals > 0
         || !pending.interrupted.is_empty()
         || !pending.problems.is_empty()
     {
         "interrupted"
-    } else if pending.packages > 0 || pending.files > 0 || pending_switches > 0 {
+    } else if pending_switches > 0 {
         "pending"
     } else if !findings.unverified.is_empty() || !findings.manifest_missing.is_empty() {
         "unverified"
@@ -89,8 +81,6 @@ pub fn refresh(paths: &Paths) -> Result<IntegrityState> {
         unverified: findings.unverified,
         manifest_missing: findings.manifest_missing,
         interrupted: pending.interrupted,
-        pending_packages: pending.packages,
-        pending_files: pending.files,
         pending_journals: pending.journals,
         pending_switches,
     };
@@ -110,8 +100,6 @@ fn busy_record() -> IntegrityState {
         unverified: Vec::new(),
         manifest_missing: Vec::new(),
         interrupted: Vec::new(),
-        pending_packages: 0,
-        pending_files: 0,
         pending_journals: 0,
         pending_switches: 0,
     }
@@ -129,8 +117,7 @@ fn state_path(paths: &Paths) -> std::path::PathBuf {
 
 fn write(paths: &Paths, record: &IntegrityState) -> Result<()> {
     let directory = paths.state_dir();
-    fs::create_dir_all(&directory)
-        .with_context(|| format!("creating {}", directory.display()))?;
+    fs::create_dir_all(&directory).with_context(|| format!("creating {}", directory.display()))?;
     let destination = state_path(paths);
     let temporary = directory.join(format!(".{STATE_FILE}.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&temporary);

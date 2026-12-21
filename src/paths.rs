@@ -2,7 +2,6 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 /// File extensions and defaults that define the on-disk contract.
-pub const RECIPE_EXTENSION: &str = "port";
 pub const CONFIG_NAME: &str = "config.port";
 pub const DEFAULT_PREFIX: &str = "/usr";
 pub const DEFAULT_BUILD_SYSTEM: &str = "autotools";
@@ -16,35 +15,27 @@ pub const VAR_ROOT: &str = "/portalis";
 pub const DB_DIR: &str = "/portalis/db";
 pub const STATE_DIR: &str = "/portalis/db/state";
 pub const BACKUP_DIR: &str = "/portalis/archive/configs";
-pub const CONTAINERS_DIR: &str = "/portalis/containers";
+pub const STORES_DIR: &str = "/portalis/stores";
 pub const ARCHIVE_DIR: &str = "/portalis/archive";
 pub const ARCHIVE_SOFTWARE_DIR: &str = "/portalis/archive/software";
 pub const ARCHIVE_CONFIGS_DIR: &str = "/portalis/archive/configs";
-pub const ARCHIVE_CONTAINERS_DIR: &str = "/portalis/archive/containers";
+pub const ARCHIVE_STORES_DIR: &str = "/portalis/archive/stores";
 pub const RUNTIME_DIR: &str = "/portalis/runtime";
-pub const RUNTIME_PWRAP: &str = "/portalis/runtime/pwrap";
-pub const RUNTIME_PWRAP_VERSION: &str = "/portalis/runtime/pwrap.version";
-pub const RUNTIME_PWRAP_SOURCE: &str = "/usr/lib/portalis/pwrap";
+pub const RUNTIME_PSTRATUM: &str = "/portalis/runtime/pstratum";
+pub const RUNTIME_PSTRATUM_VERSION: &str = "/portalis/runtime/pstratum.version";
+pub const RUNTIME_PSTRATUM_SOURCE: &str = "/usr/lib/portalis/pstratum";
 pub const HOST_DEPS_DIR: &str = "/portalis/db/host-deps";
 pub const RECOVERY_DIR: &str = "/portalis/db/state/recovery";
 pub const BUILDS_DIR: &str = "/portalis/db/builds";
-pub const APPCONFIG_DIR: &str = "/portalis/db/appconfig";
+/// Persistent metadata for Application Groups (snapshots, group /var).
+pub const APPGROUPS_DIR: &str = "/portalis/app_groups";
+/// Volatile per-group runtime state (socket, state file, broker namespace data).
+pub const GROUP_RUNTIME_DIR: &str = "/run/portalis-groups";
+/// Group launcher scripts installed beside the store launchers.
+pub const GROUP_LAUNCHER_ROOT: &str = "/usr/local/lib/portalis/group-launchers";
 pub const STORE_ETC_DIR: &str = "/portalis/db/store-etc";
-/// Prefixes of the journal files kept below [`RECOVERY_DIR`].
-pub const ACTIVATION_JOURNAL_PREFIX: &str = "activation-journal-";
+/// Prefix of operation journal files kept below [`RECOVERY_DIR`].
 pub const OPERATION_JOURNAL_PREFIX: &str = "operation-journal-";
-pub const ROLLBACK_JOURNAL_PREFIX: &str = "rollback-adopted-";
-/// The operation marker file name in the state directory.
-pub const OPERATION_MARKER: &str = "operation";
-/// The activation marker file name in the state directory.
-pub const ACTIVATING_MARKER: &str = "activating";
-/// The systemd unit that applies deferred activations.
-pub const SHUTDOWN_UNIT: &str = "portalis.service";
-
-/// True when the path names a recipe file.
-pub fn is_recipe(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()) == Some(RECIPE_EXTENSION)
-}
 
 /// All filesystem locations used by Portalis.
 #[derive(Clone, Debug)]
@@ -60,7 +51,7 @@ impl Default for Paths {
 }
 
 fn is_root() -> bool {
-    unsafe { libc::geteuid() == 0 }
+    unsafe { libc::getuid() == 0 && libc::geteuid() == 0 }
 }
 
 fn ensure_directory(path: &Path) -> Result<()> {
@@ -178,22 +169,6 @@ impl Paths {
         self.under(ETC_DIR)
     }
 
-    pub fn config_file(&self) -> PathBuf {
-        self.config_etc().join(CONFIG_NAME)
-    }
-
-    pub fn recipe_file(&self, name: &str) -> PathBuf {
-        self.recipes().join(format!("{name}.{RECIPE_EXTENSION}"))
-    }
-
-    pub fn recipes(&self) -> PathBuf {
-        self.config_etc().join("packages")
-    }
-
-    pub fn trusted_keys(&self) -> PathBuf {
-        self.config_etc().join("trusted-keys")
-    }
-
     pub fn state_dir(&self) -> PathBuf {
         self.under(STATE_DIR)
     }
@@ -218,32 +193,26 @@ impl Paths {
         self.under(ARCHIVE_CONFIGS_DIR)
     }
 
-    pub fn archive_containers(&self) -> PathBuf {
-        self.under(ARCHIVE_CONTAINERS_DIR)
+    pub fn archive_stores(&self) -> PathBuf {
+        self.under(ARCHIVE_STORES_DIR)
     }
 
     pub fn runtime_dir(&self) -> PathBuf {
         self.under(RUNTIME_DIR)
     }
 
-    pub fn pwrap(&self) -> PathBuf {
-        self.under(RUNTIME_PWRAP)
+    pub fn pstratum(&self) -> PathBuf {
+        self.under(RUNTIME_PSTRATUM)
     }
 
-    pub fn pwrap_version(&self) -> PathBuf {
-        self.under(RUNTIME_PWRAP_VERSION)
+    pub fn pstratum_version(&self) -> PathBuf {
+        self.under(RUNTIME_PSTRATUM_VERSION)
     }
 
     /// Distribution copy installed beside the CLI, outside /portalis so it can
     /// heal a deleted runtime directory.
-    pub fn pwrap_source(&self) -> PathBuf {
-        self.under(RUNTIME_PWRAP_SOURCE)
-    }
-
-    pub fn shutdown_unit(&self) -> PathBuf {
-        self.under(&format!(
-            "/etc/systemd/system/shutdown.target.wants/{SHUTDOWN_UNIT}"
-        ))
+    pub fn pstratum_source(&self) -> PathBuf {
+        self.under(RUNTIME_PSTRATUM_SOURCE)
     }
 
     pub fn last_good(&self) -> PathBuf {
@@ -261,16 +230,8 @@ impl Paths {
         self.etc().join("write.lock")
     }
 
-    pub fn activation_marker(&self) -> PathBuf {
-        self.state_dir().join(ACTIVATING_MARKER)
-    }
-
-    pub fn operation_marker(&self) -> PathBuf {
-        self.state_dir().join(OPERATION_MARKER)
-    }
-
-    /// Persistent queue of container switches that were deferred because a
-    /// process still holds the previous active container open.
+    /// Persistent queue of store switches that were deferred because a
+    /// process still holds the previous active store open.
     pub fn pending_switches(&self) -> PathBuf {
         self.state_dir().join("pending-switches.json")
     }
@@ -279,27 +240,17 @@ impl Paths {
         self.under(BACKUP_DIR)
     }
 
-    pub fn containers_dir(&self) -> PathBuf {
-        self.under(CONTAINERS_DIR)
+    pub fn stores_dir(&self) -> PathBuf {
+        self.under(STORES_DIR)
     }
 
     pub fn host_deps_dir(&self) -> PathBuf {
         self.under(HOST_DEPS_DIR)
     }
 
-    pub fn activation_journal(&self, pkg: &str) -> PathBuf {
-        self.journals_dir()
-            .join(format!("{ACTIVATION_JOURNAL_PREFIX}{pkg}.jsonl"))
-    }
-
     pub fn operation_journal(&self, label: &str) -> PathBuf {
         self.journals_dir()
             .join(format!("{OPERATION_JOURNAL_PREFIX}{label}.jsonl"))
-    }
-
-    pub fn rollback_journal(&self, id: i64) -> PathBuf {
-        self.journals_dir()
-            .join(format!("{ROLLBACK_JOURNAL_PREFIX}{id}.json"))
     }
 
     pub fn db_dir(&self) -> PathBuf {
@@ -316,10 +267,6 @@ impl Paths {
 
     pub fn store_etc(&self) -> PathBuf {
         self.under(STORE_ETC_DIR)
-    }
-
-    pub fn appconfig(&self) -> PathBuf {
-        self.under(APPCONFIG_DIR)
     }
 
     pub fn logs(&self) -> PathBuf {
@@ -342,16 +289,15 @@ impl Paths {
             self.data_root(),
             self.db_dir(),
             self.state_dir(),
-            self.containers_dir(),
+            self.stores_dir(),
             self.archive_root(),
             self.archive_software(),
             self.archive_configs(),
-            self.archive_containers(),
+            self.archive_stores(),
             self.runtime_dir(),
             self.host_deps_dir(),
             self.journals_dir(),
             self.logs(),
-            self.appconfig(),
         ] {
             ensure_directory(&dir)?;
         }
@@ -367,16 +313,15 @@ impl Paths {
             (self.data_root(), 0o751),
             (self.db_dir(), 0o751),
             (self.state_dir(), 0o751),
-            (self.containers_dir(), 0o755),
+            (self.stores_dir(), 0o755),
             (self.archive_root(), 0o751),
             (self.archive_software(), 0o750),
             (self.archive_configs(), 0o700),
-            (self.archive_containers(), 0o750),
+            (self.archive_stores(), 0o750),
             (self.runtime_dir(), 0o711),
-            (self.host_deps_dir(), 0o755),
+            (self.host_deps_dir(), 0o700),
             (self.journals_dir(), 0o750),
             (self.logs(), 0o750),
-            (self.appconfig(), 0o750),
         ] {
             close_directory(&dir, mode)?;
         }
@@ -389,9 +334,7 @@ impl Paths {
     pub fn require_initialized(&self) -> Result<()> {
         let marker = self.data_root().join(".initialized");
         if !marker.is_file() {
-            bail!(
-                "Portalis is not initialized; start portalisd or rerun the installer"
-            );
+            bail!("Portalis is not initialized; start portalisd or rerun the installer");
         }
         Ok(())
     }
@@ -401,26 +344,11 @@ impl Paths {
             bail!("PORTALIS_ROOT is only available to root for write commands");
         }
         self.validate()?;
-        for dir in [
-            self.etc(),
-            self.recipes(),
-            self.trusted_keys(),
-            self.store(),
-            self.store_etc(),
-            self.appconfig(),
-        ] {
+        for dir in [self.etc(), self.store(), self.store_etc()] {
             ensure_directory(&dir)?;
         }
         self.ensure_data_layout()?;
-        // Recipe and trusted-key directories 0750; the data directories are
-        // closed by ensure_data_layout.
-        for (dir, mode) in [
-            (self.etc(), 0o750),
-            (self.recipes(), 0o750),
-            (self.trusted_keys(), 0o750),
-        ] {
-            close_directory(&dir, mode)?;
-        }
+        close_directory(&self.etc(), 0o750)?;
         Ok(())
     }
 
@@ -452,80 +380,4 @@ pub(crate) fn location_id(path: &Path) -> Option<(u64, u64, std::ffi::OsString)>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn data_paths_share_the_new_root() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(dir.path());
-        paths.ensure_layout().expect("layout");
-        let root = dir.path().join("portalis");
-        for path in [
-            paths.data_root(),
-            paths.db_dir(),
-            paths.state_dir(),
-            paths.archive_root(),
-            paths.archive_software(),
-            paths.archive_configs(),
-            paths.containers_dir(),
-            paths.runtime_dir(),
-            paths.archive_containers(),
-            paths.host_deps_dir(),
-            paths.journals_dir(),
-            paths.logs(),
-            paths.appconfig(),
-        ] {
-            assert!(
-                path.starts_with(&root),
-                "{} is outside {}",
-                path.display(),
-                root.display()
-            );
-            assert!(path.is_dir(), "{} was not created", path.display());
-        }
-        assert!(!dir.path().join("var/lib/portalis").exists());
-        assert!(!dir.path().join("var/db/portalis").exists());
-        assert!(!dir.path().join("var/log/portalis").exists());
-    }
-
-    #[test]
-    fn an_empty_root_setting_means_the_real_root() {
-        assert_eq!(root_from(None), PathBuf::from("/"));
-        assert_eq!(root_from(Some("".into())), PathBuf::from("/"));
-        assert_eq!(
-            root_from(Some("/tmp/sandbox".into())),
-            PathBuf::from("/tmp/sandbox")
-        );
-    }
-
-    #[test]
-    fn a_symlinked_layout_directory_is_refused() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().join("root");
-        std::fs::create_dir_all(&root).expect("root");
-        let outside = dir.path().join("outside");
-        std::fs::create_dir_all(&outside).expect("outside");
-        std::os::unix::fs::symlink(&outside, root.join("etc")).expect("etc link");
-        let paths = Paths::at(&root);
-        let error = paths
-            .ensure_layout()
-            .expect_err("symlinked layout accepted");
-        assert!(format!("{error}").contains("symlink"), "{error:#}");
-    }
-
-    #[test]
-    fn alias_paths_have_the_same_location_identity() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let real = dir.path().join("real");
-        std::fs::create_dir_all(&real).expect("real");
-        let file = real.join("file");
-        std::fs::write(&file, b"x").expect("file");
-        let alias = dir.path().join("alias");
-        std::os::unix::fs::symlink(&real, &alias).expect("alias");
-        assert_eq!(
-            location_id(&real.join("file")),
-            location_id(&alias.join("file"))
-        );
-    }
-}
+mod tests;

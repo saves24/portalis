@@ -7,9 +7,9 @@ use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::container::depends::{Dependency, VersionConstraint, VersionOp};
-use crate::container::host::{HostIndex, HostPackage};
 use crate::distro::dependency::{build_dependency, split_version};
+use crate::store::depends::{Dependency, VersionConstraint, VersionOp};
+use crate::store::host::{HostIndex, HostPackage};
 
 pub(crate) struct PacmanHost;
 
@@ -157,12 +157,12 @@ impl HostIndex for PacmanHost {
         name: &str,
         constraint: Option<&VersionConstraint>,
     ) -> Result<Option<HostPackage>> {
-        crate::container::depends::validate_package(name)?;
+        crate::store::depends::validate_package(name)?;
         let Some((installed_name, version)) = Self::installed_version(name)? else {
             if let Some(provider) = Self::provider(name)? {
                 return self.package(&provider, None);
             }
-            if let Some(path) = crate::container::host::host_libraries()?
+            if let Some(path) = crate::store::host::host_libraries()?
                 .into_iter()
                 .find(|path| {
                     path.file_name()
@@ -171,6 +171,7 @@ impl HostIndex for PacmanHost {
                 })
             {
                 return Ok(Some(HostPackage {
+                    root: None,
                     name: name.to_string(),
                     version: String::new(),
                     depends: Vec::new(),
@@ -192,6 +193,7 @@ impl HostIndex for PacmanHost {
             }
         }
         Ok(Some(HostPackage {
+            root: None,
             name: name.to_string(),
             version,
             depends: Self::dependencies(name)?,
@@ -200,7 +202,7 @@ impl HostIndex for PacmanHost {
     }
 
     fn libraries(&self) -> Result<Vec<PathBuf>> {
-        crate::container::host::host_libraries()
+        crate::store::host::host_libraries()
     }
 }
 
@@ -260,48 +262,4 @@ pub(crate) fn parse_dependency(text: &str) -> Option<Dependency> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_provides_sections() {
-        let text = "%NAME%\nncurses\n\n%PROVIDES%\nlibncursesw.so=6-64\n\n";
-        assert_eq!(
-            description_field(text, "%NAME%").as_deref(),
-            Some("ncurses")
-        );
-        assert_eq!(
-            description_field(text, "%PROVIDES%").as_deref(),
-            Some("libncursesw.so=6-64")
-        );
-    }
-
-    #[test]
-    fn parses_depends_with_versions() {
-        let dependencies = parse_dependencies(
-            "Name            : app\nDepends On      : glibc  libfoo>=2\nOptional Deps   : bar\n",
-        );
-        assert_eq!(dependencies.len(), 2);
-        assert_eq!(dependencies[0].alternatives[0].package, "glibc");
-        let constraint = dependencies[1].alternatives[0].constraint.as_ref().unwrap();
-        assert_eq!(constraint.op, VersionOp::AfterOrEqual);
-        assert_eq!(constraint.version, "2");
-    }
-
-    #[test]
-    fn ignores_none_and_unknown_names() {
-        let dependencies = parse_dependencies("Depends On      : None\n");
-        assert!(dependencies.is_empty());
-        assert!(parse_dependency("pkg-config>=1").is_some());
-        assert!(parse_dependency("coreutils").is_some());
-    }
-
-    #[test]
-    fn accepts_versioned_dependency_text() {
-        let (package, operator, version) = split_version("libfoo>=1.2-3");
-        assert_eq!(
-            (package, operator, version),
-            ("libfoo", Some(">="), Some("1.2-3"))
-        );
-    }
-}
+mod tests;

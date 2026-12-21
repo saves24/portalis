@@ -4,9 +4,9 @@
 
 ## What it is
 
-Portalis is an offline package manager for Linux. It installs software from local archives, activates files through links, and keeps snapshots so an installation can be rolled back. The installed command is `moirse`.
+Portalis is a package manager for Linux. It installs software from local archives, creates host launchers for installed commands, and supports upgrade, rollback and removal. The installed command is `moirse`.
 
-Portalis does not download packages or install dependencies automatically. Download the application archives yourself and install them explicitly.
+Dependencies of a prebuilt archive are placed with the software in its own directory and are not installed into the host package manager. Source archives are built in their own directory. Installation reports the services associated with the software; enabling, disabling or removing them remains the user's choice.
 
 ## Requirements
 
@@ -43,49 +43,30 @@ Check the installed version:
 moirse --version
 ```
 
-## Use
+## Command reference
 
-Install an application from a local archive:
+All user-facing commands are provided by `moirse`:
 
-```sh
-sudo moirse install ./app-1.0.tar.gz
-sudo moirse upgrade ./app-2.0.tar.gz
-```
-
-Both commands accept several archives in one invocation, for example
-`moirse upgrade ./app-2.0.tar.gz ./tool-3.0.deb`. Independent archives may be
-checked in parallel; state-changing install transactions still go through the
-existing lock and database.
-
-Source archives support automatic generation of a basic Recipe and a SHA-256 pin. If a Recipe already exists, installation uses its configuration; a hash mismatch causes the installation to be refused.
-
-Prebuilt archives are supported. For strict publisher-signature verification, enable `security.require_signature = true`. By default, an archive without a verified publisher signature produces an explicit warning.
-
-List installed packages:
-
-```sh
-moirse
-```
-
-Check installed files:
-
-```sh
-sudo moirse --verify
-```
-
-See the available commands:
-
-```sh
-moirse --help
-```
+| Command | Purpose |
+| --- | --- |
+| `moirse install ARCHIVE...` | Install one or more source or prebuilt archives (root). |
+| `moirse upgrade ARCHIVE...` | Upgrade installed software from one or more archives (root). |
+| `moirse remove NAME` | Remove all stores for a software name; use `moirse remove all` to remove every store (root). |
+| `moirse ls` | List installed application stores and command launchers. |
+| `moirse which SOFTWARE` | Show the installed store selected for a software name. |
+| `moirse rollback SOFTWARE VERSION` | Switch a software name back to an archived version (root). |
+| `moirse clean` | Show inactive stores; `sudo moirse clean --yes` removes them (root with `--yes`). |
+| `moirse doctor` | Check the Portalis layout, stores, runtime and host integration health. |
+| `moirse config` | Show the current store unit configuration and status. |
+| `moirse --version` | Print the installed Portalis version. |
+| `moirse --help` | Show command help; `moirse <command> --help` shows options for one command. |
 
 ## Notes
 
 - Run installation and removal as root.
-- The official installer checks the release signature and checksum before installing.
-- Portalis only installs archives you provide. It does not fetch packages or dependencies for you.
-- Files currently used by running processes can be replaced when the system shuts down.
-- For strict publisher-signature verification, enable `security.require_signature = true`. By default, prebuilt archives without a verified publisher signature produce an explicit warning.
+- The official installer checks the release checksum before installing.
+- Dependencies are not installed on the host.
+- Services associated with software stay disabled by default.
 
 ## License
 

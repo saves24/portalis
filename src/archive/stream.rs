@@ -314,8 +314,11 @@ pub(crate) fn decompress_to(
 pub(crate) struct MemberMode {
     pub path: String,
     pub mode: u32,
+    pub uid: Option<u32>,
     pub gid: Option<u32>,
     pub gname: Option<String>,
+    pub mtime: i64,
+    pub capability: Option<Vec<u8>>,
 }
 
 /// Member paths and modes, read without unpacking anything. Used to refuse a
@@ -339,8 +342,11 @@ pub(crate) fn member_modes(
             .map(|member| MemberMode {
                 path: member.path,
                 mode: member.mode,
+                uid: member.uid,
                 gid: member.gid,
                 gname: member.gname,
+                mtime: member.mtime,
+                capability: member.capability,
             })
             .collect())
     })

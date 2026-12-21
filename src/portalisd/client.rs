@@ -1,6 +1,8 @@
 //! Read-only client for the local portalisd socket.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -33,10 +35,100 @@ pub fn verify(paths: &Paths, timeout: Duration) -> Result<VerifyReport> {
     }
 }
 
+fn connect_timeout(socket: &Path, timeout: Duration) -> Result<UnixStream> {
+    let bytes = socket.as_os_str().as_bytes();
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let path_offset = {
+        let base = &address as *const _ as usize;
+        let path = &address.sun_path as *const _ as usize;
+        path - base
+    };
+    let available = std::mem::size_of::<libc::sockaddr_un>().saturating_sub(path_offset);
+    if bytes.is_empty() || bytes.len() >= available {
+        bail!("portalisd socket path is too long: {}", socket.display());
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes.iter()) {
+        *slot = *byte as libc::c_char;
+    }
+    let length = (path_offset + bytes.len() + 1) as libc::socklen_t;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("opening a socket for {}", socket.display()));
+    }
+    let close_fd = |fd: libc::c_int| unsafe {
+        libc::close(fd);
+    };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
+    if flags < 0 {
+        let error = io::Error::last_os_error();
+        close_fd(fd);
+        return Err(error).with_context(|| format!("configuring {}", socket.display()));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        let error = io::Error::last_os_error();
+        close_fd(fd);
+        return Err(error).with_context(|| format!("configuring {}", socket.display()));
+    }
+    let rc = unsafe { libc::connect(fd, &address as *const _ as *const libc::sockaddr, length) };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::WouldBlock
+            && error.raw_os_error() != Some(libc::EINPROGRESS)
+        {
+            close_fd(fd);
+            return Err(error).with_context(|| format!("connecting to {}", socket.display()));
+        }
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
+        if ready == 0 {
+            close_fd(fd);
+            bail!("timed out connecting to {}", socket.display());
+        }
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            close_fd(fd);
+            return Err(error).with_context(|| format!("connecting to {}", socket.display()));
+        }
+        let mut socket_error: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut socket_error as *mut _ as *mut libc::c_void,
+                &mut length,
+            )
+        };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            close_fd(fd);
+            return Err(error).with_context(|| format!("connecting to {}", socket.display()));
+        }
+        if socket_error != 0 {
+            close_fd(fd);
+            return Err(io::Error::from_raw_os_error(socket_error))
+                .with_context(|| format!("connecting to {}", socket.display()));
+        }
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } < 0 {
+        let error = io::Error::last_os_error();
+        close_fd(fd);
+        return Err(error).with_context(|| format!("restoring {}", socket.display()));
+    }
+    Ok(unsafe { UnixStream::from_raw_fd(fd) })
+}
+
 fn request(paths: &Paths, request: Request, timeout: Duration) -> Result<Response> {
     let socket = socket_path(paths);
-    let mut stream = UnixStream::connect(&socket)
-        .with_context(|| format!("connecting to {}", socket.display()))?;
+    let mut stream = connect_timeout(&socket, timeout)?;
     stream
         .set_read_timeout(Some(timeout))
         .context("setting portalisd read timeout")?;
@@ -44,12 +136,18 @@ fn request(paths: &Paths, request: Request, timeout: Duration) -> Result<Respons
         .set_write_timeout(Some(timeout))
         .context("setting portalisd write timeout")?;
     let frame = encode_request(&request).map_err(anyhow::Error::msg)?;
-    stream.write_all(&frame).context("writing portalisd request")?;
+    stream
+        .write_all(&frame)
+        .context("writing portalisd request")?;
 
     let mut header = [0u8; HEADER_LEN];
-    stream.read_exact(&mut header).context("reading portalisd header")?;
+    stream
+        .read_exact(&mut header)
+        .context("reading portalisd header")?;
     let (_, kind, length) = decode_header(&header).map_err(anyhow::Error::msg)?;
     let mut payload = vec![0u8; length];
-    stream.read_exact(&mut payload).context("reading portalisd payload")?;
+    stream
+        .read_exact(&mut payload)
+        .context("reading portalisd payload")?;
     decode_response(kind, &payload).map_err(anyhow::Error::msg)
 }

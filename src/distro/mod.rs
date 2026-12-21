@@ -2,8 +2,9 @@
 //!
 //! `deb` is the archive front end used for Debian packages. The `pacman`,
 //! `rpm`, and `apk` modules resolve native host packages; hosts without a
-//! native package database use the library index in `container::host`.
+//! native package database use the library index in `store::host`.
 
+pub(crate) mod acquire;
 pub(crate) mod apk;
 pub(crate) mod arch;
 pub(crate) mod deb;
@@ -11,13 +12,13 @@ pub(crate) mod dependency;
 pub(crate) mod pacman;
 pub(crate) mod rpm;
 
-use crate::container::host::HostIndex;
+use crate::store::host::HostIndex;
 use anyhow::Context;
 use std::path::{Path, PathBuf};
 
-/// A private copy of an archive used for signature checking and extraction.
+/// A private copy of an archive used for extraction.
 ///
-/// The copy keeps a stable path between verification and decompression.
+/// The copy keeps a stable path between checksum checking and decompression.
 pub(crate) struct PackageCopy {
     _directory: tempfile::TempDir,
     pub(crate) archive: PathBuf,
@@ -53,14 +54,10 @@ fn copy_optional_regular(source: &Path, destination: &Path) -> anyhow::Result<()
     }
 }
 
-/// Copies an archive and, when requested, its detached `.sig` file into a
-/// private directory with fixed names.  The returned copy is the only input
-/// callers should verify, hash, parse or unpack.
-pub(crate) fn copy_package(
-    archive: &Path,
-    name: &str,
-    copy_signature: bool,
-) -> anyhow::Result<PackageCopy> {
+/// Copies an archive and its optional checksum sidecar into a private
+/// directory with fixed names. The returned copy is the only input callers
+/// should hash, parse or unpack.
+pub(crate) fn copy_package(archive: &Path, name: &str) -> anyhow::Result<PackageCopy> {
     let directory = tempfile::tempdir().with_context(|| "creating a private package copy")?;
     let copied = directory.path().join(name);
     // A caller may use a stable symlink such as latest.tar; resolve it once,
@@ -73,12 +70,6 @@ pub(crate) fn copy_package(
     sidecar.push(".sha256");
     let sidecar = PathBuf::from(sidecar);
     copy_optional_regular(&sidecar, &directory.path().join(format!("{name}.sha256")))?;
-    if copy_signature {
-        let mut source = archive.as_os_str().to_os_string();
-        source.push(".sig");
-        let source = PathBuf::from(source);
-        copy_optional_regular(&source, &directory.path().join(format!("{name}.sig")))?;
-    }
     Ok(PackageCopy {
         _directory: directory,
         archive: copied,
@@ -124,7 +115,7 @@ pub(crate) fn native_host() -> Option<Box<dyn HostIndex>> {
     if crate::util::trusted_program("dpkg-query").is_some()
         && std::path::Path::new("/var/lib/dpkg/status").is_file()
     {
-        return Some(Box::new(crate::container::host::DpkgHost::new()));
+        return Some(Box::new(crate::store::host::DpkgHost::new()));
     }
     None
 }
@@ -143,7 +134,7 @@ impl NativeKind {
             Self::Pacman => Box::new(pacman::PacmanHost::new()),
             Self::Rpm => Box::new(rpm::RpmHost::new()),
             Self::Apk => Box::new(apk::ApkHost::new()),
-            Self::Dpkg => Box::new(crate::container::host::DpkgHost::new()),
+            Self::Dpkg => Box::new(crate::store::host::DpkgHost::new()),
         }
     }
 }
@@ -186,48 +177,4 @@ fn os_release_ids(text: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_private_copy_keeps_the_checksum_sidecar() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let archive = dir.path().join("app.deb");
-        std::fs::write(&archive, b"archive").expect("archive");
-        let pin = "a".repeat(64);
-        std::fs::write(archive.with_extension("deb.sha256"), &pin).expect("sidecar");
-        let copy = copy_package(&archive, "package.deb", false).expect("copy");
-        let sidecar = copy.archive.with_extension("deb.sha256");
-        assert_eq!(
-            std::fs::read_to_string(sidecar).expect("copied sidecar"),
-            pin
-        );
-    }
-
-    #[test]
-    fn a_dangling_sidecar_symlink_is_not_ignored() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let archive = dir.path().join("app.deb");
-        std::fs::write(&archive, b"archive").expect("archive");
-        std::os::unix::fs::symlink("missing.sha256", archive.with_extension("deb.sha256"))
-            .expect("sidecar symlink");
-        assert!(copy_package(&archive, "package.deb", false).is_err());
-    }
-
-    #[test]
-    fn reads_id_and_id_like() {
-        let ids = os_release_ids(
-            "NAME=\"Arch Linux\"\nID=arch\nID_LIKE=\"arch\"\nPRETTY_NAME=\"Arch Linux\"\n",
-        );
-        assert_eq!(ids, vec!["arch", "arch"]);
-    }
-
-    #[test]
-    fn chooses_adapter_by_identifier() {
-        assert_eq!(native_kind(&["debian".into()]), Some(NativeKind::Dpkg));
-        assert_eq!(native_kind(&["arch".into()]), Some(NativeKind::Pacman));
-        assert_eq!(native_kind(&["fedora".into()]), Some(NativeKind::Rpm));
-        assert_eq!(native_kind(&["alpine".into()]), Some(NativeKind::Apk));
-        assert_eq!(native_kind(&["unknown".into()]), None);
-    }
-}
+mod tests;

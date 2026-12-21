@@ -105,11 +105,7 @@ pub(crate) const MAX_UNPACKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// The unpacking ceiling, overridable for hosts that build larger payloads.
 pub(crate) fn max_unpacked_bytes() -> u64 {
-    std::env::var("PORTALIS_MAX_UNPACKED")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(MAX_UNPACKED_BYTES)
+    MAX_UNPACKED_BYTES
 }
 
 pub(super) fn read_body<R: Read>(reader: &mut R, size: u64) -> Result<Vec<u8>> {
@@ -179,6 +175,10 @@ pub(super) fn pax_records(body: &[u8]) -> Result<Vec<(String, String)>> {
         let value = &value[1..];
         if name.is_empty() {
             bail!("pax record holds an empty key");
+        }
+        if crate::file_capability::is_security_capability_key(name) {
+            offset += length;
+            continue;
         }
         let name = String::from_utf8(name.to_vec())
             .map_err(|_| anyhow::anyhow!("pax record key is not valid UTF-8"))?;

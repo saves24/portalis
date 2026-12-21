@@ -1,15 +1,14 @@
 //! Alpine Linux package database adapter.
 
 use anyhow::{bail, Context, Result};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::container::depends::{Dependency, VersionConstraint, VersionOp};
-use crate::container::host::{HostIndex, HostPackage};
-use crate::container::plan::PackageMetadata;
 use crate::distro::dependency::{build_dependency, split_version};
+use crate::store::depends::{Alternative, Dependency, VersionConstraint, VersionOp};
+use crate::store::host::{HostIndex, HostPackage};
+use crate::store::plan::PackageMetadata;
 
 pub(crate) struct ApkHost;
 
@@ -19,41 +18,6 @@ pub(crate) fn is_package(archive: &Path) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.ends_with(".apk"))
-}
-
-/// Verifies an Alpine package against the host APK keyring before reading its
-/// metadata or payload.
-pub(crate) fn verify_signature(archive: &Path) -> Result<()> {
-    let Some(program) = crate::util::trusted_program("apk") else {
-        bail!("apk is not available; cannot verify Alpine package signatures");
-    };
-    let output = {
-        let mut command = Command::new(program);
-        command
-            .env_clear()
-            .env("LC_ALL", "C")
-            .arg("verify")
-            .arg(archive);
-        // Safety: the closure only changes this child between fork and exec.
-        unsafe {
-            command.pre_exec(crate::util::apply_limits);
-        }
-        crate::util::require_single_threaded()?;
-        command.output().with_context(|| "running apk verify")?
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let ok = text.lines().any(|line| {
-        let line = line.trim_end();
-        line.ends_with(": OK") || line.ends_with(": 0 - OK")
-    });
-    if !output.status.success() || !ok {
-        bail!(
-            "Alpine package signature verification failed for {}: {}",
-            archive.display(),
-            text.trim()
-        );
-    }
-    Ok(())
 }
 
 pub(crate) fn parse_pkginfo(text: &str) -> Result<PackageMetadata> {
@@ -74,7 +38,7 @@ pub(crate) fn parse_pkginfo(text: &str) -> Result<PackageMetadata> {
             "pkgname" => name = Some(value.to_string()),
             "pkgver" => version = Some(value.to_string()),
             "depend" => {
-                if let Some(dependency) = parse_dependency(value) {
+                if let Some(dependency) = parse_dependency_result(value)? {
                     depends.push(dependency);
                 }
             }
@@ -86,7 +50,14 @@ pub(crate) fn parse_pkginfo(text: &str) -> Result<PackageMetadata> {
     if !crate::recipe::valid_package_name(&name) {
         bail!("invalid Alpine package name: {name:?}");
     }
-    if version.is_empty() || version.chars().any(char::is_control) {
+    if version.is_empty()
+        || version.contains('/')
+        || version.contains('\\')
+        || version.contains("..")
+        || version
+            .chars()
+            .any(|character| char::is_control(character) || character.is_whitespace())
+    {
         bail!("invalid Alpine package version");
     }
     Ok(PackageMetadata {
@@ -209,7 +180,7 @@ impl HostIndex for ApkHost {
         name: &str,
         constraint: Option<&VersionConstraint>,
     ) -> Result<Option<HostPackage>> {
-        crate::container::depends::validate_package(name)?;
+        crate::store::depends::validate_package(name)?;
         let Some(account) = self.account(name)? else {
             return Ok(None);
         };
@@ -219,6 +190,7 @@ impl HostIndex for ApkHost {
             }
         }
         Ok(Some(HostPackage {
+            root: None,
             name: account.name,
             version: account.version,
             depends: account.depends,
@@ -227,78 +199,80 @@ impl HostIndex for ApkHost {
     }
 
     fn libraries(&self) -> Result<Vec<PathBuf>> {
-        crate::container::host::host_libraries()
+        crate::store::host::host_libraries()
     }
 }
 
 pub(crate) fn parse_dependency(text: &str) -> Option<Dependency> {
+    parse_dependency_result(text).ok().flatten()
+}
+
+pub(crate) fn parse_dependency_result(text: &str) -> Result<Option<Dependency>> {
     let text = text.trim();
     if text.is_empty()
         || text.starts_with('/')
-        || text.starts_with("so:")
         || text.starts_with("cmd:")
         || text.starts_with("pc:")
     {
-        return None;
+        return Ok(None);
+    }
+    if text.starts_with("so:") {
+        if text.len() <= 3 || text.chars().any(char::is_whitespace) {
+            bail!("invalid Alpine shared-library dependency: {text}");
+        }
+        return Ok(Some(Dependency {
+            alternatives: vec![Alternative {
+                package: text.to_string(),
+                constraint: None,
+                architectures: Vec::new(),
+                profiles: Vec::new(),
+            }],
+        }));
     }
     let (package, operator, version) = split_version(text);
+    if let Some(operator) = operator {
+        if !matches!(operator, ">=" | "<=" | "=" | ">" | "<") {
+            bail!("unsupported Alpine dependency operator {operator:?} in {text}");
+        }
+    }
     build_dependency(package, operator, version)
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("invalid Alpine dependency: {text}"))
+}
+
+pub(crate) fn resolve_so(name: &str) -> Result<Option<String>> {
+    let Some(program) = crate::util::trusted_program("apk") else {
+        return Ok(None);
+    };
+    let output = Command::new(program)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .args(["search", name])
+        .output()
+        .with_context(|| format!("running apk search for {name}"))?;
+    if !output.status.success() {
+        bail!(
+            "apk search failed for {name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let token = line.split_whitespace().next().unwrap_or("");
+        let Some((stem, release)) = token.rsplit_once("-r") else {
+            continue;
+        };
+        if release.is_empty() || !release.chars().all(|character| character.is_ascii_digit()) {
+            continue;
+        }
+        let Some((package, _version)) = stem.rsplit_once('-') else {
+            continue;
+        };
+        if crate::recipe::valid_package_name(package) {
+            return Ok(Some(package.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recognizes_apk_suffix() {
-        assert!(is_package(Path::new("hello-1.0-r0.apk")));
-        assert!(!is_package(Path::new("hello.pkg.tar.zst")));
-    }
-
-    #[test]
-    fn parses_pkginfo_dependencies() {
-        let metadata = parse_pkginfo(
-            "# generated\npkgname = hello\npkgver = 1.0-r0\ndepend = so:libc.musl-x86_64.so.1\ndepend = busybox\n",
-        )
-        .unwrap();
-        assert_eq!(metadata.name, "hello");
-        assert_eq!(metadata.version, "1.0-r0");
-        assert_eq!(metadata.depends.len(), 1);
-        assert_eq!(metadata.depends[0].alternatives[0].package, "busybox");
-    }
-
-    #[test]
-    fn rejects_missing_pkginfo_fields() {
-        assert!(parse_pkginfo("pkgver = 1\n").is_err());
-        assert!(parse_pkginfo("pkgname = app\n").is_err());
-    }
-
-    #[test]
-    fn parses_installed_records() {
-        let packages = parse_installed(
-            "P:app\nV:1.2-r0\nD:so:libc.musl-x86_64.so.1 busybox cmd:sh\nF:usr/bin\nR:app\n\n",
-        )
-        .unwrap();
-        assert_eq!(packages.len(), 1);
-        assert_eq!(packages[0].name, "app");
-        assert_eq!(packages[0].version, "1.2-r0");
-        assert_eq!(packages[0].depends.len(), 1);
-        assert_eq!(packages[0].depends[0].alternatives[0].package, "busybox");
-        assert_eq!(packages[0].files, vec![PathBuf::from("/usr/bin/app")]);
-    }
-
-    #[test]
-    fn parses_version_constraints() {
-        let dependency = parse_dependency("libfoo>=2").unwrap();
-        assert_eq!(
-            dependency.alternatives[0].constraint.as_ref().unwrap().op,
-            VersionOp::AfterOrEqual
-        );
-    }
-
-    #[test]
-    fn ignores_unknown_provider_prefixes() {
-        assert!(parse_dependency("so:libssl.so.3").is_none());
-        assert!(parse_dependency("busybox").is_some());
-    }
-}
+mod tests;

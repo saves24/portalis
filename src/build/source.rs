@@ -32,6 +32,7 @@ pub(super) fn unpack_source(
     }
 
     let srcdir = match recipe.source.dir.as_str() {
+        "" if has_root_source_marker(&unpack) => unpack.clone(),
         "" => util::single_directory(&unpack).context("finding the archive top-level directory")?,
         dir => unpack.join(dir),
     };
@@ -41,6 +42,26 @@ pub(super) fn unpack_source(
     // Links are checked again against the build tree.
     validate_source_symlinks(&srcdir).context("validating archive symlinks")?;
     Ok(srcdir)
+}
+
+fn has_root_source_marker(directory: &Path) -> bool {
+    [
+        "configure",
+        "configure.ac",
+        "Cargo.toml",
+        "meson.build",
+        "Makefile",
+        "makefile",
+        "GNUmakefile",
+        "Makefile.am",
+        "CMakeLists.txt",
+        "setup.py",
+        "pyproject.toml",
+        "go.mod",
+        "build.sh",
+    ]
+    .iter()
+    .any(|name| directory.join(name).is_file())
 }
 
 /// Compiler mappings: the workspace to the sandbox build root.

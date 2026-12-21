@@ -174,13 +174,7 @@ pub(crate) fn apply_limits() -> std::io::Result<()> {
 /// The answer is the smallest of the request, the inherited hard limit and any
 /// tighter limit already in force.
 pub(crate) fn ceiling_within(requested: u64, inherited_soft: u64, inherited_hard: u64) -> u64 {
-    let mut ceiling = requested;
-    for inherited in [inherited_hard, inherited_soft] {
-        if inherited != u64::MAX {
-            ceiling = ceiling.min(inherited);
-        }
-    }
-    ceiling
+    requested.min(inherited_soft).min(inherited_hard)
 }
 
 /// How long a single build step may run when the configuration says nothing.
@@ -188,9 +182,5 @@ const DEFAULT_BUILD_TIMEOUT_SECONDS: u64 = 3600;
 
 /// How long a single build step may run before it is stopped.
 pub fn build_timeout_seconds() -> u64 {
-    std::env::var("PORTALIS_BUILD_TIMEOUT")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .unwrap_or(DEFAULT_BUILD_TIMEOUT_SECONDS)
+    DEFAULT_BUILD_TIMEOUT_SECONDS
 }

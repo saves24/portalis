@@ -121,6 +121,11 @@ fn run_logged_with(
         spec.landlocked = true;
     }
     if sandboxed {
+        writeln!(
+            spec.log,
+            "sandbox  fallback bubblewrap: landlock is unavailable on this host (program {program}, cwd {})",
+            spec.cwd.display()
+        )?;
         sandbox = sandbox_arguments(policy, spec.cwd, effective_uid, spec.log)?;
     }
     let workspace = policy
@@ -246,29 +251,11 @@ fn redact_url(arg: &str) -> String {
 }
 
 #[cfg(test)]
-mod redaction_tests {
-    use super::{redact_arg, redact_args};
-
-    #[test]
-    fn credential_arguments_are_redacted() {
-        assert_eq!(redact_arg("--token=abc"), "--token=<redacted>");
-        assert_eq!(redact_arg("--api-key=abc"), "--api-key=<redacted>");
-        assert_eq!(redact_arg("--prefix=/usr"), "--prefix=/usr");
-        assert_eq!(
-            redact_args(&["--password".into(), "hunter2".into(), "--quiet".into()]),
-            vec!["--password", "<redacted>", "--quiet"]
-        );
-        assert_eq!(
-            redact_arg("https://user:pass@example.test/file"),
-            "https://<redacted>@example.test/file"
-        );
-    }
-}
-
+mod redaction_tests;
 /// Resolves a bare program name against the search path the child receives.
 fn resolve_program(program: &str) -> Result<String> {
     use std::os::unix::fs::MetadataExt;
-    let allow_untrusted = crate::util::root_env_flag("PORTALIS_ALLOW_UNTRUSTED_BUILD_TOOLS");
+    let allow_untrusted = false;
     fn trusted_directory_chain(path: &Path) -> Result<()> {
         let mut current = path.parent();
         while let Some(directory) = current {
@@ -307,6 +294,18 @@ fn resolve_program(program: &str) -> Result<String> {
         }
         if !allow_untrusted {
             trusted_directory_chain(&candidate)?;
+            let canonical = std::fs::canonicalize(&candidate)
+                .with_context(|| format!("resolving {}", candidate.display()))?;
+            let resolved = std::fs::metadata(&canonical)
+                .with_context(|| format!("reading {}", canonical.display()))?;
+            if resolved.uid() != 0 || resolved.mode() & 0o022 != 0 {
+                bail!(
+                    "refusing to run {program} from {}: resolved target is not root-owned and non-writable",
+                    canonical.display()
+                );
+            }
+            trusted_directory_chain(&canonical)?;
+            return Ok(canonical.to_string_lossy().into_owned());
         }
         return Ok(candidate.to_string_lossy().into_owned());
     }
@@ -347,8 +346,11 @@ fn prepare_command(
         cmd.env(k, v);
     }
     if sandbox.is_empty() && spec.landlocked {
+        let home = spec.cwd.join(".home");
+        prepare_workspace_dir(&home, spec.credentials)?;
         let tmp = spec.cwd.join(".tmp");
         prepare_workspace_dir(&tmp, spec.credentials)?;
+        cmd.env("HOME", &home);
         cmd.env("TMPDIR", &tmp).env("TMP", &tmp).env("TEMP", &tmp);
     }
     Ok(cmd)
@@ -379,7 +381,7 @@ fn wait_for_child(
                     "command failed ({}): {} {}",
                     status,
                     program,
-                    args.join(" ")
+                    redact_args(args).join(" ")
                 );
             }
             return Ok(());
@@ -389,12 +391,12 @@ fn wait_for_child(
             writeln!(
                 log,
                 "timed out after {timeout}s: {program} {}",
-                args.join(" ")
+                redact_args(args).join(" ")
             )?;
             bail!(
                 "command timed out after {timeout}s: {} {}",
                 program,
-                args.join(" ")
+                redact_args(args).join(" ")
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -620,43 +622,4 @@ fn rewrite_workspace(text: &str, workspace: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::rewrite_workspace;
-
-    #[test]
-    fn a_workspace_path_is_rewritten_on_component_boundaries() {
-        assert_eq!(rewrite_workspace("/x/work", "/x/work"), "/build");
-        assert_eq!(
-            rewrite_workspace("/x/work/include/lib.h", "/x/work"),
-            "/build/include/lib.h"
-        );
-        assert_eq!(
-            rewrite_workspace("--prefix=/x/work", "/x/work"),
-            "--prefix=/build"
-        );
-        assert_eq!(
-            rewrite_workspace("-I/x/work/include", "/x/work"),
-            "-I/build/include"
-        );
-        assert_eq!(
-            rewrite_workspace("PATH=/x/work/bin:/usr/bin", "/x/work"),
-            "PATH=/build/bin:/usr/bin"
-        );
-    }
-
-    #[test]
-    fn a_workspace_name_that_only_shares_a_prefix_is_not_rewritten() {
-        assert_eq!(
-            rewrite_workspace("/x/work2/file", "/x/work"),
-            "/x/work2/file"
-        );
-        assert_eq!(
-            rewrite_workspace("/x/work-extra/file", "/x/work"),
-            "/x/work-extra/file"
-        );
-        assert_eq!(
-            rewrite_workspace("prefix/x/work/file", "/x/work"),
-            "prefix/x/work/file"
-        );
-    }
-}
+mod tests;

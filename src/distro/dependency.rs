@@ -1,7 +1,7 @@
-use crate::container::depends::{Alternative, Dependency, VersionConstraint, VersionOp};
+use crate::store::depends::{Alternative, Dependency, VersionConstraint, VersionOp};
 
 pub(crate) fn split_version(text: &str) -> (&str, Option<&str>, Option<&str>) {
-    for operator in [">=", "<=", "=", ">", "<"] {
+    for operator in [">=", "<=", "=~", "~", "=", ">", "<", "!"] {
         if let Some((package, version)) = text.split_once(operator) {
             let package = package.trim();
             let version = version.trim();

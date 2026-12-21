@@ -14,7 +14,6 @@ pub(crate) fn fail_next_commit() {
     FAIL_NEXT_COMMIT.with(|flag| flag.set(true));
 }
 
-
 impl Db {
     /// True when this connection may write.
     pub fn is_writable(&self) -> bool {
@@ -49,8 +48,7 @@ impl Db {
             let mut rows = stmt.query([table])?;
             if rows.next()?.is_none() {
                 bail!(
-                    "the package database predates this version (no {table} table); \
-                     run a command as root once to migrate it"
+                    "the package database has an unsupported schema (no {table} table); remove it and reinitialize"
                 );
             }
         }
@@ -67,8 +65,7 @@ impl Db {
             }
             if !found {
                 bail!(
-                    "the package database predates this version (no {table}.{column}); \
-                     run a command as root once to migrate it"
+                    "the package database has an unsupported schema (no {table}.{column}); remove it and reinitialize"
                 );
             }
         }
@@ -93,101 +90,11 @@ impl Db {
             ));
         }
         crate::db_schema::ensure(&conn)?;
-        let tx =
-            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
-        for sql in [
-            "ALTER TABLE packages ADD COLUMN signature TEXT",
-            "ALTER TABLE packages ADD COLUMN rpath TEXT NOT NULL DEFAULT '[]'",
-            "ALTER TABLE packages ADD COLUMN state TEXT NOT NULL DEFAULT 'active'",
-            "ALTER TABLE packages ADD COLUMN hooks TEXT NOT NULL DEFAULT '{}'",
-            "ALTER TABLE pending_packages ADD COLUMN force INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE pending_packages ADD COLUMN rpath TEXT NOT NULL DEFAULT '[]'",
-            "ALTER TABLE pending_packages ADD COLUMN hooks TEXT NOT NULL DEFAULT '{}'",
-            "ALTER TABLE files ADD COLUMN mode INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE pending_files ADD COLUMN mode INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE pending_files ADD COLUMN kind TEXT NOT NULL DEFAULT 'link'",
-        ] {
-            add_column(&tx, sql)?;
-        }
-        tx.commit()?;
         let db = Self {
             conn,
             writable: true,
         };
-        db.migrate_pending_manifest()?;
-        db.migrate_link_tables()?;
-        db.migrate_unique_paths()?;
         Ok(db)
-    }
-
-    /// Adds the one-row-per-path indexes when the history has no duplicates.
-    fn migrate_unique_paths(&self) -> Result<()> {
-        for (table, index) in [
-            ("files", "files_path_unique"),
-            ("pending_files", "pending_files_path_unique"),
-        ] {
-            let duplicates: i64 = self.conn.query_row(
-                &format!("SELECT COUNT(*) FROM (SELECT path FROM {table} GROUP BY path HAVING COUNT(*) > 1)"),
-                [],
-                |row| row.get(0),
-            )?;
-            if duplicates > 0 {
-                crate::util::warn(format_args!(
-                    "{table} records {duplicates} path(s) more than once; the unique index is not created"
-                ));
-                continue;
-            }
-            self.conn.execute_batch(&format!(
-                "CREATE UNIQUE INDEX IF NOT EXISTS {index} ON {table}(path)"
-            ))?;
-        }
-        Ok(())
-    }
-
-    /// Adds the staged manifest column to databases that predate it.
-    fn migrate_pending_manifest(&self) -> Result<()> {
-        let has_column = self
-            .conn
-            .prepare("PRAGMA table_info(pending_packages)")
-            .and_then(|mut stmt| {
-                let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
-                let mut found = false;
-                for name in names.flatten() {
-                    if name == "manifest" {
-                        found = true;
-                    }
-                }
-                Ok(found)
-            })
-            .unwrap_or(false);
-        if !has_column {
-            self.conn.execute(
-                "ALTER TABLE pending_packages ADD COLUMN manifest TEXT NOT NULL DEFAULT ''",
-                [],
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Rebuilds the derived tables when they predate the current schema.
-    fn migrate_link_tables(&self) -> Result<()> {
-        let version: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version >= LINK_SCHEMA_VERSION {
-            return Ok(());
-        }
-        // one transaction; the version moves only after every step succeeded
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        tx.execute_batch("DROP TABLE IF EXISTS sonames; DROP TABLE IF EXISTS needs;")?;
-        tx.execute_batch(LINK_TABLES_SQL)?;
-        tx.execute("DELETE FROM meta WHERE key = ?1", params![INDEX_META_KEY])?;
-        tx.execute_batch(&format!("PRAGMA user_version = {LINK_SCHEMA_VERSION}"))?;
-        tx.commit()?;
-        Ok(())
     }
 
     /// Runs `body` inside a transaction, rolling back when it fails.

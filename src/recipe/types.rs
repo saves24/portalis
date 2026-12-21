@@ -1,5 +1,5 @@
-//! The recipe file itself: what a package says about itself and how it builds.
-use serde::{Deserialize, Serialize};
+//! In-memory build configuration generated from an archive.
+use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Recipe {
@@ -7,12 +7,6 @@ pub struct Recipe {
     pub source: Source,
     pub build: Build,
     pub install: Install,
-    #[serde(default)]
-    pub files: FilesPolicy,
-    #[serde(default)]
-    pub hooks: Hooks,
-    #[serde(default)]
-    pub check: Check,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -22,13 +16,6 @@ pub struct PackageInfo {
     // Prose only: excluded from the recipe hash.
     #[serde(default, skip_serializing)]
     pub description: String,
-    /// A recipe that marks itself held is not removed without `--force`.
-    #[serde(default, skip_serializing)]
-    pub hold: bool,
-    /// A prebuilt archive that the user has reviewed. It suppresses the
-    /// unverified-archive warning; it is not a second installation gate.
-    #[serde(default, skip_serializing)]
-    pub allow_unverified: bool,
     #[serde(default)]
     pub depends: Vec<String>,
 }
@@ -48,98 +35,11 @@ pub struct Source {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Build {
-    /// autotools | meson | cargo | custom
+    /// autotools | meson | cargo | cmake | python | go | custom
     #[serde(default = "default_system")]
     pub system: String,
     #[serde(default)]
     pub args: Vec<String>,
-    /// Compiler and rust flags for this recipe.
-    #[serde(default)]
-    pub cflags: Option<String>,
-    #[serde(default)]
-    pub cxxflags: Option<String>,
-    #[serde(default)]
-    pub rustflags: Option<String>,
-    /// Local patches applied after unpacking, in order.
-    #[serde(default)]
-    pub patches: Vec<Patch>,
-    /// "rpath" writes DT_RUNPATH entries for dependency store paths.
-    #[serde(default)]
-    pub isolation: Option<String>,
-    /// Extra environment for the build steps.
-    #[serde(default)]
-    pub env: std::collections::BTreeMap<String, String>,
-    /// Allow network access inside the build sandbox.
-    #[serde(default)]
-    pub network: bool,
-    /// Additional paths mounted read-write inside the build sandbox.
-    #[serde(default)]
-    pub writable: Vec<String>,
-    /// Additional host paths mounted read-only inside the build sandbox.
-    #[serde(default)]
-    pub read: Vec<String>,
-    #[serde(default = "default_jobs", skip_serializing)]
-    pub jobs: String,
-}
-
-pub(crate) fn known_key(key: &str) -> bool {
-    const KEYS: [&str; 32] = [
-        "package.name",
-        "package.version",
-        "package.description",
-        "package.hold",
-        "package.allow_unverified",
-        "package.depends",
-        "source.kind",
-        "source.file",
-        "source.sha256",
-        "source.dir",
-        "build.system",
-        "build.args",
-        "build.cflags",
-        "build.cxxflags",
-        "build.rustflags",
-        "build.isolation",
-        "build.network",
-        "build.writable",
-        "build.read",
-        "build.jobs",
-        "install.prefix",
-        "install.setuid",
-        "install.setgid",
-        "install.deps_ignore",
-        "files.preserve",
-        "files.optional",
-        "hooks.ldconfig",
-        "hooks.icon_cache",
-        "hooks.daemon_reload",
-        "check.command",
-        "check.timeout",
-        "check.required",
-    ];
-    KEYS.contains(&key)
-        || key
-            .strip_prefix("build.env.")
-            .is_some_and(|name| !name.is_empty())
-        || key == "build.patch"
-}
-
-/// Empty means "not pinned here"; the build then uses the configuration or, when
-/// that is silent too, half of the machine.
-pub(crate) fn default_jobs() -> String {
-    String::new()
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Patch {
-    /// Name used in logs; also the file name for external patches.
-    pub file: String,
-    pub sha256: String,
-    /// Inline patch text.
-    pub content: String,
-    /// Skip a patch that no longer applies.
-    #[serde(default)]
-    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,39 +52,25 @@ pub struct Install {
     /// Paths allowed to keep the setgid bit after install.
     #[serde(default)]
     pub setgid: Vec<String>,
-    /// Path prefixes whose ELF files resolve libraries through a private rpath.
-    #[serde(default)]
-    pub deps_ignore: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct FilesPolicy {
-    /// Paths that are configuration: copied to the live tree once, never overwritten.
-    #[serde(default)]
-    pub preserve: Vec<String>,
-    /// ELF files the package may load optionally; a missing closure omits only these.
-    #[serde(default)]
-    pub optional: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Hooks {
-    #[serde(default)]
-    pub ldconfig: bool,
-    #[serde(default)]
-    pub icon_cache: Vec<String>,
-    #[serde(default)]
-    pub daemon_reload: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct Check {
-    #[serde(default)]
-    pub command: Option<String>,
-    #[serde(default)]
-    pub timeout: Option<u64>,
-    #[serde(default)]
-    pub required: bool,
+pub(crate) fn known_key(key: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "package.name",
+        "package.version",
+        "package.description",
+        "package.depends",
+        "source.kind",
+        "source.file",
+        "source.sha256",
+        "source.dir",
+        "build.system",
+        "build.args",
+        "install.prefix",
+        "install.setuid",
+        "install.setgid",
+    ];
+    KEYS.contains(&key)
 }
 
 /// A group name a recipe can carry: printable, no separators, not too long.

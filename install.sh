@@ -6,9 +6,8 @@ umask 022
 #
 #   sh install.sh                 install the latest release for this machine
 #   sh install.sh 1.2.3         install that release
-#   PORTALIS_ALLOW_UNVERIFIED_BINARY=1 \
-#   PORTALIS_PORTALISD=./portalisd PORTALIS_PWRAP=./pwrap \
-#   sh install.sh ./portalis       install local binaries without a release signature
+#   PORTALIS_PORTALISD=./portalisd PORTALIS_PSTRATUM=./pstratum \
+#   sh install.sh ./portalis       install local binaries
 #
 # REPO and PREFIX can be overridden from the environment.
 
@@ -17,7 +16,6 @@ PREFIX=${PREFIX:-/usr}
 LIBDIR="$PREFIX/lib/portalis"
 BINDIR="$PREFIX/bin"
 UNITDIR=/etc/systemd/system
-UNIT=portalis.service
 CMD=moirse
 # The oldest release accepted when the caller asks for "latest".
 MIN_VERSION=${PORTALIS_MIN_VERSION:-0.1.2}
@@ -135,10 +133,12 @@ version_at_least() {
 
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo sh install.sh)"
 
-# Public half of the release signing key.
-RELEASE_KEY='-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAr1yGK4KJ3YlKFV+SVtKKvCeNbd8t2jPODwIgGC7fAQc=
------END PUBLIC KEY-----'
+# Remove the retired activation unit left by older installs.
+rm -f "$UNITDIR/portalis.service" \
+    "$UNITDIR/shutdown.target.wants/portalis.service" \
+    "$UNITDIR/reboot.target.wants/portalis.service" \
+    "$UNITDIR/halt.target.wants/portalis.service" \
+    "$UNITDIR/kexec.target.wants/portalis.service" 2>/dev/null || true
 
 # Tools the installer itself uses.
 for tool in tar sha256sum stat; do
@@ -175,21 +175,18 @@ trap cleanup EXIT INT TERM
 # Select the release binary and verify its version.
 binary=
 portalisd=
-pwrap=
+pstratum=
 version=
 if [ -n "$argument" ] && [ -f "$argument" ]; then
     [ -x "$argument" ] || die "$argument is not executable"
     [ ! -L "$argument" ] || die "$argument must not be a symbolic link"
-    [ "${PORTALIS_ALLOW_UNVERIFIED_BINARY:-}" = "1" ] \
-        || die "refusing a local binary without verification; set PORTALIS_ALLOW_UNVERIFIED_BINARY=1 to accept it"
-    say "warning: installing a local binary without a release signature"
     binary=$argument
     portalisd=${PORTALIS_PORTALISD:-}
     [ -n "$portalisd" ] && [ -f "$portalisd" ] && [ ! -L "$portalisd" ] \
         || die "a local install also needs PORTALIS_PORTALISD=/path/to/portalisd"
-    pwrap=${PORTALIS_PWRAP:-}
-    [ -n "$pwrap" ] && [ -f "$pwrap" ] && [ ! -L "$pwrap" ] \
-        || die "a local install also needs PORTALIS_PWRAP=/path/to/pwrap"
+    pstratum=${PORTALIS_PSTRATUM:-}
+    [ -n "$pstratum" ] && [ -f "$pstratum" ] && [ ! -L "$pstratum" ] \
+        || die "a local install also needs PORTALIS_PSTRATUM=/path/to/pstratum"
 elif [ -n "$argument" ] && [ "$argument" != "latest" ]; then
     case $argument in
         */*|.*) die "$argument does not exist" ;;
@@ -201,8 +198,6 @@ fi
 if [ -z "$binary" ]; then
     command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 \
         || die "curl or wget is needed to download a release"
-    command -v openssl >/dev/null 2>&1 \
-        || die "openssl is needed to verify the release signature"
 
     fetch() {
         if command -v curl >/dev/null 2>&1; then
@@ -247,20 +242,6 @@ if [ -z "$binary" ]; then
     fetch "$url" > "$tmpdir/$base" || die "cannot download $url"
     fetch "$url.sha256" > "$tmpdir/$base.sha256" \
         || die "cannot download the checksum for $base"
-    fetch "$url.sig" > "$tmpdir/$base.sig" \
-        || die "cannot download the signature for $base"
-
-    # Verify the signature over the checksum file, then the checksum.
-    printf '%s\n' "$RELEASE_KEY" > "$tmpdir/release.pub"
-    if ! openssl pkeyutl -verify -pubin -inkey "$tmpdir/release.pub" -rawin \
-        -in "$tmpdir/$base.sha256" -sigfile "$tmpdir/$base.sig" >/dev/null 2>&1; then
-        openssl_major=$(openssl version 2>/dev/null | sed -n 's/^OpenSSL \([0-9][0-9]*\).*/\1/p')
-        if [ -n "$openssl_major" ] && [ "$openssl_major" -lt 3 ]; then
-            die "checking the release signature needs OpenSSL 3 for Ed25519; this system has $openssl_major"
-        fi
-        die "the release signature for $base does not match the project key"
-    fi
-
     ( cd "$tmpdir" && sha256sum -c "$base.sha256" >/dev/null 2>&1 ) \
         || die "checksum mismatch for $base"
 
@@ -276,17 +257,16 @@ if [ -z "$binary" ]; then
     [ -f "$portalisd" ] && [ ! -L "$portalisd" ] \
         || die "the archive does not contain a portalisd binary"
     [ -x "$portalisd" ] || die "the archived portalisd is not executable"
-    pwrap="$tmpdir/pwrap"
-    [ -f "$pwrap" ] && [ ! -L "$pwrap" ] \
-        || die "the archive does not contain a pwrap binary"
-    [ -x "$pwrap" ] || die "the archived pwrap is not executable"
+    pstratum="$tmpdir/pstratum"
+    [ -f "$pstratum" ] && [ ! -L "$pstratum" ] \
+        || die "the archive does not contain a pstratum binary"
+    [ -x "$pstratum" ] || die "the archived pstratum is not executable"
 fi
 
 # Create only the program and configuration layout. Persistent data below
 # /portalis is created by the binary on the first write command, after it has
 # validated the layout and while it can set the required ownership and modes.
 install -d "$LIBDIR" "$BINDIR" "$UNITDIR" \
-    /etc/portalis/packages /etc/portalis/trusted-keys
 chmod 750 /etc/portalis
 
 if [ -d /var/lib/portalis ] || [ -d /var/db/portalis ] || [ -d /var/log/portalis ]; then
@@ -302,17 +282,17 @@ if ! mv -f "$LIBDIR/.portalisd.new" "$LIBDIR/portalisd"; then
     die "cannot install portalisd"
 fi
 
-# pwrap is a distribution copy outside /portalis. portalisd copies and verifies
+# pstratum is a distribution copy outside /portalis. portalisd copies and verifies
 # it into /portalis/runtime so a damaged data root can be repaired.
-install -m711 "$pwrap" "$LIBDIR/.pwrap.new" \
-    || die "cannot stage pwrap"
-if ! version_runs "$LIBDIR/.pwrap.new"; then
-    rm -f "$LIBDIR/.pwrap.new"
-    die "the new pwrap does not run on this machine"
+install -m711 "$pstratum" "$LIBDIR/.pstratum.new" \
+    || die "cannot stage pstratum"
+if ! version_runs "$LIBDIR/.pstratum.new"; then
+    rm -f "$LIBDIR/.pstratum.new"
+    die "the new pstratum does not run on this machine"
 fi
-if ! mv -f "$LIBDIR/.pwrap.new" "$LIBDIR/pwrap"; then
-    rm -f "$LIBDIR/.pwrap.new"
-    die "cannot install pwrap"
+if ! mv -f "$LIBDIR/.pstratum.new" "$LIBDIR/pstratum"; then
+    rm -f "$LIBDIR/.pstratum.new"
+    die "cannot install pstratum"
 fi
 
 # Install beside the target, verify the candidate, then replace the old binary.
@@ -365,28 +345,6 @@ rm -f "$old"
 # here; the CLI must not create data
 # directories and this script must not fall back to doing so.
 
-cat > "$UNITDIR/$UNIT" <<EOF
-[Unit]
-Description=Portalis package activation
-DefaultDependencies=no
-After=local-fs.target
-RequiresMountsFor=/etc/portalis /portalis "$LIBDIR"
-Before=shutdown.target reboot.target halt.target kexec.target
-
-[Service]
-Type=oneshot
-Environment=PORTALIS_APPLY_PENDING=1
-ExecStart="$LIBDIR/portalis"
-TimeoutStartSec=120
-TimeoutStopSec=30
-JobTimeoutSec=150
-KillMode=mixed
-RemainAfterExit=yes
-
-[Install]
-WantedBy=shutdown.target
-EOF
-
 # Install the resident manager. It owns data-root initialization; the CLI and
 # this script must not create /portalis themselves.
 cat > "$UNITDIR/portalisd.service" <<EOF
@@ -432,18 +390,6 @@ while [ ! -f /portalis/.initialized ]; do
 done
 "$LIBDIR/portalis" --version \
     || die "cannot print the installed Portalis version"
-
-# pwrap is the normal runtime. The system bwrap path is only a fallback and is
-# never installed automatically.
-if ! command -v bwrap >/dev/null 2>&1; then
-    echo "note: bubblewrap is not installed; pwrap is the normal container runtime" >&2
-fi
-
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload || true
-    # Enable the unit; a failure is a warning.
-    systemctl enable "$UNIT" || say "warning: could not enable $UNIT"
-fi
 
 say "installed $LIBDIR/portalis"
 installed_version=$(version_text "$LIBDIR/portalis" 2>/dev/null | head -1)

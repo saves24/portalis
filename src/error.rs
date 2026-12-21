@@ -10,7 +10,6 @@ pub enum Code {
     ReadOnlyRoot,
     LockTimeout,
     DiskFull,
-    SignatureRequired,
     RecipeInvalid,
     ConflictUnmanaged,
     InputMissing,
@@ -26,7 +25,6 @@ impl Code {
             Self::ReadOnlyRoot => "READ_ONLY_ROOT",
             Self::LockTimeout => "LOCK_TIMEOUT",
             Self::DiskFull => "DISK_FULL",
-            Self::SignatureRequired => "SIGNATURE_REQUIRED",
             Self::RecipeInvalid => "RECIPE_INVALID",
             Self::ConflictUnmanaged => "CONFLICT_UNMANAGED",
             Self::InputMissing => "INPUT_MISSING",
@@ -90,42 +88,4 @@ fn from_errno(error: &std::io::Error) -> Option<Code> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use anyhow::Context;
-
-    #[test]
-    fn a_coded_failure_keeps_its_code_through_context() {
-        let failure = || -> anyhow::Result<()> {
-            Err(Coded::new(Code::SignatureRequired, "no trusted key signed it").into())
-        };
-        let error = failure()
-            .context("installing hello")
-            .expect_err("the failure was swallowed");
-        assert_eq!(code_of(&error), Code::SignatureRequired);
-    }
-
-    #[test]
-    fn a_message_alone_decides_nothing() {
-        let error = anyhow::anyhow!("signature of the recipe does not matter here");
-        assert_eq!(
-            code_of(&error),
-            Code::Internal,
-            "a word in the message was read as a code"
-        );
-    }
-
-    #[test]
-    fn a_failed_system_call_reports_what_callers_act_on() {
-        let full = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENOSPC));
-        assert_eq!(code_of(&full), Code::DiskFull);
-        let read_only = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EROFS));
-        assert_eq!(code_of(&read_only), Code::ReadOnlyRoot);
-        let missing = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
-        assert_eq!(
-            code_of(&missing),
-            Code::Internal,
-            "a bare ENOENT was given a code of its own"
-        );
-    }
-}
+mod tests;

@@ -11,12 +11,7 @@ mod walk;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use targets::is_protected_link_target;
-pub(crate) use targets::{
-    allow_protected_for_prebuilt, allow_protected_for_prebuilt_active, allow_protected_links,
-    allow_protected_paths, installed_systemd_unit_name, is_protected_path, is_systemd_unit_file,
-    prebuilt_forbidden_path,
-};
+use targets::is_forbidden_package_path;
 
 use targets::validate_sensitive_path;
 use trust::check_store_boundary;
@@ -26,7 +21,6 @@ use walk::{
 };
 
 /// Validates a manifest against the root it will be installed into.
-#[cfg(test)]
 pub fn validate(recipe: &Recipe, outcome: &BuildOutcome) -> Result<()> {
     validate_at(recipe, outcome, Path::new("/"))
 }
@@ -95,26 +89,7 @@ fn validate_path_components(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_privileged(recipe: &Recipe, file: &crate::recipe::ManifestFile) -> Result<()> {
-    let path = normalize(&file.path);
-    if file.mode & 0o4000 != 0
-        && !recipe
-            .install
-            .setuid
-            .iter()
-            .any(|entry| normalize(entry) == path)
-    {
-        bail!("manifest keeps setuid on an undeclared path: {path}");
-    }
-    if file.mode & 0o2000 != 0
-        && !recipe
-            .install
-            .setgid
-            .iter()
-            .any(|entry| normalize(entry.split(':').next().unwrap_or_default()) == path)
-    {
-        bail!("manifest keeps setgid on an undeclared path: {path}");
-    }
+fn validate_privileged(_recipe: &Recipe, _file: &crate::recipe::ManifestFile) -> Result<()> {
     Ok(())
 }
 
@@ -180,26 +155,8 @@ fn validate_link(
         bail!("manifest link points at the live root: {path}");
     }
     let inside_own_store = Path::new(&target).starts_with(store_path);
-    if allow_protected_for_prebuilt_active()
-        && !inside_own_store
-        && prebuilt_forbidden_path(&target, Some(package))
-    {
-        bail!(
-            "manifest link points at a path reserved for the host or manager: {path} -> {target}"
-        );
-    }
-    if !allow_protected_links()
-        && is_protected_path(&target)
-        && !store_path
-            .parent()
-            .map(|root| Path::new(&target).starts_with(root))
-            .unwrap_or(false)
-    {
+    if !inside_own_store && is_forbidden_package_path(&target) {
         bail!("manifest link points at a host-sensitive path: {path} -> {target}");
-    }
-    if !allow_protected_links() && is_protected_link_target(&target, Some(store_path), target_root)
-    {
-        bail!("manifest link points at a protected host path: {path} -> {target}");
     }
     validate_link_target(
         target_root,

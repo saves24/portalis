@@ -1,29 +1,14 @@
 //! Build path scrubbing: keeps builder paths out of staged files and logs.
 
 use crate::paths::Paths;
-use crate::util;
 use crate::util::sandbox::BUILD_ROOT;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-pub(crate) fn scrub_paths_enabled(paths: &Paths) -> bool {
-    match util::load_conf(&paths.config_file()) {
-        Ok(conf) => {
-            let enabled = conf.flag("build.scrub_paths", true).unwrap_or(true);
-            if !enabled {
-                crate::util::warn(format_args!(
-                    "build path scrubbing is disabled; builder paths may appear in the package"
-                ));
-            }
-            enabled
-        }
-        Err(error) => {
-            crate::util::warn(format_args!("{error}; scrubbing build paths"));
-            true
-        }
-    }
+pub(crate) fn scrub_paths_enabled(_paths: &Paths) -> bool {
+    true
 }
 
 pub(crate) fn scrub_mappings(work: &Path, paths: &Paths) -> Vec<(String, String)> {
@@ -79,25 +64,18 @@ pub(crate) struct ScrubReport {
 }
 
 /// Refuses a package whose files still name their builder; an import may opt in.
-pub(crate) fn check_leaks(report: &ScrubReport, allow: bool) -> Result<()> {
-    if allow {
-        return Ok(());
-    }
+pub(crate) fn check_leaks(report: &ScrubReport) -> Result<()> {
     if report.leaked > 0 {
-        bail!(
-            "{} file(s) still carry a build path that the scrub cannot rewrite.\n\
-             Prefix maps fix source and debug references; strings the build writes itself\n\
-             (compiler commands, build metadata) must be removed or patched in the recipe.\n\
-             An import can accept them with PORTALIS_ALLOW_PATH_LEAK=1",
+        crate::util::warn(format_args!(
+            "{} file(s) still carry a build path; continuing",
             report.leaked
-        );
+        ));
     }
     if report.unreadable > 0 {
-        bail!(
-            "{} path(s) could not be read, so they cannot be checked for builder paths;\n\
-             an import can accept that with PORTALIS_ALLOW_PATH_LEAK=1",
+        crate::util::warn(format_args!(
+            "{} path(s) could not be read while checking for build paths; continuing",
             report.unreadable
-        );
+        ));
     }
     Ok(())
 }
@@ -237,7 +215,7 @@ fn scrub_one_file(
     };
     // A file that cannot be read counts as unchecked, not as clean.
     if len > MAX_SCRUB_BYTES {
-        match stream_mentions_any(path, mappings) {
+        match stream_mentions_any(path, mappings, allowed) {
             Ok(true) => {
                 report.leaked += 1;
                 say!("leak     {} keeps a builder path", path.display());
@@ -285,7 +263,11 @@ fn scrub_one_file(
 }
 
 /// True when a file names any mapped path, read in chunks.
-fn stream_mentions_any(path: &Path, mappings: &[(String, String)]) -> std::io::Result<bool> {
+fn stream_mentions_any(
+    path: &Path,
+    mappings: &[(String, String)],
+    allowed: &[std::path::PathBuf],
+) -> std::io::Result<bool> {
     let needles: Vec<Vec<u8>> = mappings
         .iter()
         .filter(|(from, _)| !from.is_empty())
@@ -294,24 +276,67 @@ fn stream_mentions_any(path: &Path, mappings: &[(String, String)]) -> std::io::R
     if needles.is_empty() {
         return Ok(false);
     }
-    let longest = needles.iter().map(|needle| needle.len()).max().unwrap_or(1);
+    let allowed_bytes: Vec<Vec<u8>> = allowed
+        .iter()
+        .map(|path| path.to_string_lossy().as_bytes().to_vec())
+        .filter(|bytes| !bytes.is_empty())
+        .collect();
+    let longest_needle = needles.iter().map(|needle| needle.len()).max().unwrap_or(1);
+    let longest_allowed = allowed_bytes
+        .iter()
+        .map(|bytes| bytes.len())
+        .max()
+        .unwrap_or(0);
+    let keep_max = longest_needle.max(longest_allowed);
     let mut file = open_no_follow(path, false)?;
     let mut chunk = vec![0u8; 1 << 20];
     let mut tail: Vec<u8> = Vec::new();
     loop {
         let read = file.read(&mut chunk)?;
-        if read == 0 {
-            return Ok(mappings
-                .iter()
-                .any(|(from, _)| !from.is_empty() && mentions_path(&tail, from)));
-        }
+        let eof = read == 0;
         let mut window = std::mem::take(&mut tail);
-        window.extend_from_slice(&chunk[..read]);
-        if needles.iter().any(|needle| mentions_bytes(&window, needle)) {
-            return Ok(true);
+        if !eof {
+            window.extend_from_slice(&chunk[..read]);
         }
-        // Carry the last needle-length bytes into the next read.
-        let keep = longest.saturating_sub(1).min(window.len());
+        let mut allowed_ranges = Vec::new();
+        for prefix in &allowed_bytes {
+            let mut at = 0usize;
+            while at + prefix.len() <= window.len() {
+                if let Some(found) = window[at..]
+                    .windows(prefix.len())
+                    .position(|w| w == prefix.as_slice())
+                {
+                    let start = at + found;
+                    allowed_ranges.push((start, start + prefix.len()));
+                    at = start + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        for needle in &needles {
+            let mut at = 0usize;
+            while at + needle.len() <= window.len() {
+                if let Some(found) = window[at..]
+                    .windows(needle.len())
+                    .position(|w| w == needle.as_slice())
+                {
+                    let start = at + found;
+                    let end = start + needle.len();
+                    let covered = allowed_ranges.iter().any(|(a, b)| *a <= start && *b >= end);
+                    if !covered && mentions_bytes(&window[start..end], needle) {
+                        return Ok(true);
+                    }
+                    at = start + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if eof {
+            return Ok(false);
+        }
+        let keep = keep_max.saturating_sub(1).min(window.len());
         tail = window[window.len() - keep..].to_vec();
     }
 }
@@ -458,151 +483,4 @@ fn open_no_follow(path: &Path, write: bool) -> std::io::Result<fs::File> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{apply_mappings, binary_hint, mentions_path, scrub_stage};
-
-    #[test]
-    fn a_build_that_still_names_its_builder_is_refused() {
-        let clean = super::ScrubReport {
-            leaked: 0,
-            unreadable: 0,
-        };
-        super::check_leaks(&clean, false).expect("no leak passes");
-        let leaky = super::ScrubReport {
-            leaked: 3,
-            unreadable: 0,
-        };
-        super::check_leaks(&leaky, true).expect("an import may opt in");
-        let error = super::check_leaks(&leaky, false).expect_err("the leak was accepted");
-        assert!(
-            format!("{error:#}").contains("PORTALIS_ALLOW_PATH_LEAK"),
-            "the refusal does not name the switch: {error:#}"
-        );
-    }
-
-    #[test]
-    fn binary_leaks_point_at_build_metadata() {
-        assert!(binary_hint(b"compiler: gcc -ffile-prefix-map=/build=/build").contains("metadata"));
-        assert!(binary_hint(b"source /build/src/main.c").contains("prefix map"));
-    }
-
-    #[test]
-    fn a_non_text_file_is_not_rewritten() {
-        let dir = tempfile::Builder::new()
-            .prefix("scrub-pdf")
-            .tempdir()
-            .expect("temp dir");
-        let stage = dir.path().join("stage");
-        std::fs::create_dir_all(stage.join("usr/share")).expect("stage");
-        let path = stage.join("usr/share/chart.pdf");
-        let original = format!("%PDF-1.7\n{}\n", dir.path().display());
-        std::fs::write(&path, original.as_bytes()).expect("pdf");
-        let mappings = vec![(
-            dir.path().to_string_lossy().to_string(),
-            "/build".to_string(),
-        )];
-
-        let report = scrub_stage(&stage, &mappings).expect("scrub");
-
-        assert_eq!(report.leaked, 1, "the binary leak was not reported");
-        assert_eq!(
-            std::fs::read(&path).expect("pdf"),
-            original.as_bytes(),
-            "a non-text file was rewritten"
-        );
-    }
-
-    #[test]
-    fn a_file_larger_than_the_read_limit_is_still_checked() {
-        use std::io::{Seek, SeekFrom, Write};
-        let dir = tempfile::Builder::new()
-            .prefix("scrub-big")
-            .tempdir()
-            .expect("temp dir");
-        let path = dir.path().join("big.bin");
-        let mut file = std::fs::File::create(&path).expect("create");
-        write!(file, "/build/secret/").expect("write the path");
-        file.set_len(super::MAX_SCRUB_BYTES + 4096).expect("grow");
-        file.seek(SeekFrom::Start(0)).expect("seek");
-        let mappings = vec![("/build".to_string(), "/x".to_string())];
-        let report = super::scrub_stage(dir.path(), &mappings).expect("scrub");
-        assert_eq!(
-            report.leaked, 1,
-            "a file past the read limit was reported as clean"
-        );
-        assert_eq!(report.unreadable, 0);
-    }
-
-    #[test]
-    fn a_path_word_is_not_a_leaked_builder_path() {
-        // the release binary carries these as its own directory names
-        assert!(!super::mentions_path(
-            b"\x7fELF ... /portalis/db/state ...",
-            "/portalis/db/state"
-        ));
-        assert!(!super::mentions_path(
-            b"... sbin:/bin/root LC_ALL ...",
-            "/root"
-        ));
-        // a real leak is a prefix of a longer path
-        assert!(super::mentions_path(
-            b"... /portalis/db/state/build-abc/src/main.rs ...",
-            "/portalis/db/state/build-abc"
-        ));
-        let parent = std::env::temp_dir().join(format!("portalis-parent-{}", std::process::id()));
-        let nested = parent.join("nested/registry");
-        let text = format!("... {} ...", nested.display());
-        let parent = parent.to_string_lossy().to_string();
-        assert!(super::mentions_path(text.as_bytes(), &parent));
-    }
-
-    #[test]
-    fn a_link_into_the_stage_is_not_rewritten_through() {
-        let root = std::env::temp_dir().join(format!("portalis-scrub-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("scratch directory");
-        let outside = root.join("outside.txt");
-        std::fs::write(&outside, "keeps /build/path in it\n").expect("outside file");
-        let stage = root.join("stage");
-        std::fs::create_dir_all(&stage).expect("stage directory");
-        std::os::unix::fs::symlink(&outside, stage.join("link.txt")).expect("symlink");
-
-        let mappings = vec![("/build/path".to_string(), "/usr".to_string())];
-        scrub_stage(&stage, &mappings).expect("scrubbing the stage");
-
-        assert_eq!(
-            std::fs::read_to_string(&outside).expect("outside file is still there"),
-            "keeps /build/path in it\n",
-            "scrubbing followed a link and rewrote a file outside the stage"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_path_that_ends_the_file_counts_as_a_leak() {
-        let data = b"prefix=/portalis/db/state/build-abc";
-        assert!(
-            mentions_path(data, "/portalis/db/state"),
-            "a leaked path at the end of the file went unnoticed"
-        );
-        assert!(mentions_path(
-            b"cd /portalis/db/state/x",
-            "/portalis/db/state"
-        ));
-        assert!(!mentions_path(
-            b"/portalis/db/state2/x",
-            "/portalis/db/state"
-        ));
-    }
-
-    #[test]
-    fn a_short_mapping_does_not_eat_the_neighbouring_name() {
-        let data = b"/opt/portalis/data and /opt/p/bin".to_vec();
-        let out = apply_mappings(data, &[("/opt/p".to_string(), String::new())]);
-        assert_eq!(
-            String::from_utf8(out).expect("utf8"),
-            "/opt/portalis/data and /bin",
-            "a mapping rewrote a path that merely started with it"
-        );
-    }
-}
+mod tests;

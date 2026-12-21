@@ -6,8 +6,8 @@ mod deb;
 mod naming;
 mod recipe;
 
-pub(crate) use naming::{raw_binary_identity, split_deb_name, split_name};
-pub(crate) use recipe::{for_archive, prebuilt_recipe_text, raw_elf_recipe_text};
+pub(crate) use naming::raw_binary_identity;
+pub(crate) use recipe::{for_archive, raw_elf_recipe_text};
 
 /// True when the name carries one of the archive suffixes this can unpack.
 pub(crate) fn has_archive_suffix(file_name: &str) -> bool {

@@ -94,14 +94,6 @@ pub(super) fn inspect_store(
             planned_store.display()
         )?;
     }
-    // An explicit rebuild only discards a store nothing should depend on yet.
-    if exists && crate::util::env_flag("PORTALIS_REBUILD") {
-        bail!(
-            "refusing to rebuild over a complete store: {}\n\
-             remove it only when nothing links into it",
-            planned_store.display()
-        );
-    }
     if exists {
         let Some(recorded) = recorded.clone() else {
             bail!(
@@ -142,27 +134,14 @@ pub(super) fn store_exists(path: &Path) -> Result<bool> {
 }
 
 fn store_referenced(db: &crate::db::Db, store: &Path) -> Result<bool> {
-    let matches = |candidate: &str| Path::new(candidate) == store;
-    if db.packages()?.iter().any(|pkg| matches(&pkg.store_path))
-        || db
-            .pending_packages()?
-            .iter()
-            .any(|pkg| matches(&pkg.store_path))
-    {
-        return Ok(true);
-    }
-    let (generations, unreadable) = db.generation_entries()?;
-    if unreadable > 0 {
-        return Ok(true);
-    }
-    Ok(generations.iter().any(|(candidate, _)| matches(candidate)))
+    db.store_referenced(store)
 }
 
 /// Top-level directories that may hold package content.
 pub(super) fn wrapper_directory(stage: &Path) -> Result<Option<String>> {
-    const ROOT_DIRS: [&str; 15] = [
-        "bin", "boot", "etc", "home", "lib", "lib32", "lib64", "libexec", "media", "mnt", "opt",
-        "root", "run", "sbin", "srv",
+    const ROOT_DIRS: [&str; 19] = [
+        "bin", "boot", "dev", "etc", "home", "lib", "lib32", "lib64", "libexec", "media", "mnt",
+        "opt", "proc", "root", "run", "sbin", "srv", "sys", "tmp",
     ];
     let mut entries = fs::read_dir(stage)?;
     let Some(first) = entries.next() else {

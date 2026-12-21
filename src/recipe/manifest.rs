@@ -4,11 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
-/// Canonical digest input for signing: everything that determines the output.
+/// Canonical digest input: everything that determines the output.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildManifest {
-    #[serde(default)]
-    pub patches: Vec<String>,
     pub name: String,
     pub version: String,
     pub recipe_sha256: String,
@@ -16,26 +14,11 @@ pub struct BuildManifest {
     /// Digest of the original archive, before a DEB payload is unpacked.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub archive_sha256: String,
-    pub cflags: String,
-    pub rustflags: String,
     #[serde(default)]
     pub rpath: Vec<String>,
-    /// Declared sandbox relaxations; they are part of the signed manifest.
-    #[serde(default)]
-    pub network: bool,
-    #[serde(default)]
-    pub writable: Vec<String>,
-    #[serde(default)]
-    pub read: Vec<String>,
     /// The confinement the build steps ran under: bubblewrap, landlock or none.
     #[serde(default)]
     pub confinement: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_timeout: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_required: Option<bool>,
     pub files: Vec<ManifestFile>,
     #[serde(default)]
     pub dirs: Vec<ManifestDir>,
@@ -61,10 +44,8 @@ pub struct ManifestDir {
     pub mode: u32,
 }
 
-/// Bounds for a signed manifest.
+/// Bounds for a manifest.
 const MAX_MANIFEST_FILES: usize = 200_000;
-/// Largest inline patch a recipe may carry.
-pub(super) const MAX_PATCH_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 
 impl BuildManifest {
@@ -81,22 +62,8 @@ impl BuildManifest {
             recipe_sha256: recipe_sha.to_string(),
             source_sha256: source_sha.to_string(),
             archive_sha256: String::new(),
-            cflags: recipe.build.cflags.clone().unwrap_or_default(),
-            rustflags: recipe.build.rustflags.clone().unwrap_or_default(),
             rpath: Vec::new(),
-            patches: recipe
-                .build
-                .patches
-                .iter()
-                .map(|patch| format!("{}@{}", patch.file, patch.sha256))
-                .collect(),
-            network: recipe.build.network,
-            writable: recipe.build.writable.clone(),
-            read: recipe.build.read.clone(),
             confinement: crate::util::build_confinement().to_string(),
-            check_command: recipe.check.command.clone(),
-            check_timeout: recipe.check.timeout,
-            check_required: recipe.check.command.as_ref().map(|_| recipe.check.required),
             files,
             dirs: Vec::new(),
         }
@@ -115,17 +82,8 @@ impl BuildManifest {
             recipe_sha256: recipe_sha.to_string(),
             source_sha256: source_sha.to_string(),
             archive_sha256: String::new(),
-            cflags: "prebuilt".into(),
-            rustflags: "prebuilt".into(),
             rpath: Vec::new(),
-            patches: Vec::new(),
-            network: false,
-            writable: Vec::new(),
-            read: Vec::new(),
             confinement: "none".to_string(),
-            check_command: recipe.check.command.clone(),
-            check_timeout: recipe.check.timeout,
-            check_required: recipe.check.command.as_ref().map(|_| recipe.check.required),
             files,
             dirs: Vec::new(),
         }
@@ -143,17 +101,6 @@ impl BuildManifest {
 
     pub(crate) fn with_dirs(mut self, dirs: Vec<ManifestDir>) -> Self {
         self.dirs = dirs;
-        self
-    }
-
-    pub(crate) fn with_patches(mut self, patches: Vec<String>) -> Self {
-        self.patches = patches;
-        self
-    }
-
-    pub(crate) fn with_flags(mut self, cflags: Option<&str>, rustflags: Option<&str>) -> Self {
-        self.cflags = cflags.unwrap_or_default().to_string();
-        self.rustflags = rustflags.unwrap_or_default().to_string();
         self
     }
 

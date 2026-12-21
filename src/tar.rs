@@ -34,12 +34,18 @@ pub struct Member {
     pub kind: Kind,
     pub size: u64,
     pub mode: u32,
-    /// Group id the header records, `None` when the field cannot be read.
+    /// Owner id the archive records.
+    pub uid: Option<u32>,
+    /// Owner name the archive records, when non-empty.
+    pub uname: Option<String>,
+    /// Group id the archive records.
     pub gid: Option<u32>,
-    /// Group name the header records, `None` when the field is empty.
+    /// Group name the archive records, when non-empty.
     pub gname: Option<String>,
     pub mtime: i64,
     pub link_target: Option<String>,
+    /// Raw validated `security.capability` xattr declared by the archive.
+    pub capability: Option<Vec<u8>>,
 }
 
 /// Walks the headers, leaving the member data for the caller to consume.
@@ -51,6 +57,15 @@ struct Cursor<R: Read> {
     pax_link: Option<String>,
     pax_size: Option<u64>,
     pax_mtime: Option<i64>,
+    pax_uid: Option<u32>,
+    pax_gid: Option<u32>,
+    pax_uname: Option<String>,
+    pax_gname: Option<String>,
+    pax_capability: Option<Vec<u8>>,
+    global_uid: Option<u32>,
+    global_gid: Option<u32>,
+    global_uname: Option<String>,
+    global_gname: Option<String>,
     metadata: u64,
     headers: usize,
 }
@@ -65,6 +80,15 @@ impl<R: Read> Cursor<R> {
             pax_link: None,
             pax_size: None,
             pax_mtime: None,
+            pax_uid: None,
+            pax_gid: None,
+            pax_uname: None,
+            pax_gname: None,
+            pax_capability: None,
+            global_uid: None,
+            global_gid: None,
+            global_uname: None,
+            global_gname: None,
             metadata: 0,
             headers: 0,
         }
@@ -99,6 +123,16 @@ impl<R: Read> Cursor<R> {
             }
             'x' => {
                 let body = read_body(&mut self.reader, size)?;
+                if let Some(capability) =
+                    crate::file_capability::pax_body_security_capability(&body)?
+                {
+                    if let Some(existing) = &self.pax_capability {
+                        if existing != &capability {
+                            bail!("archive carries conflicting security.capability PAX headers");
+                        }
+                    }
+                    self.pax_capability = Some(capability);
+                }
                 let records = pax_records(&body)?;
                 // Sparse members describe holes this reader does not rebuild.
                 if records
@@ -113,25 +147,35 @@ impl<R: Read> Cursor<R> {
                         "linkpath" => self.pax_link = Some(value),
                         // The extended header overrides the block header.
                         "size" => {
-                            let declared = value.trim().parse::<u64>().ok();
-                            if let Some(size) = declared {
-                                let ceiling = max_unpacked_bytes();
-                                if size > ceiling {
-                                    bail!(
-                                        "archive declares a {size} byte member, past the \
-                                         {ceiling} byte limit"
-                                    );
-                                }
+                            let size = value.trim().parse::<u64>().map_err(|_| {
+                                anyhow::anyhow!("archive PAX size is not a non-negative integer")
+                            })?;
+                            let ceiling = max_unpacked_bytes();
+                            if size > ceiling {
+                                bail!(
+                                    "archive declares a {size} byte member, past the \
+                                     {ceiling} byte limit"
+                                );
                             }
-                            self.pax_size = declared;
+                            self.pax_size = Some(size);
                         }
                         "mtime" => {
-                            self.pax_mtime = value
+                            let mtime = value
                                 .split('.')
                                 .next()
                                 .and_then(|part| part.parse::<i64>().ok())
+                                .ok_or_else(|| anyhow::anyhow!("archive PAX mtime is invalid"))?;
+                            self.pax_mtime = Some(mtime);
                         }
-                        "uid" | "gid" | "uname" | "gname" | "atime" | "ctime" | "charset" => {}
+                        "uid" => self.pax_uid = Some(parse_pax_id("uid", value.trim())?),
+                        "gid" => self.pax_gid = Some(parse_pax_id("gid", value.trim())?),
+                        "uname" => {
+                            self.pax_uname = Some(value).filter(|value| !value.is_empty());
+                        }
+                        "gname" => {
+                            self.pax_gname = Some(value).filter(|value| !value.is_empty());
+                        }
+                        "atime" | "ctime" | "charset" => {}
                         // Alpine marks each payload entry with this checksum in
                         // a pax extended header; it is metadata, not payload.
                         "APK-TOOLS.checksum.SHA1" | "APK-TOOLS.checksum.SHA256" => {}
@@ -143,17 +187,31 @@ impl<R: Read> Cursor<R> {
                 }
             }
             'g' => {
-                // A global header applies to every member after it; this reader
-                // acts on per-member keys only.
                 let body = read_body(&mut self.reader, size)?;
-                for (name, _) in pax_records(&body)? {
-                    if matches!(name.as_str(), "path" | "linkpath")
-                        || name.starts_with("GNU.sparse.")
-                    {
-                        bail!(
+                if crate::file_capability::pax_body_security_capability(&body)?.is_some() {
+                    bail!(
+                        "archive carries a security.capability global PAX xattr; global file capabilities are not supported"
+                    );
+                }
+                for (name, value) in pax_records(&body)? {
+                    match name.as_str() {
+                        "uid" => self.global_uid = Some(parse_pax_id("uid", value.trim())?),
+                        "gid" => self.global_gid = Some(parse_pax_id("gid", value.trim())?),
+                        "uname" => {
+                            self.global_uname = Some(value).filter(|value| !value.is_empty());
+                        }
+                        "gname" => {
+                            self.global_gname = Some(value).filter(|value| !value.is_empty());
+                        }
+                        "path" | "linkpath" => bail!(
                             "archive sets {name} in a global pax header, \
                              which this reader does not support"
-                        );
+                        ),
+                        _ if name.starts_with("GNU.sparse.") => bail!(
+                            "archive sets {name} in a global pax header, \
+                             which this reader does not support"
+                        ),
+                        _ => {}
                     }
                 }
             }
@@ -204,19 +262,44 @@ impl<R: Read> Cursor<R> {
             .take()
             .unwrap_or_else(|| parse_number(&header[136..148]).unwrap_or(0) as i64);
         let size = self.pax_size.take().unwrap_or(size);
+        let header_uid = u32::try_from(parse_number(&header[108..116])?)
+            .map_err(|_| anyhow::anyhow!("archive member uid does not fit in 32 bits"))?;
+        let header_gid = u32::try_from(parse_number(&header[116..124])?)
+            .map_err(|_| anyhow::anyhow!("archive member gid does not fit in 32 bits"))?;
+        let header_uname = c_string(&header[265..297])?.trim_end().to_string();
+        let header_gname = c_string(&header[297..329])?.trim_end().to_string();
+        let uid = self
+            .pax_uid
+            .take()
+            .or(self.global_uid)
+            .unwrap_or(header_uid);
+        let gid = self
+            .pax_gid
+            .take()
+            .or(self.global_gid)
+            .unwrap_or(header_gid);
+        let uname = self
+            .pax_uname
+            .take()
+            .or_else(|| self.global_uname.clone())
+            .or_else(|| (!header_uname.is_empty()).then_some(header_uname));
+        let gname = self
+            .pax_gname
+            .take()
+            .or_else(|| self.global_gname.clone())
+            .or_else(|| (!header_gname.is_empty()).then_some(header_gname));
         Ok(Member {
             path,
             kind,
             size,
             mode,
-            gid: parse_number(&header[116..124])
-                .ok()
-                .and_then(|value| u32::try_from(value).ok()),
-            gname: c_string(&header[297..329])
-                .ok()
-                .filter(|name| !name.is_empty()),
+            uid: Some(uid),
+            uname,
+            gid: Some(gid),
+            gname,
             mtime,
             link_target,
+            capability: self.pax_capability.take(),
         })
     }
 
@@ -265,6 +348,14 @@ impl<R: Read> Cursor<R> {
         skip_bytes(&mut self.reader, size)?;
         skip_bytes(&mut self.reader, padding(size))
     }
+}
+
+fn parse_pax_id(name: &str, value: &str) -> Result<u32> {
+    let parsed = value.parse::<u64>().map_err(|_| {
+        anyhow::anyhow!("archive pax {name} is not a valid unsigned number: {value:?}")
+    })?;
+    u32::try_from(parsed)
+        .map_err(|_| anyhow::anyhow!("archive pax {name} does not fit in 32 bits: {value:?}"))
 }
 
 /// Reads the first regular member whose path equals `want`, without unpacking

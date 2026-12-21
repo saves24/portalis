@@ -152,51 +152,6 @@ fn try_live_path_rejects_parent_components() {
 }
 
 #[test]
-fn a_missing_package_symlink_is_recreated_from_its_record() {
-    let root = scratch("symlink-repair");
-    let paths = crate::paths::Paths::at(root.clone());
-    paths.ensure_layout().expect("layout");
-    let db = crate::db::Db::open(&paths, crate::db::Access::Write).expect("db");
-    let store = paths.store().join("linkpkg-1.0-aaaa");
-    fs::create_dir_all(store.join("usr/lib")).expect("store");
-    fs::write(store.join("usr/lib/real"), b"payload").expect("payload");
-    std::os::unix::fs::symlink("real", store.join("usr/lib/link")).expect("store link");
-    db.conn()
-        .execute(
-            "INSERT INTO packages (name, version, store_path, recipe_sha256, \
-             manifest_digest, installed_at, build_log) \
-             VALUES ('linkpkg', '1.0', ?1, 'x', 'y', 'now', 'log')",
-            rusqlite::params![store.to_string_lossy().to_string()],
-        )
-        .expect("package row");
-    db.conn()
-        .execute(
-            "INSERT INTO files (pkg, path, sha256, link_target, mode) \
-             VALUES ('linkpkg', '/usr/lib/link', '', 'real', 0)",
-            [],
-        )
-        .expect("file row");
-
-    super::repair_links(&db, &paths).expect("repair");
-
-    let live = root.join("usr/lib/link");
-    assert_eq!(
-        fs::read_link(&live).expect("live link"),
-        std::path::PathBuf::from("real")
-    );
-    let recorded: String = db
-        .conn()
-        .query_row(
-            "SELECT link_target FROM files WHERE pkg = 'linkpkg' AND path = '/usr/lib/link'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("recorded target");
-    assert_eq!(recorded, "real", "the record was rewritten as a store path");
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
 fn a_crash_between_staging_and_rename_is_cleaned_without_touching_normal_files() {
     let root = scratch("staging-crash");
     let dir = root.join("usr/bin");

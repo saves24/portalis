@@ -71,17 +71,16 @@ pub struct ReadLock {
 impl ReadLock {
     pub fn try_acquire(paths: &Paths) -> Result<Option<Self>> {
         let path = paths.cross_process_lock_file();
-        let file = match OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| format!("opening {} for reading", path.display()));
-            }
-        };
+            .with_context(|| format!("opening {} for reading", path.display()))?;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         // Safety: flock only inspects a valid descriptor; READ locks are
         // released when ReadLock and its file descriptor are dropped.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };

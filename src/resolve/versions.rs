@@ -14,78 +14,99 @@ pub(crate) const ARCH_SEGMENTS: &[&str] = &[
     std::env::consts::ARCH,
 ];
 
-pub(crate) fn version_from_file(file_name: &str, package: &str) -> Option<String> {
-    let mut stem = file_name;
-    for suffix in [".tar.zst", ".tar.xz", ".tar.gz", ".tar.bz2", ".tgz", ".tar"] {
-        if let Some(rest) = stem.strip_suffix(suffix) {
-            stem = rest;
-            break;
-        }
-    }
-    let rest = stem.strip_prefix(&format!("{package}-"))?;
-    // a trailing architecture segment is not part of the version
-    let rest = match rest.rsplit_once('-') {
-        Some((head, tail)) if ARCH_SEGMENTS.contains(&tail) => head,
-        _ => rest,
-    };
-    if rest.is_empty()
-        || !rest
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
-    {
-        return None;
-    }
-    Some(rest.to_string())
-}
-
 /// Compare version strings without treating arbitrary non-numeric parts as an
 /// error. Returns `None` when neither value can be ordered reliably.
 pub(crate) fn compare_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
-    let left_raw = left;
-    let right_raw = right;
-    fn tokens(value: &str) -> Vec<&str> {
-        value
-            .split(|character: char| !character.is_ascii_alphanumeric())
-            .filter(|part| !part.is_empty())
-            .collect()
+    use std::cmp::Ordering;
+    fn split_epoch(value: &str) -> (u64, &str) {
+        if let Some((epoch, rest)) = value.split_once(':') {
+            if !epoch.is_empty() && epoch.chars().all(|ch| ch.is_ascii_digit()) {
+                if let Ok(epoch) = epoch.parse::<u64>() {
+                    return (epoch, rest);
+                }
+            }
+        }
+        (0, value)
     }
-    fn order(left: &str, right: &str) -> std::cmp::Ordering {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Part<'a> {
+        Tilde,
+        Text(&'a str),
+    }
+    fn parts(value: &str) -> Vec<Part<'_>> {
+        let mut parts = Vec::new();
+        let mut start: Option<usize> = None;
+        for (index, ch) in value.char_indices() {
+            if ch == '~' {
+                if let Some(first) = start.take() {
+                    parts.push(Part::Text(&value[first..index]));
+                }
+                parts.push(Part::Tilde);
+            } else if ch.is_ascii_alphanumeric() {
+                if start.is_none() {
+                    start = Some(index);
+                }
+            } else if let Some(first) = start.take() {
+                parts.push(Part::Text(&value[first..index]));
+            }
+        }
+        if let Some(first) = start {
+            parts.push(Part::Text(&value[first..]));
+        }
+        parts
+    }
+    fn order(left: &str, right: &str) -> Ordering {
         match (left.parse::<u64>(), right.parse::<u64>()) {
             (Ok(left), Ok(right)) => left.cmp(&right),
             _ => left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase()),
         }
     }
-    let left = tokens(left);
-    let right = tokens(right);
+    let (left_epoch, left_rest) = split_epoch(left);
+    let (right_epoch, right_rest) = split_epoch(right);
+    if left_epoch != right_epoch {
+        return Some(left_epoch.cmp(&right_epoch));
+    }
+    let left = parts(left_rest);
+    let right = parts(right_rest);
     if left.is_empty() || right.is_empty() {
         return None;
     }
-    for (left, right) in left.iter().zip(&right) {
-        let ordering = order(left, right);
-        if ordering != std::cmp::Ordering::Equal {
+    for (left_part, right_part) in left.iter().zip(&right) {
+        let ordering = match (left_part, right_part) {
+            (Part::Tilde, Part::Tilde) => Ordering::Equal,
+            (Part::Tilde, _) => Ordering::Less,
+            (_, Part::Tilde) => Ordering::Greater,
+            (Part::Text(left), Part::Text(right)) => order(left, right),
+        };
+        if ordering != Ordering::Equal {
             return Some(ordering);
         }
     }
     if left.len() == right.len() {
-        return Some(std::cmp::Ordering::Equal);
+        return Some(Ordering::Equal);
     }
-    // A numeric suffix such as 1.0.1 is newer than 1.0. A Debian revision
-    // (1.0-1) or stable rebuild (1.0+deb12u1) is also an update, while an
-    // alphabetic prerelease such as 1.0-rc1 stays older than 1.0.
     let (longer, left_is_longer) = if left.len() > right.len() {
-        (left[right.len()], true)
+        (&left[right.len()], true)
     } else {
-        (right[left.len()], false)
+        (&right[left.len()], false)
     };
-    let longer_raw = if left_is_longer { left_raw } else { right_raw };
-    let pre_release = longer
-        .chars()
-        .any(|character| character.is_ascii_alphabetic())
-        && !longer_raw.contains('+');
-    let ordering = if pre_release {
-        std::cmp::Ordering::Less
+    let longer_raw = if left_is_longer {
+        left_rest
     } else {
-        std::cmp::Ordering::Greater
+        right_rest
+    };
+    let pre_release = match longer {
+        Part::Tilde => true,
+        Part::Text(text) => {
+            text.chars()
+                .any(|character| character.is_ascii_alphabetic())
+                && !longer_raw.contains('+')
+        }
+    };
+    let ordering = if pre_release {
+        Ordering::Less
+    } else {
+        Ordering::Greater
     };
     Some(if left_is_longer {
         ordering

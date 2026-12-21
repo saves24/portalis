@@ -7,15 +7,12 @@ thread_local! {
 }
 
 mod live;
-mod repair;
 mod safe;
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) use live::{
-    copy_into_live, ensure_live_dir, ensure_live_directory, live_path, remove_in_live,
-    remove_live_directory, resolved_live_target, try_live_path, writable_parents,
-};
-pub(crate) use repair::repair_links;
+pub(crate) use live::{copy_into_live, ensure_live_dir, live_path, remove_in_live, try_live_path};
+#[cfg(test)]
+pub(crate) use live::{resolved_live_target, writable_parents};
 pub(crate) use safe::{remove_stale_staging_links, restore_backup, safe_symlink};

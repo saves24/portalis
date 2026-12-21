@@ -1,4 +1,4 @@
-//! Reading the ar container and control archive of a Debian package.
+//! Reading the ar store and control archive of a Debian package.
 
 use anyhow::{bail, Context, Result};
 use std::io::Read;
@@ -37,6 +37,15 @@ fn control_archive(archive: &Path, work: &Path) -> Result<Option<PathBuf>> {
     Ok(ar_member(archive, &CONTROL_MEMBERS, work)?.map(|(path, _)| path))
 }
 
+/// Reads one member from the control archive.
+pub(crate) fn control_member(archive: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let work = tempfile::tempdir().context("creating a control archive directory")?;
+    let Some(control_tar) = control_archive(archive, work.path())? else {
+        return Ok(None);
+    };
+    read_member(&control_tar, name)
+}
+
 /// Reads the control file text without extracting the payload.
 pub(crate) fn control_text(archive: &Path, work: &Path) -> Result<Option<String>> {
     let Some(control_tar) = control_archive(archive, work)? else {
@@ -61,10 +70,7 @@ pub(crate) fn control_info(archive: &Path, work: &Path) -> Result<Option<Control
         if member.kind != crate::tar::Kind::File {
             continue;
         }
-        let name = member
-            .path
-            .trim_start_matches("./")
-            .trim_start_matches('/');
+        let name = member.path.trim_start_matches("./").trim_start_matches('/');
         if MAINTAINER_SCRIPTS.contains(&name) {
             maintainer_scripts.push(name.to_string());
         }

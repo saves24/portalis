@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use super::recipes::persist_generated_recipe;
+use super::recipes::parse_generated_recipe;
 use super::ResolvedTarget;
 use crate::cli::InstallNames;
 use crate::paths::Paths;
@@ -23,6 +23,7 @@ pub(super) fn import_bare_elf(
     sha: &str,
     names: &InstallNames,
 ) -> Result<ResolvedTarget> {
+    crate::file_capability::ensure_absent(content, "staged bare ELF input")?;
     crate::elf::runnable_elf(content)?
         .ok_or_else(|| anyhow::anyhow!("{} is not an ELF file", content.display()))?;
     let identity = derive::raw_binary_identity(file_name);
@@ -50,13 +51,11 @@ pub(super) fn import_bare_elf(
         },
     };
     let text = derive::raw_elf_recipe_text(&name, &version, file_name, sha)?;
-    let (recipe, recipe_path, temporary) =
-        persist_generated_recipe(paths, &text, file_name, sha, "binary")?;
+    let (recipe, recipe_path) = parse_generated_recipe(&text, file_name)?;
+    let _ = (paths, sha);
     Ok((
         recipe.package.name.clone(),
         None,
-        None,
         Some((recipe, recipe_path)),
-        temporary,
     ))
 }

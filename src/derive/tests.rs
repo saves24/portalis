@@ -59,7 +59,7 @@ fn a_member_name_may_not_climb_out_of_the_work_directory() {
 fn a_value_that_spans_two_lines_is_refused() {
     assert!(one_line("the name", "thing").is_ok());
     let error =
-        one_line("the name", "thing\npackage.hold = true").expect_err("a newline was accepted");
+        one_line("the name", "thing\npackage.version = 1").expect_err("a newline was accepted");
     assert!(
         format!("{error}").contains("control character"),
         "unexpected error: {error}"

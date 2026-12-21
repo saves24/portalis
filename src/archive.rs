@@ -30,7 +30,10 @@ pub(crate) use collect::{
     normalized_dir_mode, tree_digest, validate_source_symlinks,
 };
 pub(crate) use copy::copy_tree;
-pub(crate) use cpio::extract_cpio;
+pub(crate) use cpio::{
+    apply_metadata, extract_cpio, extract_stripped_cpio, host_group_exists, host_user_exists,
+    resolve_owner, RpmPayloadFile,
+};
 pub(crate) use unpack::unpack_archive;
 
 #[cfg(test)]

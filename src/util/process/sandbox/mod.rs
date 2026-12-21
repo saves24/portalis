@@ -1,10 +1,8 @@
 //! Build sandbox arguments and the child setup that applies them.
 use anyhow::{Context, Result};
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::util::env_flag;
 use crate::util::limits::apply_limits;
 use crate::util::sandbox::SandboxPolicy;
 
@@ -151,14 +149,8 @@ pub(super) fn sandbox_arguments(
     policy: Option<&SandboxPolicy>,
     cwd: &Path,
     effective_uid: Option<(u32, u32)>,
-    log: &mut std::fs::File,
+    _log: &mut std::fs::File,
 ) -> Result<Vec<String>> {
-    if env_flag("PORTALIS_WIDE_READ") {
-        writeln!(
-            log,
-            "reads    limited: PORTALIS_WIDE_READ is ignored for build steps"
-        )?;
-    }
     let mut sandbox = namespace_arguments(policy);
     sandbox.extend(mount_arguments(policy));
     sandbox.extend(workspace_arguments(cwd, policy, effective_uid)?);
@@ -167,27 +159,6 @@ pub(super) fn sandbox_arguments(
 
 /// The work a child does between fork and exec: limits, credentials, Landlock,
 /// and the socket filter for offline steps.
-/// The work an old alcove launcher's Landlock fallback does in its child.
-/// It deliberately omits build limits and session setup so the fallback keeps
-/// the behaviour of the launcher it replaces.
-pub(crate) fn landlock_child_setup(
-    landlock_fd: Option<i32>,
-    mut socket_filter: Option<Vec<libc::sock_filter>>,
-) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
-    move || {
-        // Safety: called between fork and exec; only the child is touched.
-        unsafe {
-            if let Some(fd) = landlock_fd {
-                crate::landlock::restrict(fd)?;
-            }
-            if let Some(filter) = socket_filter.as_mut() {
-                install_socket_filter(filter)?;
-            }
-            Ok(())
-        }
-    }
-}
-
 pub(crate) fn sandbox_child_setup(
     credentials: Option<(u32, u32)>,
     landlock_fd: Option<i32>,

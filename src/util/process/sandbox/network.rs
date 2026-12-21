@@ -95,7 +95,8 @@ pub(crate) fn socket_filter() -> std::io::Result<Vec<libc::sock_filter>> {
     }
     let socket_jump = filter.len();
     filter.push(jump(jeq, 0, 0, libc::SYS_socket as u32));
-    filter.push(ins(load, 16));
+    let family_offset = if cfg!(target_endian = "big") { 20 } else { 16 };
+    filter.push(ins(load, family_offset));
     for family in [AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_VSOCK] {
         filter.push(jump(jeq, 0, 1, family));
         filter.push(ins(ret, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32));
@@ -113,7 +114,7 @@ pub(crate) fn socket_filter() -> std::io::Result<Vec<libc::sock_filter>> {
 /// Must run between fork and exec. `filter` was built before the fork and stays
 /// alive in the child. The filter is installed for this process and its children
 /// and cannot be removed afterwards.
-pub(super) fn install_socket_filter(filter: &mut [libc::sock_filter]) -> std::io::Result<()> {
+pub(crate) fn install_socket_filter(filter: &mut [libc::sock_filter]) -> std::io::Result<()> {
     let program = libc::sock_fprog {
         len: filter.len() as u16,
         filter: filter.as_mut_ptr(),

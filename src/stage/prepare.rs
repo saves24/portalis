@@ -8,7 +8,7 @@ use std::process::Command;
 use crate::archive::{
     close_absolute_links_at, collect_dirs, collect_files, unpack_archive, validate_tree_links,
 };
-use crate::build_types::{prune_logs, recipe_hash, BinaryJob, BuildOutcome, LocalFlags};
+use crate::build_types::{prune_logs, recipe_hash, BinaryJob, BuildOutcome};
 use crate::paths::Paths;
 use crate::recipe::{BuildManifest, Recipe};
 use crate::scrub::scrub_stage;
@@ -18,16 +18,33 @@ use super::store;
 use super::{build_user, dep_lib_dirs, unpack_user, Identified, Plan};
 
 fn source_handle(recipe: &Recipe, source_path: &Path) -> Result<(fs::File, String)> {
-    use std::io::{Seek, SeekFrom};
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom, Write};
     let mut input = std::fs::File::open(source_path)
         .with_context(|| format!("opening {}", source_path.display()))?;
     crate::util::ensure_free_space(&std::env::temp_dir())?;
-    // Hash and unpack one private copy of the source.
+    // Copy and hash the private source copy in one pass.
     let mut source = tempfile::tempfile().with_context(|| "creating a private source copy")?;
-    std::io::copy(&mut input, &mut source)
-        .with_context(|| format!("copying {}", source_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = input
+            .read(&mut buffer)
+            .with_context(|| format!("reading {}", source_path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        source
+            .write_all(&buffer[..read])
+            .with_context(|| format!("copying {}", source_path.display()))?;
+    }
+    let source_sha = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     source.seek(SeekFrom::Start(0))?;
-    let source_sha = util::sha256_file_handle(&mut source)?;
     if source_sha != recipe.source.sha256 {
         bail!(
             "source hash mismatch for {}\n  expected {}\n  actual   {}",
@@ -47,7 +64,6 @@ struct LogRequest<'a> {
     source_path: &'a Path,
     source_sha: &'a str,
     recipe_sha: &'a str,
-    local: Option<&'a LocalFlags>,
 }
 
 fn open_log(request: LogRequest<'_>) -> Result<(fs::File, PathBuf)> {
@@ -58,51 +74,41 @@ fn open_log(request: LogRequest<'_>) -> Result<(fs::File, PathBuf)> {
         source_path,
         source_sha,
         recipe_sha,
-        local,
     } = request;
     let stamp = crate::clock::compact();
-    let dry_run = crate::cli::install_flags().dry_run;
-    let log_path = if dry_run {
-        std::env::temp_dir().join(format!("portalis-dry-{}-{stamp}.log", std::process::id()))
-    } else {
-        paths.logs().join(format!(
-            "{}-{}-{}.log",
-            recipe.package.name, recipe.package.version, stamp
-        ))
-    };
+    let log_path = paths.logs().join(format!(
+        "{}-{}-{}.log",
+        recipe.package.name, recipe.package.version, stamp
+    ));
     let log_dir = log_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("log path has no parent: {}", log_path.display()))?;
-    if !dry_run {
-        if let Ok(meta) = fs::symlink_metadata(paths.logs()) {
-            if !meta.file_type().is_dir() {
-                bail!(
-                    "build log directory is not a directory: {}",
-                    paths.logs().display()
-                );
-            }
-        }
-        fs::create_dir_all(log_dir)?;
-        if !fs::symlink_metadata(log_dir)
-            .with_context(|| format!("reading {}", log_dir.display()))?
-            .file_type()
-            .is_dir()
-        {
+    if let Ok(meta) = fs::symlink_metadata(paths.logs()) {
+        if !meta.file_type().is_dir() {
             bail!(
                 "build log directory is not a directory: {}",
-                log_dir.display()
+                paths.logs().display()
             );
         }
     }
-    let mut log = crate::util::open_private(&log_path)?;
-    if !dry_run {
-        prune_logs(
-            paths,
-            &recipe.package.name,
-            &recipe.package.version,
-            util::BUILD_LOGS_PER_PACKAGE,
+    fs::create_dir_all(log_dir)?;
+    if !fs::symlink_metadata(log_dir)
+        .with_context(|| format!("reading {}", log_dir.display()))?
+        .file_type()
+        .is_dir()
+    {
+        bail!(
+            "build log directory is not a directory: {}",
+            log_dir.display()
         );
     }
+    let mut log = crate::util::open_private(&log_path)?;
+    prune_logs(
+        paths,
+        &recipe.package.name,
+        &recipe.package.version,
+        util::BUILD_LOGS_PER_PACKAGE,
+    );
     writeln!(
         log,
         "portalis build {} {}\nrecipe {} ({})\nsource {} ({})",
@@ -112,15 +118,6 @@ fn open_log(request: LogRequest<'_>) -> Result<(fs::File, PathBuf)> {
         recipe_sha,
         source_path.display(),
         source_sha
-    )?;
-    writeln!(
-        log,
-        "flags {}",
-        if local.is_some() {
-            "local (appconfig)"
-        } else {
-            "recipe"
-        }
     )?;
     for tool in ["tar", "patch", "ldconfig"] {
         let version = crate::util::trusted_program(tool)
@@ -141,7 +138,7 @@ fn open_log(request: LogRequest<'_>) -> Result<(fs::File, PathBuf)> {
 
 fn planned_rpath(recipe: &Recipe, planned_store: &Path, dep_stores: &[PathBuf]) -> Vec<String> {
     let mut entries: Vec<String> = Vec::new();
-    if recipe.build.isolation.as_deref() == Some("rpath") || !dep_stores.is_empty() {
+    if !dep_stores.is_empty() {
         let prefix = recipe.install.prefix.trim_matches('/');
         let libdir = if prefix.is_empty() {
             "lib".to_string()
@@ -166,16 +163,10 @@ pub(crate) fn identify(
     source_path: &Path,
     archive_sha256: &str,
     dep_stores: &[PathBuf],
-    local: Option<&LocalFlags>,
     db: &crate::db::Db,
 ) -> Result<Identified> {
     let (source, source_sha) = source_handle(recipe, source_path)?;
-    let recipe_sha = recipe_hash(
-        recipe,
-        local,
-        dep_stores,
-        crate::scrub::scrub_paths_enabled(paths),
-    )?;
+    let recipe_sha = recipe_hash(recipe, dep_stores, crate::scrub::scrub_paths_enabled(paths))?;
     let (mut log, log_path) = open_log(LogRequest {
         recipe,
         recipe_path,
@@ -183,7 +174,6 @@ pub(crate) fn identify(
         source_path,
         source_sha: &source_sha,
         recipe_sha: &recipe_sha,
-        local,
     })?;
     let planned_store =
         paths.package_store_path(&recipe.package.name, &recipe.package.version, &recipe_sha);
@@ -191,7 +181,6 @@ pub(crate) fn identify(
     let recorded = store::inspect_store(&planned_store, &recipe_sha, &mut log, db)?;
     let reuse = planned_store.exists()
         && recorded.is_some()
-        && recipe.build.patches.iter().all(|patch| !patch.optional)
         && std::fs::read_dir(&planned_store)
             .map(|mut it| it.next().is_some())
             .unwrap_or(false);
@@ -199,16 +188,9 @@ pub(crate) fn identify(
         let files = collect_files(&planned_store)?;
         let dirs = collect_dirs(&planned_store)?;
         if !files.is_empty() || !dirs.is_empty() {
-            let cflags = local
-                .and_then(|flags| flags.cflags.clone())
-                .or_else(|| recipe.build.cflags.clone());
-            let rustflags = local
-                .and_then(|flags| flags.rustflags.clone())
-                .or_else(|| recipe.build.rustflags.clone());
             let manifest = BuildManifest::from_recipe(recipe, &recipe_sha, &source_sha, files)
                 .with_dirs(dirs)
                 .with_rpath(rpath_entries.clone())
-                .with_flags(cflags.as_deref(), rustflags.as_deref())
                 .with_archive_sha256(archive_sha256);
             writeln!(
                 log,
@@ -298,22 +280,8 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
         work,
         scrub_paths,
         scrub_map,
-        local,
-        allow_path_leak,
         log,
     } = job;
-    if local.is_some() {
-        bail!(
-            "{} is a binary package; --local compiler flags do not apply",
-            recipe.package.name
-        );
-    }
-    if !recipe.build.patches.is_empty() {
-        bail!(
-            "{} is a binary package; patches can only be applied to source builds",
-            recipe.package.name
-        );
-    }
     let stage = work.join("stage");
     fs::create_dir_all(&stage)?;
     let source_size = fs::metadata(source_path)?.len();
@@ -357,7 +325,7 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
     }
     if scrub_paths {
         let report = scrub_stage(&stage, scrub_map)?;
-        crate::scrub::check_leaks(&report, allow_path_leak)?;
+        crate::scrub::check_leaks(&report)?;
     }
     if collect_files(&stage)?.is_empty() && collect_dirs(&stage)?.is_empty() {
         bail!("binary package contains no files or directories");
@@ -397,9 +365,6 @@ pub(crate) struct SealInputs<'a> {
     pub(crate) archive_sha256: &'a str,
     pub(crate) recipe_sha: &'a str,
     pub(crate) rpath: &'a [String],
-    pub(crate) patches: &'a [String],
-    pub(crate) cflags: &'a Option<String>,
-    pub(crate) rustflags: &'a Option<String>,
     pub(crate) log_path: &'a Path,
     pub(crate) paths: &'a Paths,
 }
@@ -433,8 +398,6 @@ pub(crate) fn seal(inputs: SealInputs<'_>, log: &mut fs::File) -> Result<BuildOu
         BuildManifest::from_recipe(inputs.recipe, inputs.recipe_sha, inputs.source_sha, files)
             .with_dirs(collect_dirs(inputs.store_path)?)
             .with_rpath(inputs.rpath.to_vec())
-            .with_patches(inputs.patches.to_vec())
-            .with_flags(inputs.cflags.as_deref(), inputs.rustflags.as_deref())
             .with_archive_sha256(inputs.archive_sha256);
 
     writeln!(

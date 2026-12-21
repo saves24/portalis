@@ -1,7 +1,7 @@
 //! Walking a link target one component at a time. Absolute targets restart at
 //! `/`; relative targets stay under the target root.
 
-use super::targets::{is_protected_link_target, is_protected_path};
+use super::targets::is_forbidden_package_path;
 use super::trust::{
     check_component_trust, check_store_boundary, trusted_directory, ComponentTrust,
 };
@@ -368,31 +368,15 @@ pub(super) fn finish_target_validation(
         .trim_end_matches('/')
         .to_string();
     let text = text.as_str();
+    let _ = package;
     let inside_own_store = store
         .map(|path| resolved.starts_with(path))
         .unwrap_or(false);
-    if !inside_own_store
-        && crate::policy::allow_protected_for_prebuilt_active()
-        && crate::policy::prebuilt_forbidden_path(text, package)
-    {
+    if !inside_own_store && is_forbidden_package_path(text) {
         bail!(
-            "link target is reserved for the host or manager: {}",
+            "link target points at a host-sensitive path: {}",
             resolved.display()
         );
-    }
-    if !crate::policy::allow_protected_links() {
-        if !inside_own_store && is_protected_path(text) {
-            bail!(
-                "link target points at a protected host path: {}",
-                resolved.display()
-            );
-        }
-        if is_protected_link_target(text, store, target_root) {
-            bail!(
-                "link target points at a protected host path: {}",
-                resolved.display()
-            );
-        }
     }
     check_store_boundary(&resolved, store, store_root, require_own_store)?;
     Ok(())

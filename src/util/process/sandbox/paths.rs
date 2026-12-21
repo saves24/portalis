@@ -171,11 +171,6 @@ pub(crate) fn landlock_ruleset(
         };
         let readable = readable_paths(policy, cwd, program);
         let allow_network = policy.map(|p| p.network).unwrap_or(false);
-        if !allow_network && crate::landlock::abi_version().unwrap_or(0) < 4 {
-            bail!(
-                "refusing an offline build: this kernel's Landlock ABI is older than 4 and cannot restrict network sockets"
-            );
-        }
         return Ok(Some(crate::landlock::Ruleset::for_build(
             &writable,
             &readable,

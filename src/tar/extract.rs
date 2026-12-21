@@ -9,6 +9,8 @@ use std::path::Path;
 use super::parse::{max_unpacked_bytes, MAX_MEMBERS, MAX_PATH_COMPONENTS};
 use super::{Cursor, Kind, Member};
 
+type DirectoryState = (Vec<String>, u32, i64, Option<u32>, Option<u32>);
+
 /// Unpacks every member below `root`. Paths are created only through directory
 /// handles opened without following symlinks. A member that is not a file,
 /// directory or link is refused.
@@ -26,7 +28,7 @@ fn extract_with_times<R: Read>(reader: &mut R, root: &Path, preserve_times: bool
     let mut created = 0usize;
     let mut unpacked: u64 = 0;
     let mut path_components: usize = 0;
-    let mut directories: Vec<(Vec<String>, u32, i64)> = Vec::new();
+    let mut directories: Vec<DirectoryState> = Vec::new();
 
     while let Some(member) = cursor.next()? {
         if created >= MAX_MEMBERS {
@@ -67,7 +69,7 @@ fn extract_with_times<R: Read>(reader: &mut R, root: &Path, preserve_times: bool
                 &member,
                 preserve_times,
             )?,
-            Kind::Symlink => create_symlink(dir.as_raw_fd(), &name_c, &member)?,
+            Kind::Symlink => create_symlink(dir.as_raw_fd(), &name_c, &member, preserve_times)?,
             Kind::HardLink => create_hardlink(root_fd, dir.as_raw_fd(), &name_c, &member)?,
             Kind::Unsupported(kind) => bail!(
                 "archive member {:?} has an unsupported type ({kind})",
@@ -83,9 +85,17 @@ fn extract_with_times<R: Read>(reader: &mut R, root: &Path, preserve_times: bool
 
     // Directory modes and times are applied after their members are written,
     // deepest first.
-    directories.sort_by_key(|(parts, _, _)| std::cmp::Reverse(parts.len()));
-    for (parts, mode, mtime) in directories {
+    directories.sort_by_key(|(parts, _, _, _, _)| std::cmp::Reverse(parts.len()));
+    for (parts, mode, mtime, uid, gid) in directories {
         let fd = ensure_dirs(root_fd, &parts)?;
+        if unsafe { libc::geteuid() } == 0 {
+            if let (Some(uid), Some(gid)) = (uid, gid) {
+                // Safety: fd is a directory handle for this member.
+                if unsafe { libc::fchown(fd.as_raw_fd(), uid, gid) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+        }
         // an archive that carries no mode for its directory still gets one that
         // can be entered
         let mode = if mode & 0o777 == 0 { 0o755 } else { mode };
@@ -108,7 +118,7 @@ fn create_directory(
     name: &std::ffi::CString,
     parts: &[String],
     member: &Member,
-    directories: &mut Vec<(Vec<String>, u32, i64)>,
+    directories: &mut Vec<DirectoryState>,
 ) -> Result<()> {
     // created writable, then narrowed once the members below it are in place:
     // a 0555 directory could not receive its own contents
@@ -133,7 +143,13 @@ fn create_directory(
         // Safety: fd came from openat above and is not used again.
         unsafe { libc::close(fd) };
     }
-    directories.push((parts.to_vec(), member.mode & 0o1777, member.mtime));
+    directories.push((
+        parts.to_vec(),
+        member.mode & 0o1777,
+        member.mtime,
+        member.uid,
+        member.gid,
+    ));
     Ok(())
 }
 
@@ -149,6 +165,14 @@ fn create_file<R: std::io::Read>(
     // Safety: fd came from openat just above and is owned here.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     cursor.copy_data(member.size, &mut file)?;
+    if unsafe { libc::geteuid() } == 0 {
+        if let (Some(uid), Some(gid)) = (member.uid, member.gid) {
+            // Safety: fd is the file handle just written.
+            if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+    }
     // the archive's mode applies, minus the bits that change identity
     // Safety: fchmod only reads the descriptor and the mode.
     if unsafe { libc::fchmod(file.as_raw_fd(), member.mode & 0o777) } != 0 {
@@ -164,6 +188,7 @@ fn create_symlink(
     dir_fd: std::os::fd::RawFd,
     name: &std::ffi::CString,
     member: &Member,
+    preserve_times: bool,
 ) -> Result<()> {
     let target = member.link_target.clone().unwrap_or_default();
     ensure_link_stays_inside(&member.path, &target)?;
@@ -182,6 +207,34 @@ fn create_symlink(
         // Safety: the same strings and directory descriptor as the first call.
         let retry = unsafe { libc::symlinkat(target_c.as_ptr(), dir_fd, name.as_ptr()) };
         if retry != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        if let (Some(uid), Some(gid)) = (member.uid, member.gid) {
+            // Safety: symlinkat created this exact entry under dir_fd.
+            if unsafe { libc::fchownat(dir_fd, name.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) }
+                != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+    }
+    if preserve_times && member.mtime >= 0 {
+        let stamp = libc::timespec {
+            tv_sec: member.mtime,
+            tv_nsec: 0,
+        };
+        // Safety: symlinkat created this entry and the nofollow flag keeps it a link.
+        if unsafe {
+            libc::utimensat(
+                dir_fd,
+                name.as_ptr(),
+                [stamp, stamp].as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
             return Err(std::io::Error::last_os_error().into());
         }
     }
@@ -387,3 +440,6 @@ pub(crate) fn ensure_dirs(
     }
     Ok(current)
 }
+
+#[cfg(test)]
+mod capability_tests;

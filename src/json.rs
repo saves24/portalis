@@ -1,6 +1,6 @@
 //! Machine-readable progress for the callers that embed this binary.
 //!
-//! With `PORTALIS_JSON` set, every stage of a long command is one JSON object per
+//! Every stage of a long command can be emitted as JSON objects.
 //! line on stdout, and the human lines go to stderr.
 
 use serde_json::{json, Value};

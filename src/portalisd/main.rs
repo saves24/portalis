@@ -4,18 +4,17 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::{Duration, Instant};
 
 use portalis::paths::Paths;
 use portalis::portalisd::client::socket_path;
-use portalis::portalisd::init::{
-    initialize_locked, recover_missing_root, verify_required_layout,
-};
+use portalis::portalisd::init::{initialize_locked, recover_missing_root, verify_required_layout};
 use portalis::portalisd::lock::ReadLock;
-use portalis::portalisd::{pending, recovery, state, switches};
 use portalis::portalisd::protocol::{
     decode_header, decode_request, encode_response, Request, Response, RuntimeStatus, Status,
     VerifyReport, HEADER_LEN,
 };
+use portalis::portalisd::{pending, recovery, state, switches};
 
 fn main() {
     if let Err(error) = run() {
@@ -25,6 +24,9 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("portalisd must be run as root");
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
         bail!("portalisd is an internal daemon and takes no arguments");
@@ -36,6 +38,9 @@ fn run() -> Result<()> {
     paths.validate()?;
     let outcome = initialize_locked(&paths)?;
     println!("portalisd: {}", outcome.as_str());
+    if outcome.as_str() == "attention-required" {
+        bail!("Portalis data root needs manual attention; refusing to serve or modify it");
+    }
     if outcome.as_str() == "already-initialized" {
         verify_required_layout(&paths)?;
     }
@@ -82,12 +87,14 @@ fn serve(paths: &Paths) -> Result<()> {
     let parent = socket
         .parent()
         .context("portalisd socket has no parent directory")?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("creating {}", parent.display()))?;
-    let parent_meta = fs::symlink_metadata(parent)
-        .with_context(|| format!("reading {}", parent.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let parent_meta =
+        fs::symlink_metadata(parent).with_context(|| format!("reading {}", parent.display()))?;
     if !parent_meta.is_dir() || parent_meta.file_type().is_symlink() {
-        bail!("portalisd socket parent is not a directory: {}", parent.display());
+        bail!(
+            "portalisd socket parent is not a directory: {}",
+            parent.display()
+        );
     }
     if parent_meta.uid() != 0 {
         bail!(
@@ -104,10 +111,7 @@ fn serve(paths: &Paths) -> Result<()> {
             fs::remove_file(&socket)
                 .with_context(|| format!("removing stale {}", socket.display()))?;
         }
-        Ok(_) => bail!(
-            "refusing to replace non-socket path {}",
-            socket.display()
-        ),
+        Ok(_) => bail!("refusing to replace non-socket path {}", socket.display()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(error).with_context(|| format!("checking {}", socket.display()));
@@ -131,12 +135,19 @@ fn serve(paths: &Paths) -> Result<()> {
             Ok(None) => {}
             Err(error) => eprintln!("portalisd: maintenance failed: {error:#}"),
         }
-        match recovery::recover(&maintenance_paths) {
+        let recovered = match recovery::recover(&maintenance_paths) {
             Ok(restored) if restored > 0 => {
                 println!("portalisd: recovered {restored} interrupted path(s)");
+                true
             }
-            Ok(_) => {}
-            Err(error) => eprintln!("portalisd: journal recovery failed: {error:#}"),
+            Ok(_) => true,
+            Err(error) => {
+                eprintln!("portalisd: journal recovery failed: {error:#}");
+                false
+            }
+        };
+        if !recovered {
+            continue;
         }
         match switches::apply_pending(&maintenance_paths) {
             Ok(remaining) if remaining > 0 => {
@@ -151,8 +162,8 @@ fn serve(paths: &Paths) -> Result<()> {
         }
     });
 
-    let listener = UnixListener::bind(&socket)
-        .with_context(|| format!("binding {}", socket.display()))?;
+    let listener =
+        UnixListener::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
         .with_context(|| format!("setting permissions on {}", socket.display()))?;
     println!("portalisd: listening on {}", socket.display());
@@ -170,6 +181,40 @@ fn serve(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+fn read_exact_deadline(
+    stream: &mut UnixStream,
+    buffer: &mut [u8],
+    deadline: Instant,
+) -> Result<()> {
+    let mut offset = 0usize;
+    while offset < buffer.len() {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .context("portalisd request timed out")?;
+        stream
+            .set_read_timeout(Some(remaining))
+            .context("setting request read timeout")?;
+        match stream.read(&mut buffer[offset..]) {
+            Ok(0) => {
+                bail!("portalisd client closed the connection before the request was complete")
+            }
+            Ok(read) => offset += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                bail!("portalisd request timed out")
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 fn handle(mut stream: UnixStream, paths: &Paths) -> Result<()> {
     let uid = peer_uid(&stream)?;
     if uid != 0 {
@@ -181,17 +226,15 @@ fn handle(mut stream: UnixStream, paths: &Paths) -> Result<()> {
     }
 
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .context("setting request read timeout")?;
-    stream
-        .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_write_timeout(Some(Duration::from_secs(5)))
         .context("setting response write timeout")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
 
     let mut header = [0u8; HEADER_LEN];
-    stream.read_exact(&mut header).context("reading request header")?;
+    read_exact_deadline(&mut stream, &mut header, deadline).context("reading request header")?;
     let (_, kind, length) = decode_header(&header).map_err(anyhow::Error::msg)?;
     let mut payload = vec![0u8; length];
-    stream.read_exact(&mut payload).context("reading request payload")?;
+    read_exact_deadline(&mut stream, &mut payload, deadline).context("reading request payload")?;
     let request = match decode_request(kind, &payload) {
         Ok(request) => request,
         Err(message) => {
@@ -212,7 +255,7 @@ fn handle(mut stream: UnixStream, paths: &Paths) -> Result<()> {
                 (
                     Some(RuntimeStatus {
                         backend: "busy".into(),
-                        path: paths.pwrap().to_string_lossy().to_string(),
+                        path: paths.pstratum().to_string_lossy().to_string(),
                         version: None,
                         ok: false,
                         problem: Some("write transaction is in progress".into()),

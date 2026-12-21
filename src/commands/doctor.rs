@@ -1,4 +1,4 @@
-//! Read-only diagnosis of the database, store, live tree and sandbox.
+//! Read-only diagnosis of the database, layout, stores and sandbox.
 
 use crate::db::{self, Db};
 use crate::paths::Paths;
@@ -47,8 +47,10 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
     let mut report = Report::default();
     say!("Portalis Doctor\n");
 
+    let mut portalisd_running = false;
     match crate::portalisd::client::status(paths, std::time::Duration::from_millis(200)) {
         Ok(status) => {
+            portalisd_running = true;
             say!(
                 "portalisd: running {} (pid {})\n",
                 status.version,
@@ -65,15 +67,52 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
         }
         Err(_) => say!("portalisd: not running\n"),
     }
-    if let Ok(report) = crate::portalisd::client::verify(paths, std::time::Duration::from_millis(200)) {
-        for problem in report.problems {
-            say!("portalisd: {problem}\n");
+    let mut portalisd_verified = false;
+    match crate::portalisd::client::verify(paths, std::time::Duration::from_secs(10)) {
+        Ok(verify_report) => {
+            portalisd_verified = true;
+            if verify_report.busy {
+                portalisd_verified = false;
+                report.warn(
+                    "portalisd",
+                    "write transaction in progress; portalisd verification skipped, running read-only local scan",
+                );
+            } else {
+                let mut seen = std::collections::BTreeSet::new();
+                for problem in verify_report.problems {
+                    if seen.insert(problem.clone()) {
+                        report.fail("portalisd", problem);
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            if portalisd_running {
+                report.warn(
+                    "portalisd",
+                    format!("verification request failed; running local scan: {error:#}"),
+                );
+            }
+        }
+    }
+    if !portalisd_verified {
+        match crate::store::verify::inspect(paths) {
+            Ok(problems) => {
+                let mut seen = std::collections::BTreeSet::new();
+                for problem in problems {
+                    if seen.insert(problem.clone()) {
+                        report.fail("integrity", problem);
+                    }
+                }
+            }
+            Err(error) => report.fail("integrity", format!("{error:#}")),
         }
     }
 
     check_layout(paths, &mut report);
-    check_config(paths, &mut report);
     check_runtime(&mut report);
+    check_stores(paths, &mut report);
+    check_application_groups(paths, &mut report);
     check_systemd(paths, &mut report);
     check_sandbox(paths, &mut report);
     check_disk(paths, &mut report);
@@ -94,11 +133,7 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
     };
 
     if let Some(db) = &db {
-        check_database(db, paths, &mut report);
-        check_stores(paths, db, &mut report);
-        check_links(paths, db, &mut report);
-    } else {
-        check_store_layout(paths, &mut report);
+        check_database(db, &mut report);
     }
 
     report.finish()
@@ -110,14 +145,12 @@ fn check_layout(paths: &Paths, report: &mut Report) {
         ("state", paths.state_dir()),
         ("database", paths.db_dir()),
         ("backup", paths.backup_root()),
-        ("containers", paths.containers_dir()),
+        ("stores", paths.stores_dir()),
         ("runtime", paths.runtime_dir()),
         ("host dependencies", paths.host_deps_dir()),
         ("journals", paths.journals_dir()),
         ("build logs", paths.logs()),
         ("store", paths.store()),
-        ("recipes", paths.recipes()),
-        ("trusted keys", paths.trusted_keys()),
     ];
     let mut missing = Vec::new();
     for (label, path) in directories {
@@ -146,48 +179,119 @@ fn check_layout(paths: &Paths, report: &mut Report) {
     }
 }
 
+fn check_systemd(paths: &Paths, report: &mut Report) {
+    let entries = match crate::store::layout::list_entries(paths) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries {
+        for diagnostic in crate::store::systemd::manifest_unit_diagnostics(paths, &entry) {
+            if !(diagnostic.blocking || diagnostic.warning) {
+                continue;
+            }
+            let message = diagnostic.render();
+            if seen.insert(message.clone()) {
+                report.warn("systemd", message);
+            }
+        }
+    }
+}
+
 fn check_runtime(report: &mut Report) {
     match crate::runtime::backend::status() {
         Ok(Some(selection)) => {
             let detail = format!(
-                "{} at {} ({})",
-                selection.name.as_str(),
+                "pstratum at {} ({})",
                 selection.path.display(),
                 selection.version_text()
             );
-            if selection.name == crate::runtime::backend::RuntimeName::Pwrap {
-                report.ok("runtime", detail);
-            } else {
-                let reason = selection
-                    .fallback_reason
-                    .as_deref()
-                    .unwrap_or("pwrap is unavailable");
-                report.warn("runtime", format!("{detail}; fallback: {reason}"));
-            }
+            report.ok("runtime", detail);
         }
-        Ok(None) => report.fail("runtime", "pwrap and bubblewrap are both missing"),
+        Ok(None) => report.fail("runtime", "pstratum is missing"),
         Err(error) => report.fail("runtime", format!("{error:#}")),
     }
 }
 
-fn check_config(paths: &Paths, report: &mut Report) {
-    let file = paths.config_file();
-    if !file.exists() {
-        report.ok("configuration", "defaults in effect");
-        return;
-    }
-    match crate::util::load_conf(&file) {
-        Ok(_) => report.ok("configuration", file.display()),
-        Err(error) => report.fail("configuration", format!("{error:#}")),
-    }
-}
-
-fn check_systemd(paths: &Paths, report: &mut Report) {
-    let unit = paths.shutdown_unit();
-    if unit.exists() {
-        report.ok("shutdown unit", unit.display());
-    } else {
-        report.warn("shutdown unit", format!("{} is missing", unit.display()));
+fn check_stores(paths: &Paths, report: &mut Report) {
+    match crate::store::layout::list_entries(paths) {
+        Ok(entries) => {
+            let archived = entries.iter().filter(|entry| entry.archived).count();
+            let mut pending = 0usize;
+            let mut failed = 0usize;
+            let mut unsupported = 0usize;
+            let mut labels = Vec::new();
+            for entry in entries.iter().filter(|entry| !entry.archived) {
+                match crate::store::host_status::status(paths, entry) {
+                    crate::store::host_status::HostStatus::Pending(items) => {
+                        pending += 1;
+                        labels.push(format!(
+                            "{} pending",
+                            crate::store::layout::selector(
+                                &entry.manifest.plan.metadata.name,
+                                &entry.id
+                            )
+                        ));
+                        let _ = items;
+                    }
+                    crate::store::host_status::HostStatus::Failed(items) => {
+                        failed += 1;
+                        labels.push(format!(
+                            "{} failed ({})",
+                            crate::store::layout::selector(
+                                &entry.manifest.plan.metadata.name,
+                                &entry.id
+                            ),
+                            items.join(", ")
+                        ));
+                    }
+                    crate::store::host_status::HostStatus::Unsupported(items) => {
+                        unsupported += 1;
+                        labels.push(format!(
+                            "{} unsupported ({})",
+                            crate::store::layout::selector(
+                                &entry.manifest.plan.metadata.name,
+                                &entry.id
+                            ),
+                            items.join(", ")
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            let problems = pending + failed + unsupported;
+            let mut detail = format!(
+                "{} store(s), {} archived, {} pending, {} failed, {} unsupported host integration",
+                entries.len(),
+                archived,
+                pending,
+                failed,
+                unsupported
+            );
+            if !labels.is_empty() {
+                detail.push_str(": ");
+                detail.push_str(
+                    &labels
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                if labels.len() > 3 {
+                    detail.push_str(&format!(", +{}", labels.len() - 3));
+                }
+            }
+            if problems > 0 {
+                report.warn("stores", detail);
+            } else {
+                report.ok("stores", detail);
+            }
+            for problem in crate::store::layout::store_manifest_problems(paths) {
+                report.fail("stores", problem);
+            }
+        }
+        Err(error) => report.fail("stores", format!("{error:#}")),
     }
 }
 
@@ -225,7 +329,50 @@ fn check_disk(paths: &Paths, report: &mut Report) {
     }
 }
 
-fn check_database(db: &Db, paths: &Paths, report: &mut Report) {
+fn check_application_groups(paths: &Paths, report: &mut Report) {
+    for problem in crate::group::integrity_problems(paths) {
+        report.fail("application group", problem);
+    }
+    let groups = match crate::group::inspect(paths) {
+        Ok(groups) => groups,
+        Err(error) => {
+            report.fail("application groups", format!("{error:#}"));
+            return;
+        }
+    };
+    if groups.is_empty() {
+        report.ok("application groups", "none");
+        return;
+    }
+    for group in groups {
+        let label = format!("group {}", group.group);
+        if !group.unit_problems.is_empty() {
+            report.fail(
+                &label,
+                format!(
+                    "{} unit/integrity: {}",
+                    group.summary(),
+                    group.unit_problems.join("; ")
+                ),
+            );
+        } else if !group.conflicts.is_empty() {
+            report.fail(
+                &label,
+                format!(
+                    "{} conflicts: {}",
+                    group.summary(),
+                    group.conflicts.join("; ")
+                ),
+            );
+        } else if group.startup_allowed {
+            report.ok(&label, group.summary());
+        } else {
+            report.warn(&label, group.summary());
+        }
+    }
+}
+
+fn check_database(db: &Db, report: &mut Report) {
     match db
         .conn
         .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
@@ -233,197 +380,6 @@ fn check_database(db: &Db, paths: &Paths, report: &mut Report) {
         Ok(result) if result == "ok" => report.ok("database integrity", "ok"),
         Ok(result) => report.fail("database integrity", result),
         Err(error) => report.fail("database integrity", format!("{error}")),
-    }
-    match db.packages() {
-        Ok(packages) => {
-            report.ok("packages", packages.len());
-        }
-        Err(error) => report.fail("packages", format!("{error:#}")),
-    }
-    match db.pending_packages() {
-        Ok(pending) if pending.is_empty() => report.ok("staged packages", "none"),
-        Ok(pending) => report.warn("staged packages", pending.len()),
-        Err(error) => report.fail("staged packages", format!("{error:#}")),
-    }
-    match db.generations() {
-        Ok(generations) => report.ok("generations", generations.len()),
-        Err(error) => report.fail("generations", format!("{error:#}")),
-    }
-    match db.duplicate_paths() {
-        Ok(paths) if paths.is_empty() => report.ok("duplicate paths", "none"),
-        Ok(paths) => report.fail("duplicate paths", paths.len()),
-        Err(error) => report.fail("duplicate paths", format!("{error:#}")),
-    }
-    match db.owners_without_package() {
-        Ok(paths) if paths.is_empty() => report.ok("orphan owners", "none"),
-        Ok(paths) => report.warn("orphan owners", paths.len()),
-        Err(error) => report.fail("orphan owners", format!("{error:#}")),
-    }
-    match db.staged_without_pending() {
-        Ok(paths) if paths.is_empty() => report.ok("staged records", "none"),
-        Ok(paths) => report.warn("staged records", paths.len()),
-        Err(error) => report.fail("staged records", format!("{error:#}")),
-    }
-    check_recovery(paths, report);
-}
-
-fn check_recovery(paths: &Paths, report: &mut Report) {
-    let mut journals = 0usize;
-    let mut markers = 0usize;
-    let mut count = |dir: &Path, journal_prefixes: &[&str], marker: bool| {
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(_) => return,
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if marker {
-                if name == "operation" || name == "activating" {
-                    markers += 1;
-                }
-            } else if journal_prefixes
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-                && (name.ends_with(".jsonl") || name.ends_with(".json"))
-            {
-                journals += 1;
-            }
-        }
-    };
-    count(&paths.state_dir(), &[], true);
-    count(
-        &paths.journals_dir(),
-        &[
-            crate::paths::ACTIVATION_JOURNAL_PREFIX,
-            crate::paths::OPERATION_JOURNAL_PREFIX,
-            crate::paths::ROLLBACK_JOURNAL_PREFIX,
-        ],
-        false,
-    );
-    if journals == 0 && markers == 0 {
-        report.ok("recovery records", "none");
-    } else {
-        report.warn(
-            "recovery records",
-            format!("{journals} journal(s), {markers} marker(s); next write repairs"),
-        );
-    }
-}
-
-fn check_stores(paths: &Paths, db: &Db, report: &mut Report) {
-    let store = paths.store();
-    let entries = match fs::read_dir(&store) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            report.warn("store", format!("{} is missing", store.display()));
-            return;
-        }
-        Err(error) => {
-            report.fail("store", format!("{error}"));
-            return;
-        }
-    };
-    let mut dirs = 0usize;
-    let mut unmarked = 0usize;
-    for entry in entries.flatten() {
-        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        dirs += 1;
-        if !entry.path().join(crate::archive::STORE_MARKER).is_file() {
-            unmarked += 1;
-        }
-    }
-    if unmarked == 0 {
-        report.ok("store", format!("{dirs} store(s), all marked"));
-    } else {
-        report.warn(
-            "store",
-            format!("{dirs} store(s), {unmarked} without marker"),
-        );
-    }
-    let mut missing = 0usize;
-    if let Ok(packages) = db.packages() {
-        for package in packages {
-            if !Path::new(&package.store_path).is_dir() {
-                missing += 1;
-            }
-        }
-    }
-    if missing > 0 {
-        report.fail("store records", format!("{missing} missing store(s)"));
-    }
-    match crate::install::referenced_stores(paths, db) {
-        Ok((used, unreadable)) => {
-            if unreadable > 0 {
-                report.warn(
-                    "store references",
-                    format!("{unreadable} unreadable reference source(s)"),
-                );
-            } else {
-                let unreferenced = dirs.saturating_sub(used.len());
-                if unreferenced > 0 {
-                    report.warn(
-                        "store references",
-                        format!("{unreferenced} unreferenced store(s)"),
-                    );
-                } else {
-                    report.ok("store references", "clean");
-                }
-            }
-        }
-        Err(error) => report.fail("store references", format!("{error:#}")),
-    }
-}
-
-fn check_links(paths: &Paths, db: &Db, report: &mut Report) {
-    let files = match db.all_files() {
-        Ok(files) => files,
-        Err(error) => {
-            report.fail("live links", format!("{error:#}"));
-            return;
-        }
-    };
-    let store_only: std::collections::HashSet<String> = match db.packages() {
-        Ok(packages) => packages
-            .into_iter()
-            .filter(|pkg| crate::stage::store::store_only(std::path::Path::new(&pkg.store_path)))
-            .map(|pkg| pkg.name)
-            .collect(),
-        Err(error) => {
-            report.fail("live links", format!("{error:#}"));
-            return;
-        }
-    };
-    let mut broken = 0usize;
-    let mut wrong = 0usize;
-    for (pkg, path, target) in files {
-        if store_only.contains(&pkg) {
-            continue;
-        }
-        let live = crate::links::live_path(&paths.target_root(), &path);
-        match fs::read_link(&live) {
-            Ok(actual) if actual.to_string_lossy() == target && fs::metadata(&live).is_ok() => {}
-            Ok(actual) if actual.to_string_lossy() == target => broken += 1,
-            Ok(_) => wrong += 1,
-            Err(_) => broken += 1,
-        }
-    }
-    if broken == 0 && wrong == 0 {
-        report.ok("live links", "clean");
-    } else {
-        report.fail(
-            "live links",
-            format!("{broken} missing, {wrong} mismatched"),
-        );
-    }
-}
-
-fn check_store_layout(paths: &Paths, report: &mut Report) {
-    if paths.store().is_dir() {
-        report.ok("store", paths.store().display());
-    } else {
-        report.warn("store", format!("{} is missing", paths.store().display()));
     }
 }
 

@@ -41,28 +41,17 @@ fn origin_text(
     ))
 }
 
-fn refuse_privileged(
-    file_name: &str,
-    setuid: &[String],
-    setgid: &[String],
-    keep_privileged: bool,
-) -> Result<()> {
+fn record_privileged(file_name: &str, setuid: &[String], setgid: &[String]) {
     if setuid.is_empty() && setgid.is_empty() {
-        return Ok(());
-    }
-    if !keep_privileged {
-        anyhow::bail!(
-            "{file_name} carries privileged files; run `moirse config set` and install from the written declaration, or set PORTALIS_KEEP_PRIVILEGED=1"
-        );
+        return;
     }
     let mut listed: Vec<String> = setuid.iter().chain(setgid.iter()).cloned().collect();
     listed.sort();
     listed.dedup();
     eprintln!(
-        "note: {file_name} carries privileged files ({}); recording them in the recipe",
+        "note: {file_name} carries privileged files ({}); recording them in the build configuration",
         listed.join(", ")
     );
-    Ok(())
 }
 
 /// Builds the recipe a prebuilt package needs: no build steps, rooted at `/`.
@@ -101,35 +90,6 @@ fn derived_recipe(
     Ok(recipe)
 }
 
-pub(crate) fn prebuilt_recipe_text(
-    derived: &Derived,
-    file_name: &str,
-    archive_sha256: &str,
-) -> String {
-    let package = &derived.recipe.package;
-    let install = &derived.recipe.install;
-    let mut text = format!(
-        "# Generated automatically by moirse install from {file_name} (prebuilt package).\n\
-         # source.sha256 is the archive pin; the payload digest is verified separately.\n\
-         package.name = {name}\n\
-         package.version = {version}\n\
-         source.kind = binary\n\
-         source.file = {file_name}\n\
-         source.sha256 = {archive_sha256}\n\
-         build.system = custom\n\
-         install.prefix = /\n",
-        name = package.name,
-        version = package.version,
-    );
-    if !install.setuid.is_empty() {
-        text.push_str(&format!("install.setuid = {}\n", install.setuid.join(", ")));
-    }
-    if !install.setgid.is_empty() {
-        text.push_str(&format!("install.setgid = {}\n", install.setgid.join(", ")));
-    }
-    text
-}
-
 /// The recipe a bare ELF executable needs. Its path inside the stage is the
 /// file name, the same layout a prebuilt archive keeps for a payload file.
 pub(crate) fn raw_elf_recipe_text(
@@ -152,7 +112,7 @@ pub(crate) fn raw_elf_recipe_text(
     ))
 }
 
-pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Derived> {
+pub(crate) fn for_archive(archive: &Path) -> Result<Derived> {
     let file_name = archive
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("{} has no file name", archive.display()))?
@@ -211,7 +171,7 @@ pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Deriv
     if scan.release_bundle {
         return Err(anyhow::anyhow!(
             "this looks like the Portalis release bundle, not a package archive;\n  \
-             run install.sh to install Portalis, or add a .port recipe and a package layout"
+             run install.sh to install Portalis"
         ));
     }
     let (name, version) = match parsed {
@@ -227,13 +187,12 @@ pub(crate) fn for_archive(archive: &Path, keep_privileged: bool) -> Result<Deriv
         None => {
             return Err(anyhow::anyhow!(
                 "cannot read a package name and version from {file_name};\n  \
-                 check whether a matching .port recipe exists and its source.file matches this file name,\n  \
-                 or rename it to <name>-<version>-<arch>.tar.zst or <name>_<version>_<arch>.deb \
+                 rename it to <name>-<version>-<arch>.tar.zst or <name>_<version>_<arch>.deb \
                  (for example thing-1.2.0-x86_64.tar.zst)"
             ));
         }
     };
-    refuse_privileged(&file_name, &scan.setuid, &scan.setgid, keep_privileged)?;
+    record_privileged(&file_name, &scan.setuid, &scan.setgid);
     let sha = crate::util::sha256_file(&payload)
         .with_context(|| format!("hashing {}", payload.display()))?;
     let origin = origin_text(archive, &file_name, &payload, &sha, temporary)?;
@@ -370,7 +329,7 @@ fn privileged_modes(payload: &Path, creds: Option<(u32, u32)>) -> Result<Archive
     let mut setuid = Vec::new();
     let mut setgid = Vec::new();
     let mut source_like: Option<String> = None;
-    let mut release_bundle = [false; 4];
+    let mut release_bundle = [false; 3];
     let members = crate::archive::member_modes(&mut file, creds)?;
     let prebuilt_like = looks_like_prebuilt(&members);
     for member in members {
@@ -383,7 +342,6 @@ fn privileged_modes(payload: &Path, creds: Option<(u32, u32)>) -> Result<Archive
             "portalis" => release_bundle[0] = true,
             "install.sh" => release_bundle[1] = true,
             "LICENSE" => release_bundle[2] = true,
-            "release.pub" => release_bundle[3] = true,
             _ => {}
         }
         if let Some(marker) = source_marker(&relative) {
@@ -415,9 +373,9 @@ fn privileged_modes(payload: &Path, creds: Option<(u32, u32)>) -> Result<Archive
         if member.mode & 0o2000 != 0 {
             // the group the archive names, not root: a setgid program runs with
             // the group it was built for (tty, shadow, crontab)
-            if relative.contains(':') {
+            if relative.contains(':') || relative.contains(',') || relative.contains('#') {
                 return Err(anyhow::anyhow!(
-                    "{relative} carries setgid but its name contains ':', which install.setgid cannot express"
+                    "{relative} carries setgid but its name contains a recipe separator"
                 ));
             }
             let group = match member.gname {
@@ -451,45 +409,4 @@ fn privileged_modes(payload: &Path, creds: Option<(u32, u32)>) -> Result<Archive
 }
 
 #[cfg(test)]
-mod tests {
-    use super::looks_like_prebuilt;
-    use crate::archive::MemberMode;
-
-    fn member(path: &str, mode: u32) -> MemberMode {
-        MemberMode {
-            path: path.to_string(),
-            mode,
-            gid: None,
-            gname: None,
-        }
-    }
-
-    #[test]
-    fn top_level_release_files_do_not_hide_a_prebuilt_layout() {
-        let members = [
-            member("usr/bin/tool", 0o100755),
-            member("install.sh", 0o100755),
-            member("tool.sha256", 0o100644),
-        ];
-        assert!(looks_like_prebuilt(&members));
-    }
-
-    #[test]
-    fn a_wrapper_ignores_its_top_level_release_files() {
-        let members = [
-            member("tool-1.0/usr/bin/tool", 0o100755),
-            member("tool-1.0/install.sh", 0o100755),
-            member("tool-1.0/tool.sha256", 0o100644),
-        ];
-        assert!(looks_like_prebuilt(&members));
-    }
-
-    #[test]
-    fn a_source_tree_is_not_mistaken_for_a_prebuilt_layout() {
-        let members = [
-            member("tool-1.0/src/main.c", 0o100644),
-            member("tool-1.0/README.md", 0o100644),
-        ];
-        assert!(!looks_like_prebuilt(&members));
-    }
-}
+mod tests;

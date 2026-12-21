@@ -752,3 +752,143 @@ fn a_link_that_claims_data_does_not_shift_the_stream() {
     assert_eq!(found[0].kind, Kind::Symlink);
     assert_eq!(found[1].path, "pkg-1.0/after");
 }
+
+fn fixture(name: &str) -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    std::fs::read(path).unwrap()
+}
+
+#[test]
+fn real_pax_tar_fixture_carries_uid_gid_and_names() {
+    let data = fixture("tar-uid-pax.tar");
+    let found = members(&mut data.as_slice()).unwrap();
+    let conf = found
+        .iter()
+        .find(|member| member.path.ends_with("portalis-tar-demo.conf"))
+        .unwrap();
+    assert_eq!(conf.uid, Some(1));
+    assert_eq!(conf.gid, Some(1));
+    assert_eq!(conf.uname.as_deref(), Some("daemon"));
+    assert_eq!(conf.gname.as_deref(), Some("daemon"));
+    assert_eq!(conf.mode & 0o777, 0o640);
+    let link = found
+        .iter()
+        .find(|member| member.path.ends_with("portalis-tar-demo.link"))
+        .unwrap();
+    assert!(matches!(link.kind, Kind::Symlink));
+    assert_eq!(link.link_target.as_deref(), Some("portalis-tar-demo.conf"));
+    let hard = found
+        .iter()
+        .find(|member| member.path.ends_with("shared.conf"))
+        .unwrap();
+    assert!(matches!(hard.kind, Kind::HardLink));
+    assert!(hard
+        .link_target
+        .as_deref()
+        .unwrap()
+        .ends_with("portalis-tar-demo.conf"));
+    let directory = found
+        .iter()
+        .find(|member| {
+            member.path.trim_end_matches('/') == "var/lib/portalis-tar-demo"
+                && matches!(member.kind, Kind::Directory)
+        })
+        .unwrap();
+    assert!(matches!(directory.kind, Kind::Directory));
+    assert_eq!(directory.uid, Some(1));
+    assert_eq!(directory.gid, Some(1));
+}
+
+#[test]
+fn real_gnu_tar_fixture_carries_numeric_non_root_ids() {
+    let data = fixture("tar-uid-gnu-numeric.tar");
+    let found = members(&mut data.as_slice()).unwrap();
+    for member in &found {
+        assert_eq!(member.uid, Some(23456));
+        assert_eq!(member.gid, Some(23456));
+        assert_eq!(member.uname, None);
+        assert_eq!(member.gname, None);
+    }
+}
+
+#[test]
+fn real_pax_extended_tar_fixture_overrides_numeric_ids() {
+    let data = fixture("tar-uid-pax-extended.tar");
+    let found = members(&mut data.as_slice()).unwrap();
+    assert!(!found.is_empty());
+    for member in &found {
+        assert_eq!(member.uid, Some(3_000_000));
+        assert_eq!(member.gid, Some(3_000_000));
+    }
+}
+
+#[test]
+fn a_pax_identity_override_is_read_and_invalid_values_fail() {
+    let body = format!(
+        "{}{}{}{}",
+        pax_record("uid", "4242"),
+        pax_record("gid", "4343"),
+        pax_record("uname", "alice"),
+        pax_record("gname", "staff")
+    );
+    let mut data = Vec::new();
+    data.extend_from_slice(&header("pax", body.len() as u64, 'x', ""));
+    data.extend_from_slice(body.as_bytes());
+    data.extend(std::iter::repeat_n(
+        0u8,
+        padding(body.len() as u64) as usize,
+    ));
+    data.extend_from_slice(&header("pkg/file", 0, '0', ""));
+    data.extend(std::iter::repeat_n(0u8, BLOCK));
+    data.extend(std::iter::repeat_n(0u8, BLOCK));
+    let found = members(&mut data.as_slice()).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].uid, Some(4242));
+    assert_eq!(found[0].gid, Some(4343));
+    assert_eq!(found[0].uname.as_deref(), Some("alice"));
+    assert_eq!(found[0].gname.as_deref(), Some("staff"));
+
+    let bad = pax_record("uid", "not-a-number");
+    let mut data = Vec::new();
+    data.extend_from_slice(&header("pax", bad.len() as u64, 'x', ""));
+    data.extend_from_slice(bad.as_bytes());
+    data.extend(std::iter::repeat_n(0u8, padding(bad.len() as u64) as usize));
+    data.extend_from_slice(&header("pkg/file", 0, '0', ""));
+    data.extend(std::iter::repeat_n(0u8, BLOCK));
+    data.extend(std::iter::repeat_n(0u8, BLOCK));
+    let error = members(&mut data.as_slice()).unwrap_err();
+    assert!(error.to_string().contains("pax uid"), "{error}");
+}
+
+#[test]
+fn real_pax_tar_fixture_extracts_links_modes_and_times() {
+    let data = fixture("tar-uid-pax.tar");
+    let work = tempfile::tempdir().unwrap();
+    super::extract(&mut data.as_slice(), work.path()).unwrap();
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let conf = work.path().join("etc/portalis-tar-demo.conf");
+    let shared = work.path().join("var/lib/portalis-tar-demo/shared.conf");
+    let link = work.path().join("etc/portalis-tar-demo.link");
+    let meta = std::fs::symlink_metadata(&conf).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+    assert_eq!(meta.mtime(), 1_700_000_000);
+    assert_eq!(
+        meta.ino(),
+        std::fs::symlink_metadata(&shared).unwrap().ino()
+    );
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::Path::new("portalis-tar-demo.conf")
+    );
+    let private = work.path().join("var/lib/portalis-tar-demo/private");
+    assert_eq!(
+        std::fs::symlink_metadata(&private)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}

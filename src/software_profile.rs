@@ -1,7 +1,7 @@
 //! Generic, payload-derived software capabilities.
 //!
 //! The profile is intentionally descriptive: installers decide what they can
-//! apply in host or container mode. It never branches on a package name.
+//! apply in host or store mode. It never branches on a package name.
 
 use anyhow::Result;
 use serde::Serialize;
@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::recipe::BuildManifest;
+use crate::store::command_paths::is_command_path;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -64,7 +65,7 @@ pub(crate) struct SoftwareProfile {
     pub requires_init: bool,
     pub suggested_kind: SuggestedKind,
     pub host_support: ModeSupport,
-    pub container_support: ModeSupport,
+    pub store_support: ModeSupport,
     pub notes: Vec<String>,
 }
 
@@ -140,7 +141,10 @@ impl SoftwareProfile {
             }
             if matches!(
                 path.as_str(),
-                "/sbin/init" | "/usr/sbin/init" | "/usr/lib/systemd/systemd" | "/lib/systemd/systemd"
+                "/sbin/init"
+                    | "/usr/sbin/init"
+                    | "/usr/lib/systemd/systemd"
+                    | "/lib/systemd/systemd"
             ) {
                 requires_init = true;
             }
@@ -164,12 +168,8 @@ impl SoftwareProfile {
         } else {
             SuggestedKind::Application
         };
-        let (host_support, container_support, notes) = supports(
-            suggested_kind,
-            &commands,
-            &services,
-            &integration,
-        );
+        let (host_support, store_support, notes) =
+            supports(suggested_kind, &commands, &services, &integration);
         Ok(Self {
             name: name.to_string(),
             version: version.to_string(),
@@ -182,19 +182,19 @@ impl SoftwareProfile {
             requires_init,
             suggested_kind,
             host_support,
-            container_support,
+            store_support,
             notes,
         })
     }
 
     pub(crate) fn summary(&self) -> String {
         format!(
-            "{} {}: {:?}; host {:?}, container {:?}; {} command(s), {} service(s), {} integration file(s)",
+            "{} {}: {:?}; host {:?}, store {:?}; {} command(s), {} service(s), {} integration file(s)",
             self.name,
             self.version,
             self.suggested_kind,
             self.host_support,
-            self.container_support,
+            self.store_support,
             self.commands.len(),
             self.services.len(),
             self.integration.sysusers.len()
@@ -207,19 +207,6 @@ impl SoftwareProfile {
     }
 }
 
-fn is_command_path(path: &str) -> bool {
-    [
-        "/usr/bin/",
-        "/usr/local/bin/",
-        "/usr/sbin/",
-        "/usr/local/sbin/",
-        "/bin/",
-        "/sbin/",
-    ]
-    .iter()
-    .any(|prefix| path.starts_with(prefix))
-}
-
 fn store_path(store: &Path, path: &str) -> PathBuf {
     store.join(path.trim_start_matches('/'))
 }
@@ -229,7 +216,10 @@ fn is_script(path: &Path) -> bool {
 }
 
 fn read_interpreter(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(4096).read_to_end(&mut bytes).ok()?;
     let first = bytes.split(|byte| *byte == b'\n').next()?;
     let text = std::str::from_utf8(first).ok()?.trim();
     text.strip_prefix("#!").map(str::trim).map(str::to_string)
@@ -256,12 +246,12 @@ fn supports(
     if !services.is_empty() {
         notes.push("service units are installed but not enabled or started".to_string());
     }
-    let container = if kind == SuggestedKind::Init {
+    let store = if kind == SuggestedKind::Init {
         ModeSupport::UnsupportedInit
     } else if !services.is_empty() || !integration.desktop.is_empty() {
         ModeSupport::ServiceFilesOnly
     } else {
         ModeSupport::SingleProcess
     };
-    (host, container, notes)
+    (host, store, notes)
 }

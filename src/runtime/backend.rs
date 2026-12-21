@@ -1,8 +1,4 @@
-//! Internal runtime backend selection.
-//!
-//! pwrap is the product runtime. The system bubblewrap path is a fallback used
-//! only while pwrap is absent, and a damaged pwrap is an integrity error rather
-//! than a reason to silently downgrade.
+//! Internal runtime selection and integrity checks.
 
 use anyhow::{bail, Context, Result};
 use sha2::Digest;
@@ -11,27 +7,10 @@ use std::path::{Path, PathBuf};
 
 use crate::paths::Paths;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuntimeName {
-    Pwrap,
-    Bwrap,
-}
-
-impl RuntimeName {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Pwrap => "pwrap",
-            Self::Bwrap => "bwrap",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeSelection {
-    pub(crate) name: RuntimeName,
     pub(crate) path: PathBuf,
     pub(crate) version: Option<String>,
-    pub(crate) fallback_reason: Option<String>,
 }
 
 impl RuntimeSelection {
@@ -42,73 +21,84 @@ impl RuntimeSelection {
 
 /// The immutable description of one launcher invocation.
 pub(crate) struct LaunchSpec<'a> {
-    pub(crate) container: &'a str,
+    pub(crate) store: &'a str,
     pub(crate) pkg: &'a str,
     pub(crate) root: &'a Path,
     pub(crate) target: &'a str,
-    pub(crate) policy: &'a crate::container::policy::Policy,
 }
 
 pub(crate) fn select() -> Result<Option<RuntimeSelection>> {
-    let paths = Paths::new();
-    let pwrap = paths.pwrap();
-    match std::fs::symlink_metadata(&pwrap) {
+    select_for(&Paths::new())
+}
+
+pub(crate) fn select_for(paths: &Paths) -> Result<Option<RuntimeSelection>> {
+    let pstratum = paths.pstratum();
+    match std::fs::symlink_metadata(&pstratum) {
         Ok(metadata) => {
-            validate_pwrap(&pwrap, &metadata)?;
-            let (version, digest) = read_pwrap_marker(&paths)
-                .ok_or_else(|| anyhow::anyhow!("pwrap version marker is missing"))?;
-            validate_pwrap_integrity(&pwrap, &digest)?;
+            validate_pstratum(&pstratum, &metadata, paths.root == Path::new("/"))?;
+            let (version, digest) = read_pstratum_marker(paths)
+                .ok_or_else(|| anyhow::anyhow!("pstratum version marker is missing"))?;
+            validate_pstratum_integrity(&pstratum, &digest)?;
             return Ok(Some(RuntimeSelection {
-                name: RuntimeName::Pwrap,
-                path: pwrap,
+                path: pstratum,
                 version: Some(version),
-                fallback_reason: None,
             }));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(error).with_context(|| format!("inspecting {}", pwrap.display()))
+            return Err(error).with_context(|| format!("inspecting {}", pstratum.display()))
         }
     }
 
-    let Some(bwrap) = crate::util::trusted_program("bwrap") else {
-        return Ok(None);
-    };
-    Ok(Some(RuntimeSelection {
-        name: RuntimeName::Bwrap,
-        path: bwrap,
-        version: None,
-        fallback_reason: Some("pwrap is not installed".into()),
-    }))
+    Ok(None)
 }
 
-/// Whether any runtime can be selected, including a damaged pwrap. A damaged
-/// pwrap is reported independently and must not look like a normal no-runtime
+/// Whether any runtime can be selected, including a damaged pstratum. A damaged
+/// pstratum is reported independently and must not look like a normal no-runtime
 /// file-install mode.
 pub(crate) fn available() -> bool {
-    let pwrap = Paths::new().pwrap();
-    std::fs::symlink_metadata(&pwrap).is_ok() || crate::util::trusted_program("bwrap").is_some()
+    available_for(&Paths::new())
+}
+
+pub(crate) fn available_for(paths: &Paths) -> bool {
+    std::fs::symlink_metadata(paths.pstratum()).is_ok()
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_runtime(paths: &Paths) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = paths.runtime_dir();
+    std::fs::create_dir_all(&directory)?;
+    let bytes = b"test pstratum runtime\n";
+    let binary = paths.pstratum();
+    std::fs::write(&binary, bytes)?;
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))?;
+    let digest = format!("{:x}", sha2::Sha256::digest(bytes));
+    std::fs::write(paths.pstratum_version(), format!("test\n{digest}\n"))?;
+    Ok(())
 }
 
 pub(crate) fn status() -> Result<Option<RuntimeSelection>> {
     select()
 }
 
-fn read_pwrap_marker(paths: &Paths) -> Option<(String, String)> {
-    let text = std::fs::read_to_string(paths.pwrap_version()).ok()?;
+fn read_pstratum_marker(paths: &Paths) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(paths.pstratum_version()).ok()?;
     let mut lines = text.lines();
     let version = lines.next()?.trim();
     let digest = lines.next()?.trim();
     if version.is_empty()
         || digest.len() != 64
-        || !digest.chars().all(|character| character.is_ascii_hexdigit())
+        || !digest
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
     {
         return None;
     }
     Some((version.to_string(), digest.to_string()))
 }
 
-fn validate_pwrap_integrity(path: &Path, expected: &str) -> Result<()> {
+fn validate_pstratum_integrity(path: &Path, expected: &str) -> Result<()> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
     if !actual.eq_ignore_ascii_case(expected) {
@@ -117,14 +107,14 @@ fn validate_pwrap_integrity(path: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_pwrap(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
+fn validate_pstratum(path: &Path, metadata: &std::fs::Metadata, require_root: bool) -> Result<()> {
     if metadata.file_type().is_symlink() {
         bail!("{} must not be a symbolic link", path.display());
     }
     if !metadata.file_type().is_file() {
         bail!("{} is not a regular file", path.display());
     }
-    if metadata.uid() != 0 {
+    if require_root && metadata.uid() != 0 {
         bail!("{} must be owned by root", path.display());
     }
     if metadata.mode() & 0o022 != 0 {
@@ -132,6 +122,12 @@ fn validate_pwrap(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
     }
     if metadata.mode() & 0o111 == 0 {
         bail!("{} is not executable", path.display());
+    }
+    if require_root && metadata.mode() & 0o4000 == 0 {
+        bail!(
+            "{} must be setuid root for privileged launchers",
+            path.display()
+        );
     }
     if metadata.mode() & 0o444 == 0 {
         bail!(

@@ -5,37 +5,37 @@
 
 use sha2::Digest;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::paths::Paths;
 use crate::portalisd::protocol::RuntimeStatus;
 
 pub fn inspect(paths: &Paths) -> RuntimeStatus {
-    let pwrap = paths.pwrap();
-    match std::fs::symlink_metadata(&pwrap) {
+    let pstratum = paths.pstratum();
+    match std::fs::symlink_metadata(&pstratum) {
         Ok(metadata) => {
-            if let Some(problem) = validate(&pwrap, &metadata) {
+            if let Some(problem) = validate(&pstratum, &metadata) {
                 return RuntimeStatus {
-                    backend: "pwrap".into(),
-                    path: pwrap.to_string_lossy().to_string(),
+                    backend: "pstratum".into(),
+                    path: pstratum.to_string_lossy().to_string(),
                     version: version(paths),
                     ok: false,
                     problem: Some(problem),
                 };
             }
             let version = version(paths);
-            if let Some(problem) = integrity(paths, &pwrap) {
+            if let Some(problem) = integrity(paths, &pstratum) {
                 return RuntimeStatus {
-                    backend: "pwrap".into(),
-                    path: pwrap.to_string_lossy().to_string(),
+                    backend: "pstratum".into(),
+                    path: pstratum.to_string_lossy().to_string(),
                     version,
                     ok: false,
                     problem: Some(problem),
                 };
             }
             return RuntimeStatus {
-                backend: "pwrap".into(),
-                path: pwrap.to_string_lossy().to_string(),
+                backend: "pstratum".into(),
+                path: pstratum.to_string_lossy().to_string(),
                 version,
                 ok: true,
                 problem: None,
@@ -44,29 +44,20 @@ pub fn inspect(paths: &Paths) -> RuntimeStatus {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return RuntimeStatus {
-                backend: "pwrap".into(),
-                path: pwrap.to_string_lossy().to_string(),
+                backend: "pstratum".into(),
+                path: pstratum.to_string_lossy().to_string(),
                 version: None,
                 ok: false,
-                problem: Some(format!("cannot inspect pwrap: {error}")),
+                problem: Some(format!("cannot inspect pstratum: {error}")),
             };
         }
     }
-    if let Some(bwrap) = trusted_in_path("bwrap") {
-        return RuntimeStatus {
-            backend: "bwrap".into(),
-            path: bwrap.to_string_lossy().to_string(),
-            version: None,
-            ok: true,
-            problem: Some("pwrap is missing; using the system bubblewrap fallback".into()),
-        };
-    }
     RuntimeStatus {
         backend: "none".into(),
-        path: pwrap.to_string_lossy().to_string(),
+        path: pstratum.to_string_lossy().to_string(),
         version: None,
         ok: false,
-        problem: Some("pwrap is missing and no bubblewrap fallback is available".into()),
+        problem: Some("pstratum is missing".into()),
     }
 }
 
@@ -89,6 +80,12 @@ fn validate(path: &Path, metadata: &std::fs::Metadata) -> Option<String> {
     if metadata.mode() & 0o111 == 0 {
         return Some(format!("{} is not executable", path.display()));
     }
+    if metadata.mode() & 0o4000 == 0 {
+        return Some(format!(
+            "{} must be setuid root for privileged launchers",
+            path.display()
+        ));
+    }
     if metadata.mode() & 0o444 == 0 {
         return Some(format!(
             "{} is not readable by unprivileged launchers",
@@ -102,54 +99,36 @@ fn validate(path: &Path, metadata: &std::fs::Metadata) -> Option<String> {
 }
 
 fn version(paths: &Paths) -> Option<String> {
-    let text = std::fs::read_to_string(paths.pwrap_version()).ok()?;
+    let text = std::fs::read_to_string(paths.pstratum_version()).ok()?;
     let version = text.lines().next()?.trim();
     (!version.is_empty()).then(|| version.to_string())
 }
 
-fn integrity(paths: &Paths, pwrap: &Path) -> Option<String> {
-    let marker = match std::fs::read_to_string(paths.pwrap_version()) {
+fn integrity(paths: &Paths, pstratum: &Path) -> Option<String> {
+    let marker = match std::fs::read_to_string(paths.pstratum_version()) {
         Ok(marker) => marker,
-        Err(_) => return Some("pwrap version marker is missing".into()),
+        Err(_) => return Some("pstratum version marker is missing".into()),
     };
     let mut lines = marker.lines();
     let version = lines.next().unwrap_or_default().trim();
     let digest = lines.next().unwrap_or_default().trim();
     if version.is_empty() {
-        return Some("pwrap version marker is missing".into());
+        return Some("pstratum version marker is missing".into());
     }
-    if digest.len() != 64 || !digest.chars().all(|character| character.is_ascii_hexdigit()) {
-        return Some("pwrap version marker is invalid".into());
+    if digest.len() != 64
+        || !digest
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Some("pstratum version marker is invalid".into());
     }
-    let bytes = match std::fs::read(pwrap) {
+    let bytes = match std::fs::read(pstratum) {
         Ok(bytes) => bytes,
-        Err(_) => return Some("pwrap could not be read for integrity checking".into()),
+        Err(_) => return Some("pstratum could not be read for integrity checking".into()),
     };
     let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
     if !actual.eq_ignore_ascii_case(digest) {
-        return Some("pwrap integrity check failed".into());
-    }
-    None
-}
-
-fn trusted_in_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&path) {
-        let candidate = directory.join(name);
-        let Ok(metadata) = std::fs::symlink_metadata(&candidate) else {
-            continue;
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            continue;
-        }
-        if metadata.uid() != 0
-            || metadata.mode() & 0o022 != 0
-            || metadata.mode() & 0o111 == 0
-            || metadata.len() == 0
-        {
-            continue;
-        }
-        return Some(candidate);
+        return Some("pstratum integrity check failed".into());
     }
     None
 }

@@ -1,4 +1,4 @@
-//! Restricting build steps and container entries with Landlock.
+//! Restricting build steps and store entries with Landlock.
 //!
 //! A ruleset grants read access beneath the toolchain view and write access
 //! beneath the workspace. It carries no mount namespace.
@@ -181,86 +181,6 @@ impl Ruleset {
         Ok(ruleset)
     }
 
-    /// Builds the ruleset used by an old alcove launcher when bubblewrap is
-    /// unavailable: the alcove tree is readable/executable, loader and device
-    /// paths remain readable, and only policy paths are writable.
-    pub(crate) fn for_alcove(
-        root: &Path,
-        writable: &[std::path::PathBuf],
-        readable: &[std::path::PathBuf],
-        allow_network: bool,
-    ) -> Result<Self> {
-        let (ruleset, handled_access_fs) = create_ruleset(allow_network)?;
-        ruleset.allow_path_stable(
-            root,
-            ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR | ACCESS_FS_EXECUTE,
-        )?;
-        for path in [
-            "/bin",
-            "/sbin",
-            "/lib",
-            "/lib32",
-            "/lib64",
-            "/libx32",
-            "/usr/bin",
-            "/usr/lib",
-            "/usr/lib32",
-            "/usr/lib64",
-            "/usr/libexec",
-            "/usr/local/lib",
-            "/etc/ld.so.cache",
-            "/etc/ld.so.conf",
-            "/etc/ld.so.conf.d",
-            "/etc/nsswitch.conf",
-            "/etc/passwd",
-            "/etc/group",
-            "/etc/hosts",
-            "/etc/resolv.conf",
-            "/etc/localtime",
-            "/etc/ssl/certs",
-            "/etc/ca-certificates",
-            "/proc/cpuinfo",
-            "/proc/meminfo",
-            "/proc/version",
-            "/proc/sys/kernel/osrelease",
-            "/proc/self/status",
-            "/proc/self/stat",
-            "/proc/self/statm",
-            "/proc/self/cmdline",
-            "/proc/self/comm",
-        ] {
-            let path = Path::new(path);
-            if path.exists() {
-                let Ok(path) = path.canonicalize() else {
-                    continue;
-                };
-                ruleset.allow_read_path_stable(&path)?;
-            }
-        }
-        for path in readable {
-            if path.exists() {
-                ruleset.allow_read_path_stable(path)?;
-            }
-        }
-        for path in writable {
-            let Ok(metadata) = std::fs::metadata(path) else {
-                continue;
-            };
-            let access = writable_access(handled_access_fs, &metadata);
-            ruleset.allow_path_stable(path, access)?;
-        }
-        for path in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
-            let path = Path::new(path);
-            if path.exists() {
-                let Ok(path) = path.canonicalize() else {
-                    continue;
-                };
-                ruleset.allow_path_stable(&path, ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE)?;
-            }
-        }
-        Ok(ruleset)
-    }
-
     fn allow_read_path(&self, path: &Path) -> Result<()> {
         let metadata = std::fs::metadata(path)?;
         let access = if metadata.is_dir() {
@@ -269,25 +189,6 @@ impl Ruleset {
             ACCESS_FS_READ_FILE | ACCESS_FS_EXECUTE
         };
         self.allow_path(path, access)
-    }
-
-    fn allow_read_path_stable(&self, path: &Path) -> Result<()> {
-        let metadata = std::fs::metadata(path)?;
-        let access = if metadata.is_dir() {
-            ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR | ACCESS_FS_EXECUTE
-        } else {
-            ACCESS_FS_READ_FILE | ACCESS_FS_EXECUTE
-        };
-        self.allow_path_stable(path, access)
-    }
-
-    /// Opens every component without following symlinks and adds the resulting
-    /// stable descriptor as the rule. A path swapped after canonicalization
-    /// therefore fails instead of widening the grant.
-    fn allow_path_stable(&self, path: &Path, access: u64) -> Result<()> {
-        use std::os::fd::AsRawFd;
-        let descriptor = open_path_without_symlinks(path)?;
-        self.add_path_rule(descriptor.as_raw_fd(), access)
     }
 
     fn allow_path(&self, path: &Path, access: u64) -> Result<()> {
@@ -324,40 +225,6 @@ impl Ruleset {
     pub fn raw_fd(&self) -> RawFd {
         self.fd
     }
-}
-
-/// Opens an absolute path one component at a time with `O_NOFOLLOW`. The
-/// returned descriptor is the object that Landlock authorizes; it cannot be
-/// redirected by a later path replacement.
-fn open_path_without_symlinks(path: &Path) -> Result<std::os::fd::OwnedFd> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut descriptor: OwnedFd = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-        .open("/")?
-        .into();
-    for component in path.components() {
-        let std::path::Component::Normal(name) = component else {
-            continue;
-        };
-        let name = std::ffi::CString::new(name.as_bytes())?;
-        // Safety: name is NUL-terminated and descriptor remains valid for the call.
-        let raw = unsafe {
-            libc::openat(
-                std::os::fd::AsRawFd::as_raw_fd(&descriptor),
-                name.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // Safety: openat returned a new descriptor owned by this function.
-        descriptor = unsafe { OwnedFd::from_raw_fd(raw) };
-    }
-    Ok(descriptor)
 }
 
 impl Drop for Ruleset {

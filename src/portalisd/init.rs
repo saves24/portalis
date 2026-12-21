@@ -55,7 +55,7 @@ pub fn initialize(paths: &Paths) -> Result<InitOutcome> {
         // An existing database with a known Portalis table is migrated in
         // place. Empty or damaged databases are rejected instead of being
         // mistaken for a fresh install.
-        migrate_existing_database(paths)?;
+        migrate_database(&paths.db_file())?;
         paths.ensure_data_layout()?;
         install_runtime(paths)?;
         recovery::recover_under_init_lock(paths)?;
@@ -64,7 +64,7 @@ pub fn initialize(paths: &Paths) -> Result<InitOutcome> {
     }
 
     // Only a root created by portalisd carries this marker. A root without it
-    // may be legacy/user data and must never be overwritten automatically.
+    // may be user data and must never be overwritten automatically.
     let resuming = root_exists && initializing.is_file();
     let recovering = external.is_file();
     if !root_exists {
@@ -120,15 +120,24 @@ pub fn verify_required_layout(paths: &Paths) -> Result<()> {
     }
     let internal = paths.data_root().join(INTERNAL_MARKER);
     if !internal.is_file() {
-        anyhow::bail!("internal initialization marker is missing: {}", internal.display());
+        anyhow::bail!(
+            "internal initialization marker is missing: {}",
+            internal.display()
+        );
     }
     let external = paths.etc().join(EXTERNAL_MARKER);
     if !external.is_file() {
-        anyhow::bail!("external initialization marker is missing: {}", external.display());
+        anyhow::bail!(
+            "external initialization marker is missing: {}",
+            external.display()
+        );
     }
     let initializing = paths.data_root().join(INITIALIZING_MARKER);
     if initializing.is_file() {
-        anyhow::bail!("Portalis initialization is incomplete: {}", initializing.display());
+        anyhow::bail!(
+            "Portalis initialization is incomplete: {}",
+            initializing.display()
+        );
     }
     let db = paths.db_file();
     if !db.is_file() {
@@ -147,28 +156,34 @@ pub fn verify_required_layout(paths: &Paths) -> Result<()> {
 }
 
 fn install_runtime(paths: &Paths) -> Result<()> {
-    let source = paths.pwrap_source();
+    let source = paths.pstratum_source();
     if !source.exists() {
         if paths.root == Path::new("/") {
             anyhow::bail!(
-                "pwrap is missing from the installation: {}",
+                "pstratum is missing from the installation: {}",
                 source.display()
             );
         }
         return Ok(());
     }
-    let metadata = fs::symlink_metadata(&source)
-        .with_context(|| format!("reading {}", source.display()))?;
+    let metadata =
+        fs::symlink_metadata(&source).with_context(|| format!("reading {}", source.display()))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        anyhow::bail!("refusing to install a non-regular pwrap: {}", source.display());
+        anyhow::bail!(
+            "refusing to install a non-regular pstratum: {}",
+            source.display()
+        );
     }
     if paths.root == Path::new("/") {
         if metadata.uid() != 0 {
-            anyhow::bail!("the distribution pwrap must be owned by root: {}", source.display());
+            anyhow::bail!(
+                "the distribution pstratum must be owned by root: {}",
+                source.display()
+            );
         }
         if metadata.mode() & 0o022 != 0 {
             anyhow::bail!(
-                "the distribution pwrap must not be writable by group or other: {}",
+                "the distribution pstratum must not be writable by group or other: {}",
                 source.display()
             );
         }
@@ -176,16 +191,15 @@ fn install_runtime(paths: &Paths) -> Result<()> {
     let runtime_dir = paths.runtime_dir();
     fs::create_dir_all(&runtime_dir)
         .with_context(|| format!("creating {}", runtime_dir.display()))?;
-    let destination = paths.pwrap();
-    let temporary = runtime_dir.join(format!(".pwrap.new.{}", std::process::id()));
+    let destination = paths.pstratum();
+    let temporary = runtime_dir.join(format!(".pstratum.new.{}", std::process::id()));
     let _ = fs::remove_file(&temporary);
-    let bytes = fs::read(&source)
-        .with_context(|| format!("reading {}", source.display()))?;
+    let bytes = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
     {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o755)
+            .mode(0o4755)
             .open(&temporary)
             .with_context(|| format!("creating {}", temporary.display()))?;
         file.write_all(&bytes)
@@ -193,15 +207,15 @@ fn install_runtime(paths: &Paths) -> Result<()> {
         file.sync_all()
             .with_context(|| format!("syncing {}", temporary.display()))?;
     }
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o4755))
         .with_context(|| format!("setting permissions on {}", temporary.display()))?;
     fs::rename(&temporary, &destination)
         .with_context(|| format!("publishing {}", destination.display()))?;
     sync_dir(&runtime_dir)?;
     let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
     let version = format!("{}\n{digest}\n", env!("CARGO_PKG_VERSION"));
-    let version_path = paths.pwrap_version();
-    let version_tmp = runtime_dir.join(format!(".pwrap.version.{}", std::process::id()));
+    let version_path = paths.pstratum_version();
+    let version_tmp = runtime_dir.join(format!(".pstratum.version.{}", std::process::id()));
     let _ = fs::remove_file(&version_tmp);
     {
         let mut file = fs::OpenOptions::new()
@@ -224,60 +238,58 @@ fn install_runtime(paths: &Paths) -> Result<()> {
 }
 
 fn verify_runtime(paths: &Paths) -> Result<()> {
-    // Tests and sandboxed layouts do not carry a distribution copy of pwrap.
+    // Tests and sandboxed layouts do not carry a distribution copy of pstratum.
     if paths.root != Path::new("/") {
         return Ok(());
     }
-    let path = paths.pwrap();
-    let metadata = fs::symlink_metadata(&path)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let path = paths.pstratum();
+    let metadata =
+        fs::symlink_metadata(&path).with_context(|| format!("reading {}", path.display()))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        anyhow::bail!("pwrap is not a regular file: {}", path.display());
+        anyhow::bail!("pstratum is not a regular file: {}", path.display());
     }
     if metadata.uid() != 0 {
-        anyhow::bail!("pwrap must be owned by root: {}", path.display());
+        anyhow::bail!("pstratum must be owned by root: {}", path.display());
     }
     if metadata.mode() & 0o022 != 0 {
-        anyhow::bail!("pwrap must not be writable by group or other: {}", path.display());
+        anyhow::bail!(
+            "pstratum must not be writable by group or other: {}",
+            path.display()
+        );
     }
     if metadata.mode() & 0o111 == 0 {
-        anyhow::bail!("pwrap is not executable: {}", path.display());
+        anyhow::bail!("pstratum is not executable: {}", path.display());
+    }
+    if metadata.mode() & 0o4000 == 0 {
+        anyhow::bail!(
+            "pstratum must be setuid root for privileged launchers: {}",
+            path.display()
+        );
     }
     if metadata.mode() & 0o444 == 0 {
         anyhow::bail!(
-            "pwrap is not readable by unprivileged launchers: {}",
+            "pstratum is not readable by unprivileged launchers: {}",
             path.display()
         );
     }
     if metadata.len() == 0 {
-        anyhow::bail!("pwrap is empty: {}", path.display());
+        anyhow::bail!("pstratum is empty: {}", path.display());
     }
-    let version = paths.pwrap_version();
-    let marker = fs::read_to_string(&version)
-        .with_context(|| format!("reading {}", version.display()))?;
+    let version = paths.pstratum_version();
+    let marker =
+        fs::read_to_string(&version).with_context(|| format!("reading {}", version.display()))?;
     let mut lines = marker.lines();
     let declared = lines.next().unwrap_or_default().trim();
     let digest = lines.next().unwrap_or_default().trim();
     if declared.is_empty() || digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
-        anyhow::bail!("pwrap version marker is invalid: {}", version.display());
+        anyhow::bail!("pstratum version marker is invalid: {}", version.display());
     }
-    let bytes = fs::read(&path)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
     if !actual.eq_ignore_ascii_case(digest) {
-        anyhow::bail!("pwrap integrity check failed: {}", path.display());
+        anyhow::bail!("pstratum integrity check failed: {}", path.display());
     }
     Ok(())
-}
-
-fn migrate_existing_database(paths: &Paths) -> Result<()> {
-    let db = paths.db_file();
-    if !db.is_file() {
-        anyhow::bail!("Portalis database is missing: {}", db.display());
-    }
-    let conn = rusqlite::Connection::open(&db)
-        .with_context(|| format!("opening {}", db.display()))?;
-    crate::db_schema::migrate(&conn)
 }
 
 fn verify_database(db: &Path) -> Result<()> {
@@ -287,17 +299,34 @@ fn verify_database(db: &Path) -> Result<()> {
     crate::db_schema::validate(&conn)
 }
 
-fn required_directories(paths: &Paths) -> [PathBuf; 12] {
+fn migrate_database(db: &Path) -> Result<()> {
+    use rusqlite::OpenFlags;
+    let conn = rusqlite::Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .with_context(|| format!("opening {}", db.display()))?;
+    let known: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN \
+             ('software_profiles','commands','stores','services','build_dependencies')",
+            [],
+            |row| row.get(0),
+        )
+        .with_context(|| format!("reading {}", db.display()))?;
+    if known > 0 {
+        crate::db_schema::ensure(&conn).with_context(|| format!("migrating {}", db.display()))?;
+    }
+    crate::db_schema::validate(&conn)
+}
+
+fn required_directories(paths: &Paths) -> [PathBuf; 11] {
     [
         paths.data_root(),
         paths.db_dir(),
         paths.state_dir(),
         paths.journals_dir(),
         paths.logs(),
-        paths.appconfig(),
         paths.store(),
         paths.store_etc(),
-        paths.containers_dir(),
+        paths.stores_dir(),
         paths.runtime_dir(),
         paths.archive_root(),
         paths.archive_configs(),
@@ -330,16 +359,15 @@ fn ensure_database_file(paths: &Paths) -> Result<()> {
             .open(&db)
             .with_context(|| format!("creating {}", db.display()))?;
     }
-    let conn = rusqlite::Connection::open(&db)
-        .with_context(|| format!("opening {}", db.display()))?;
+    let conn =
+        rusqlite::Connection::open(&db).with_context(|| format!("opening {}", db.display()))?;
     crate::db_schema::ensure(&conn)?;
     Ok(())
 }
 
 fn write_marker(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     let temporary = path.with_file_name(format!(
         ".{}.tmp.{}",
@@ -356,8 +384,7 @@ fn write_marker(path: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", temporary.display()))?;
     file.write_all(b"1\n")?;
     file.sync_all()?;
-    fs::rename(&temporary, path)
-        .with_context(|| format!("publishing {}", path.display()))?;
+    fs::rename(&temporary, path).with_context(|| format!("publishing {}", path.display()))?;
     if let Some(parent) = path.parent() {
         sync_dir(parent)?;
     }
@@ -365,154 +392,4 @@ fn write_marker(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn initialization_is_one_time_and_recovers_after_root_deletion() {
-        let work = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(work.path());
-        assert_eq!(initialize(&paths).expect("first init"), InitOutcome::Initialized);
-        assert!(paths.data_root().join(INTERNAL_MARKER).is_file());
-        assert!(paths.etc().join(EXTERNAL_MARKER).is_file());
-        assert_eq!(
-            initialize(&paths).expect("second init"),
-            InitOutcome::AlreadyInitialized
-        );
-
-        std::fs::remove_dir_all(paths.data_root()).expect("remove data root");
-        assert_eq!(
-            initialize(&paths).expect("recovery init"),
-            InitOutcome::RecoveredEmptyLayout
-        );
-        assert!(paths.data_root().join(NEEDS_REINSTALL).is_file());
-        assert!(paths.data_root().join(INTERNAL_MARKER).is_file());
-    }
-
-    #[test]
-    fn maintenance_recovers_only_a_missing_root_with_the_external_marker() {
-        let work = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(work.path());
-        assert_eq!(initialize(&paths).expect("first init"), InitOutcome::Initialized);
-        std::fs::remove_dir_all(paths.data_root()).expect("remove data root");
-        assert_eq!(
-            recover_missing_root(&paths).expect("maintenance").map(|outcome| outcome.as_str()),
-            Some("recovered-empty-layout")
-        );
-        assert!(paths.data_root().join(INTERNAL_MARKER).is_file());
-        assert!(paths.data_root().join(NEEDS_REINSTALL).is_file());
-        assert_eq!(
-            recover_missing_root(&paths).expect("second maintenance"),
-            None
-        );
-    }
-
-    #[test]
-    fn initialize_resumes_an_interrupted_first_initialization() {
-        let work = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(work.path());
-        paths.ensure_data_root().expect("root");
-        write_marker(&paths.data_root().join(INITIALIZING_MARKER)).expect("in-progress marker");
-        assert_eq!(initialize(&paths).expect("resume"), InitOutcome::Initialized);
-        assert!(paths.data_root().join(INTERNAL_MARKER).is_file());
-        assert!(paths.etc().join(EXTERNAL_MARKER).is_file());
-        assert!(!paths.data_root().join(INITIALIZING_MARKER).exists());
-    }
-
-    #[test]
-    fn initialize_resumes_an_interrupted_recovery() {
-        let work = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(work.path());
-        initialize(&paths).expect("first init");
-        std::fs::remove_dir_all(paths.data_root()).expect("remove root");
-        paths.ensure_data_root().expect("new root");
-        write_marker(&paths.data_root().join(INITIALIZING_MARKER)).expect("in-progress marker");
-        assert_eq!(
-            initialize(&paths).expect("resume recovery"),
-            InitOutcome::RecoveredEmptyLayout
-        );
-        assert!(paths.data_root().join(NEEDS_REINSTALL).is_file());
-        assert!(paths.data_root().join(INTERNAL_MARKER).is_file());
-    }
-
-    #[test]
-    fn initialize_does_not_touch_an_unknown_root() {
-        let work = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(work.path());
-        std::fs::create_dir_all(paths.data_root()).expect("root");
-        std::fs::write(paths.data_root().join("user-data"), b"keep").expect("user data");
-        assert_eq!(
-            initialize(&paths).expect("unknown root"),
-            InitOutcome::AttentionRequired
-        );
-        assert_eq!(
-            std::fs::read(paths.data_root().join("user-data")).expect("still there"),
-            b"keep"
-        );
-        assert!(!paths.data_root().join(INTERNAL_MARKER).exists());
-    }
-
-    #[test]
-    fn maintenance_does_not_rebuild_without_the_external_marker() {
-        let work = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(work.path());
-        initialize(&paths).expect("first init");
-        std::fs::remove_dir_all(paths.data_root()).expect("remove data root");
-        std::fs::remove_file(paths.etc().join(EXTERNAL_MARKER)).expect("remove external marker");
-        assert_eq!(recover_missing_root(&paths).expect("maintenance"), None);
-    }
-
-    #[test]
-    fn initialize_migrates_missing_tables_in_an_existing_database() {
-        let work = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(work.path());
-        initialize(&paths).expect("first init");
-        {
-            let conn = rusqlite::Connection::open(paths.db_file()).expect("database");
-            conn.execute_batch("DROP TABLE commands;").expect("drop table");
-        }
-        assert_eq!(
-            initialize(&paths).expect("migrate existing database"),
-            InitOutcome::AlreadyInitialized
-        );
-        let conn = rusqlite::Connection::open(paths.db_file()).expect("database");
-        let found: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'commands'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("schema query");
-        assert_eq!(found, 1);
-    }
-
-    #[test]
-    fn verify_rejects_a_missing_internal_marker() {
-        let work = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(work.path());
-        initialize(&paths).expect("first init");
-        std::fs::remove_file(paths.data_root().join(INTERNAL_MARKER)).expect("remove internal marker");
-        let error = verify_required_layout(&paths).expect_err("marker must be required");
-        assert!(format!("{error:#}").contains("internal initialization marker"));
-    }
-
-    #[test]
-    fn initialize_rejects_an_empty_existing_database() {
-        let work = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(work.path());
-        initialize(&paths).expect("first init");
-        std::fs::write(paths.db_file(), b"").expect("empty database");
-        let error = initialize(&paths).expect_err("damage must not be reinitialized");
-        assert!(format!("{error:#}").contains("Portalis schema"));
-    }
-
-    #[test]
-    fn verify_rejects_an_empty_database() {
-        let work = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::at(work.path());
-        initialize(&paths).expect("first init");
-        std::fs::write(paths.db_file(), b"").expect("empty database");
-        let error = verify_required_layout(&paths).expect_err("empty database must fail");
-        assert!(format!("{error:#}").contains("database schema"));
-    }
-}
+mod tests;

@@ -4,9 +4,9 @@
 
 ## 这是什么
 
-Portalis 是 Linux 上的离线软件包管理器。它从本地归档安装软件，通过链接激活文件，并保留快照，以便回滚安装。安装后的命令是 `moirse`。
+Portalis 是 Linux 上的软件包管理器。它从本地归档安装软件，为软件命令创建宿主入口，并支持升级、回滚和删除。安装后的命令是 `moirse`。
 
-Portalis 不下载软件包，也不自动安装依赖。软件包需要用户自行下载，然后显式安装。
+预构建归档的依赖会随软件放入独立目录，不会安装到宿主机包管理器。源码归档会在独立目录中构建。安装时会提示随软件集成的服务，是否启用、禁用或删除由用户自行决定。
 
 ## 系统要求
 
@@ -43,48 +43,30 @@ curl -fsSL https://raw.githubusercontent.com/saves24/portalis/master/install.sh 
 moirse --version
 ```
 
-## 使用
+## 用户命令
 
-从本地归档安装软件：
+Portalis 的所有用户命令都通过 `moirse` 提供：
 
-```sh
-sudo moirse install ./app-1.0.tar.gz
-sudo moirse upgrade ./app-2.0.tar.gz
-```
-
-两条命令都支持一次传入多个归档，例如
-`moirse upgrade ./app-2.0.tar.gz ./tool-3.0.deb`。独立归档的检查可以并行；
-真正修改安装状态的安装事务仍通过原有的锁和数据库执行。
-
-源码归档支持自动生成基础 Recipe 并记录 SHA-256 pin。已有 Recipe 时，安装将使用其配置；哈希不匹配则拒绝安装。
-
-Portalis 支持预构建归档。如需严格校验发布者签名，请启用 `security.require_signature = true`。默认情况下，未验证发布者签名的预构建归档会产生明确警告。
-
-列出已安装软件：
-
-```sh
-moirse
-```
-
-检查已安装文件：
-
-```sh
-sudo moirse --verify
-```
-
-查看可用命令：
-
-```sh
-moirse --help
-```
+| 命令 | 用途 |
+| --- | --- |
+| `moirse install ARCHIVE...` | 安装一个或多个源码归档或预构建归档（需要 root）。 |
+| `moirse upgrade ARCHIVE...` | 使用一个或多个归档升级已安装软件（需要 root）。 |
+| `moirse remove NAME` | 删除某个软件名下的所有 Store；`moirse remove all` 删除全部 Store（需要 root）。 |
+| `moirse ls` | 列出已安装的应用 Store 和命令入口。 |
+| `moirse which SOFTWARE` | 显示某软件当前选中的已安装 Store。 |
+| `moirse rollback SOFTWARE VERSION` | 将软件切换回某个归档版本（需要 root）。 |
+| `moirse clean` | 显示可删除的非活动 Store；`sudo moirse clean --yes` 执行删除（带 `--yes` 时需要 root）。 |
+| `moirse doctor` | 检查 Portalis 布局、Store、运行时和宿主集成健康状况。 |
+| `moirse config` | 显示当前 Store 单元配置和状态。 |
+| `moirse --version` | 显示当前安装的 Portalis 版本。 |
+| `moirse --help` | 显示命令帮助；`moirse <command> --help` 显示单个命令选项。 |
 
 ## 注意事项
 
 - 安装和删除软件需要 root 权限。
-- 官方安装脚本会在安装前校验发布签名和校验和。
-- Portalis 只安装用户提供的归档，不会自动获取软件包或依赖。
-- 运行中进程正在使用的文件，可能在系统关机时才完成替换。
-- 如需严格校验发布者签名，请启用 `security.require_signature = true`。默认情况下，未验证发布者签名的预构建归档会产生明确警告。
+- 官方安装脚本会在安装前校验下载文件的 SHA-256 校验和。
+- 依赖不会安装到宿主机。
+- 随软件集成的服务默认不会启用。
 
 ## 许可证
 

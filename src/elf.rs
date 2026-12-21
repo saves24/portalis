@@ -1,6 +1,5 @@
 //! ELF inspection: dependencies, run paths and the edges recorded for a package.
 
-use crate::db::Db;
 use anyhow::Result;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -251,54 +250,6 @@ pub(crate) fn elf_interpreter(path: &Path) -> Option<String> {
     Path::new(&value)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-}
-
-pub(crate) fn record_sonames(db: &Db, pkg: &str) -> Result<()> {
-    let mut sonames = Vec::new();
-    for (_path, _sha, target, _mode) in db.files_of(pkg)? {
-        if let Some(info) = elf_info(Path::new(&target)) {
-            if let Some(soname) = info.soname {
-                sonames.push((soname, info.bits));
-            }
-        }
-    }
-    db.set_sonames(pkg, &sonames)
-}
-
-pub(crate) fn record_needs(db: &Db, pkg: &str) -> Result<()> {
-    let mut wanted: Vec<(String, u8)> = Vec::new();
-    for (_path, _sha, target, _mode) in db.files_of(pkg)? {
-        let Some(info) = elf_info(Path::new(&target)) else {
-            continue;
-        };
-        for needed in info.needed {
-            if !wanted
-                .iter()
-                .any(|(name, bits)| name == &needed && *bits == info.bits)
-            {
-                wanted.push((needed, info.bits));
-            }
-        }
-    }
-    let mut needs = Vec::new();
-    for (soname, bits) in wanted {
-        if soname.starts_with('/') {
-            continue;
-        }
-        if let Some(owner) = db.soname_owner(&soname, bits)? {
-            if owner != pkg {
-                needs.push((owner, soname, bits));
-            }
-        }
-    }
-    db.set_needs(pkg, &needs)
-}
-
-pub(crate) fn record_elf_links(db: &Db, pkg: &str) -> Result<()> {
-    db.in_transaction(|db| {
-        record_sonames(db, pkg)?;
-        record_needs(db, pkg)
-    })
 }
 
 pub(crate) fn host_library_dirs() -> Vec<PathBuf> {

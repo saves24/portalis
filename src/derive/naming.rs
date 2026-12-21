@@ -15,6 +15,11 @@ pub(super) fn source_marker(relative: &str) -> Option<&'static str> {
         "meson.build" => Some("meson.build"),
         "Cargo.toml" => Some("Cargo.toml"),
         "Makefile" | "makefile" | "GNUmakefile" | "Makefile.am" => Some("Makefile"),
+        "CMakeLists.txt" => Some("CMakeLists.txt"),
+        "setup.py" => Some("setup.py"),
+        "pyproject.toml" => Some("pyproject.toml"),
+        "go.mod" => Some("go.mod"),
+        "build.sh" => Some("build.sh"),
         _ => None,
     }
 }
@@ -26,6 +31,10 @@ pub(super) fn marker_rank(marker: &str) -> u8 {
         "configure" | "configure.ac" => 6,
         "Cargo.toml" => 5,
         "meson.build" => 4,
+        "CMakeLists.txt" => 4,
+        "setup.py" | "pyproject.toml" => 3,
+        "go.mod" => 5,
+        "build.sh" => 1,
         "Makefile" => 2,
         _ => 0,
     }

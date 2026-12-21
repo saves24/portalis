@@ -1,62 +1,34 @@
 use anyhow::{bail, Result};
 
-use crate::db;
-use crate::install;
 use crate::paths::Paths;
 
-/// The switches a remove command carries.
-pub(crate) struct RemoveOptions {
-    pub(crate) purge: bool,
-    pub(crate) pending_only: bool,
-    pub(crate) force: bool,
-    pub(crate) container: bool,
-}
-
-/// Removes an application container. The caller has already taken the state
+/// Removes an application store. The caller has already taken the state
 /// lock and recovered pending work.
-pub(crate) fn container_remove(name: &str, options: &RemoveOptions, paths: &Paths) -> Result<()> {
-    if options.pending_only || options.purge {
-        bail!("--container takes one <software>@<id> selector or all");
-    }
-    if options.force {
-        bail!("--force is not supported with --container");
-    }
+pub(crate) fn store_remove(name: &str, paths: &Paths) -> Result<()> {
     if name == "all" {
-        let removed = crate::container::remove::remove_all(paths)?;
+        let removed = crate::store::remove::remove_all(paths)?;
         if removed.is_empty() {
-            say!("no containers");
+            say!("no stores");
         } else {
-            for selector in &removed {
-                say!("container removed {selector}");
-            }
-            say!("removed {} container(s)", removed.len());
+            say!("removed {} store(s)", removed.len());
         }
         return Ok(());
     }
-    let selector = crate::container::remove::remove(paths, name)?;
-    say!("container removed {selector}");
+    if name.contains('@') {
+        bail!("use the software name without a selector");
+    }
+    if !crate::recipe::valid_package_name(name) {
+        bail!("invalid software name: {name}");
+    }
+    let entries: Vec<_> = crate::store::layout::list_entries_strict(paths)?
+        .into_iter()
+        .filter(|entry| entry.manifest.plan.metadata.name == name)
+        .collect();
+    if entries.is_empty() {
+        bail!("no store for {name}");
+    }
+    crate::store::remove::validate_active_entry(paths, name, &entries)?;
+    crate::store::remove::remove_entries(paths, &entries)?;
+    say!("store removed {name}");
     Ok(())
-}
-
-/// Routes a remove between the host and an application container.
-pub(crate) fn remove_dispatch(
-    name: String,
-    options: &RemoveOptions,
-    paths: &Paths,
-    db: &mut db::Db,
-) -> Result<()> {
-    if options.container {
-        return container_remove(&name, options, paths);
-    }
-    if options.pending_only && (options.purge || options.force) {
-        bail!(
-            "--pending only drops a staged copy; --purge and --force apply to an installed package"
-        );
-    }
-    if options.pending_only {
-        return install::drop_staged(&name, db);
-    }
-    install::ensure_index(db, paths)?;
-    install::sync_depends(db, paths)?;
-    install::remove(&name, db, paths, options.purge, options.force)
 }

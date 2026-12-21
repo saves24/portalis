@@ -1,8 +1,6 @@
 //! What a build step may touch, and which kernel mechanism enforces it.
 use std::process::{Command, Stdio};
 
-use super::env_flag;
-
 /// Sandbox relaxations declared by the recipe for the current build.
 #[derive(Clone, Default)]
 pub struct SandboxPolicy {
@@ -76,22 +74,24 @@ pub(super) fn network_left_open(network_allowed: bool, confinement: &str) -> boo
     !matches!(confinement, "bubblewrap" | "landlock")
 }
 
-/// The confinement build steps run under on this host.
+/// The confinement build steps run under on this host. Self-developed
+/// Landlock/seccomp isolation is preferred; bubblewrap is a compatibility
+/// fallback only when Landlock is unavailable.
 pub fn build_confinement() -> &'static str {
-    if sandbox_enabled() {
-        "bubblewrap"
-    } else if crate::landlock::available() {
+    if crate::landlock::available() {
         "landlock"
+    } else if sandbox_enabled() {
+        "bubblewrap"
     } else {
         "none"
     }
 }
 
-/// True when build steps are expected to run under bubblewrap.
+/// True when build steps are expected to run under the bubblewrap fallback.
 pub fn sandbox_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        if env_flag("PORTALIS_NO_BWRAP") {
+        if crate::landlock::available() {
             return false;
         }
         // Runs a trivial sandbox to verify bwrap works.

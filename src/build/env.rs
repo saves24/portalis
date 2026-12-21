@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use super::housekeeping::apply_resource_limits;
 use super::source::flag_mappings;
-use super::LocalFlags;
 use crate::paths::Paths;
 use crate::recipe::Recipe;
 use crate::scrub::{scrub_mappings, scrub_paths_enabled, scrub_stage_allowing, LogScrub};
@@ -58,12 +57,7 @@ pub(super) fn base_envs<'a>(
     dep_stores: &[PathBuf],
     deps: &[(String, PathBuf)],
 ) -> Vec<(&'a str, String)> {
-    let mut envs: Vec<(&str, String)> = recipe
-        .build
-        .env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.clone()))
-        .collect();
+    let mut envs: Vec<(&str, String)> = Vec::new();
     envs.push(("DESTDIR", stage.to_string_lossy().to_string()));
     envs.push(("PREFIX", recipe.install.prefix.clone()));
     envs.push(("SRCDIR", srcdir.to_string_lossy().to_string()));
@@ -156,28 +150,8 @@ fn dep_visible(name: &str, dep: &Path, path: &Path) -> String {
     }
 }
 
-/// Compiler flags from the recipe and the local overrides; returns the
-/// effective C and Rust flags for the manifest.
-pub(super) fn compiler_envs<'a>(
-    recipe: &'a Recipe,
-    local: Option<&LocalFlags>,
-    envs: &mut Vec<(&'a str, String)>,
-    scrub_paths: bool,
-    work: &Path,
-) -> (Option<String>, Option<String>) {
-    let eff_cflags = local
-        .and_then(|l| l.cflags.clone())
-        .or_else(|| recipe.build.cflags.clone());
-    let eff_cxxflags = local
-        .and_then(|l| l.cxxflags.clone())
-        .or_else(|| recipe.build.cxxflags.clone());
-    let eff_rustflags = local
-        .and_then(|l| l.rustflags.clone())
-        .or_else(|| recipe.build.rustflags.clone());
-    let join_flags = |base: &Option<String>, extra: &str| match base {
-        Some(value) => format!("{value} {extra}"),
-        None => extra.to_string(),
-    };
+/// Adds path-scrubbing compiler flags for source builds.
+pub(super) fn compiler_envs(envs: &mut Vec<(&str, String)>, scrub_paths: bool, work: &Path) {
     if scrub_paths {
         let flags_map = flag_mappings(work);
         let file_maps = flags_map
@@ -191,43 +165,18 @@ pub(super) fn compiler_envs<'a>(
             .collect::<Vec<_>>()
             .join(" ");
         merge_env(envs, "CPPFLAGS", file_maps.clone());
-        merge_env(envs, "CFLAGS", join_flags(&eff_cflags, &file_maps));
-        merge_env(envs, "CXXFLAGS", join_flags(&eff_cxxflags, &file_maps));
-        merge_env(envs, "RUSTFLAGS", join_flags(&eff_rustflags, &rust_maps));
-    } else {
-        if let Some(v) = &eff_cflags {
-            merge_env(envs, "CFLAGS", v.clone());
-        }
-        if let Some(v) = &eff_cxxflags {
-            merge_env(envs, "CXXFLAGS", v.clone());
-        }
-        if let Some(v) = &eff_rustflags {
-            merge_env(envs, "RUSTFLAGS", v.clone());
-        }
-    }
-    if scrub_paths {
+        merge_env(envs, "CFLAGS", file_maps.clone());
+        merge_env(envs, "CXXFLAGS", file_maps);
+        merge_env(envs, "RUSTFLAGS", rust_maps);
         merge_env(envs, "GOFLAGS", "-trimpath".to_string());
     }
-    if let Some(v) = local.and_then(|l| l.ldflags.clone()) {
-        match envs.iter_mut().find(|(k, _)| *k == "LDFLAGS") {
-            Some((_, existing)) => *existing = format!("{v} {existing}"),
-            None => envs.push(("LDFLAGS", v)),
-        }
-    }
-    (eff_cflags, eff_rustflags)
 }
 
-pub(super) fn refresh_makeflags(envs: &mut Vec<(&str, String)>, recipe: &Recipe) {
+pub(super) fn refresh_makeflags(envs: &mut Vec<(&str, String)>) {
     let Some((_, ldflags)) = envs.iter().find(|(name, _)| *name == "LDFLAGS") else {
         return;
     };
-    let jobs = recipe
-        .build
-        .jobs
-        .parse::<usize>()
-        .ok()
-        .filter(|count| *count > 0)
-        .unwrap_or_else(util::jobs);
+    let jobs = util::jobs();
     let escaped = ldflags.replace(' ', "\\ ");
     let job_flag = if envs
         .iter()
@@ -264,17 +213,11 @@ pub(super) fn scrub_logger(
     (enabled, map, scrub)
 }
 
-pub(super) fn sandbox_policy(
-    recipe: &Recipe,
-    work: &Path,
-    deps: &[(String, PathBuf)],
-) -> util::SandboxPolicy {
-    let mut writable = recipe.build.writable.clone();
-    writable.push(work.to_string_lossy().to_string());
+pub(super) fn sandbox_policy(work: &Path, deps: &[(String, PathBuf)]) -> util::SandboxPolicy {
     util::SandboxPolicy {
-        network: recipe.build.network,
-        writable,
-        read: recipe.build.read.clone(),
+        network: true,
+        writable: vec![work.to_string_lossy().to_string()],
+        read: Vec::new(),
         deps: deps.to_vec(),
         workspace: Some(work.to_path_buf()),
     }
@@ -308,11 +251,10 @@ pub(super) fn check_scrubbed(
     enabled: bool,
     map: &[(String, String)],
     allowed: &[PathBuf],
-    allow_path_leak: bool,
 ) -> Result<()> {
     if enabled {
         let report = scrub_stage_allowing(stage, map, allowed)?;
-        crate::scrub::check_leaks(&report, allow_path_leak)?;
+        crate::scrub::check_leaks(&report)?;
     }
     Ok(())
 }

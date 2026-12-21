@@ -1,0 +1,34 @@
+//! Internal store planning support.
+
+pub(crate) mod accounts;
+pub(crate) mod apk;
+pub(crate) mod arch;
+pub(crate) mod build;
+pub(crate) mod cas;
+pub(crate) mod clean;
+pub(crate) mod command_paths;
+pub(crate) mod deb;
+pub(crate) mod depends;
+pub(crate) mod detect;
+pub(crate) mod elf;
+pub(crate) mod host;
+pub(crate) mod host_integration;
+pub(crate) mod host_status;
+pub(crate) mod install;
+pub(crate) mod launcher;
+pub(crate) mod layout;
+pub(crate) mod lifecycle;
+pub(crate) mod list;
+pub(crate) mod mutation;
+pub(crate) mod payload;
+pub(crate) mod pending_switch;
+pub(crate) mod permissions;
+pub(crate) mod plan;
+pub(crate) mod remove;
+pub(crate) mod root;
+pub(crate) mod rpm;
+pub(crate) mod runtime_status;
+pub(crate) mod source;
+pub(crate) mod switch;
+pub(crate) mod systemd;
+pub(crate) mod verify;

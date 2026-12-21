@@ -7,15 +7,9 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-/// Returns the parallelism the recipe pins, or every core when it pins none.
-fn parallel_jobs(recipe: &Recipe) -> usize {
-    recipe
-        .build
-        .jobs
-        .parse::<usize>()
-        .ok()
-        .filter(|count| *count > 0)
-        .unwrap_or_else(util::jobs)
+/// Returns the configured build parallelism.
+fn parallel_jobs() -> usize {
+    util::jobs()
 }
 
 /// One build-step dispatch: recipe, source, staging and sandbox inputs.
@@ -59,7 +53,7 @@ fn run_autotools(step: BuildStep<'_>) -> Result<()> {
     util::run_logged_as("./configure", &args, srcdir, log, envs, creds, Some(policy))?;
     util::run_logged_as(
         "make",
-        &[format!("-j{}", parallel_jobs(recipe))],
+        &[format!("-j{}", parallel_jobs())],
         srcdir,
         log,
         envs,
@@ -95,7 +89,6 @@ fn run_meson(step: BuildStep<'_>) -> Result<()> {
         build_dir.to_string_lossy().to_string(),
         format!("--prefix={prefix_s}"),
         "--buildtype=release".to_string(),
-        "--wrap-mode=nodownload".to_string(),
     ];
     if !rpath_entries.is_empty() {
         let flags = rpath_entries
@@ -109,7 +102,7 @@ fn run_meson(step: BuildStep<'_>) -> Result<()> {
     }
     setup.extend(recipe.build.args.iter().cloned());
     util::run_logged_as("meson", &setup, srcdir, log, envs, creds, Some(policy))?;
-    let jobs = format!("-j{}", parallel_jobs(recipe));
+    let jobs = format!("-j{}", parallel_jobs());
     util::run_logged_as(
         "ninja",
         &[
@@ -141,6 +134,107 @@ fn run_meson(step: BuildStep<'_>) -> Result<()> {
     )
 }
 
+fn run_cmake(step: BuildStep<'_>) -> Result<()> {
+    let BuildStep {
+        recipe,
+        srcdir,
+        prefix_s,
+        envs,
+        creds,
+        policy,
+        log,
+        ..
+    } = step;
+    let build_dir = srcdir.join("build-portalis");
+    let build_dir_text = build_dir.to_string_lossy().to_string();
+    let mut configure = vec![
+        "-S".to_string(),
+        ".".to_string(),
+        "-B".to_string(),
+        build_dir_text.clone(),
+        format!("-DCMAKE_INSTALL_PREFIX={prefix_s}"),
+    ];
+    configure.extend(recipe.build.args.iter().cloned());
+    util::run_logged_as("cmake", &configure, srcdir, log, envs, creds, Some(policy))?;
+    let jobs = format!("-j{}", parallel_jobs());
+    util::run_logged_as(
+        "cmake",
+        &["--build".to_string(), build_dir_text.clone(), jobs],
+        srcdir,
+        log,
+        envs,
+        creds,
+        Some(policy),
+    )?;
+    util::run_logged_as(
+        "cmake",
+        &[
+            "--install".to_string(),
+            build_dir_text,
+            "--prefix".to_string(),
+            prefix_s,
+        ],
+        srcdir,
+        log,
+        envs,
+        creds,
+        Some(policy),
+    )
+}
+
+fn run_python(step: BuildStep<'_>) -> Result<()> {
+    let BuildStep {
+        recipe,
+        srcdir,
+        stage_s,
+        prefix_s,
+        envs,
+        creds,
+        policy,
+        log,
+        ..
+    } = step;
+    let mut args = vec![
+        "-m".to_string(),
+        "pip".to_string(),
+        "install".to_string(),
+        "--no-deps".to_string(),
+        "--no-build-isolation".to_string(),
+        "--root".to_string(),
+        stage_s,
+        "--prefix".to_string(),
+        prefix_s.clone(),
+    ];
+    args.extend(recipe.build.args.iter().cloned());
+    args.push(".".to_string());
+    util::run_logged_as("python3", &args, srcdir, log, envs, creds, Some(policy))
+}
+
+fn run_go(step: BuildStep<'_>) -> Result<()> {
+    let BuildStep {
+        recipe,
+        srcdir,
+        stage_s,
+        prefix_s,
+        envs,
+        creds,
+        policy,
+        log,
+        ..
+    } = step;
+    let bin_dir = format!("{stage_s}{prefix_s}/bin");
+    fs::create_dir_all(&bin_dir)?;
+    if let Some((uid, gid)) = creds {
+        crate::util::chown_dir(std::path::Path::new(&bin_dir), uid, gid)?;
+    }
+    let mut go_env = envs.to_vec();
+    go_env.push(("GOBIN", bin_dir));
+    let mut args = vec!["install".to_string()];
+    args.extend(recipe.build.args.iter().cloned());
+    args.push("./...".to_string());
+    util::run_logged_as("go", &args, srcdir, log, &go_env, creds, Some(policy))
+}
+
 fn run_cargo(step: BuildStep<'_>) -> Result<()> {
     let BuildStep {
         recipe,
@@ -162,7 +256,7 @@ fn run_cargo(step: BuildStep<'_>) -> Result<()> {
     let mut args = vec!["build".to_string(), "--release".to_string()];
     args.extend(recipe.build.args.iter().cloned());
     let mut cargo_env = envs.to_vec();
-    cargo_env.push(("CARGO_BUILD_JOBS", parallel_jobs(recipe).to_string()));
+    cargo_env.push(("CARGO_BUILD_JOBS", parallel_jobs().to_string()));
     util::run_logged_as("cargo", &args, srcdir, log, &cargo_env, creds, Some(policy))?;
     let root = format!("{stage_s}{prefix_s}");
     let (install_args, skipped) = install_arguments(&root, &recipe.build.args);
@@ -183,12 +277,15 @@ fn run_cargo(step: BuildStep<'_>) -> Result<()> {
 }
 
 pub(crate) fn run_build_steps(step: BuildStep<'_>) -> Result<()> {
-    util::set_jobs(parallel_jobs(step.recipe));
+    util::set_jobs(parallel_jobs());
     let system = step.recipe.build.system.clone();
     match system.as_str() {
         "autotools" => run_autotools(step),
         "meson" => run_meson(step),
         "cargo" => run_cargo(step),
+        "cmake" => run_cmake(step),
+        "python" => run_python(step),
+        "go" => run_go(step),
         "custom" => {
             let BuildStep {
                 recipe,
@@ -293,71 +390,4 @@ fn cargo_declares_a_binary(srcdir: &std::path::Path) -> bool {
 }
 
 #[cfg(test)]
-mod cargo_install_tests {
-    use super::{cargo_declares_a_binary, install_accepts, install_arguments};
-
-    #[test]
-    fn a_bin_section_is_recognised() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("Cargo.toml"),
-            "[package]\nname = \"x\"\n\n[[bin]]\nname = \"x\"\npath = \"src/x.rs\"\n",
-        )
-        .expect("manifest");
-        assert!(cargo_declares_a_binary(dir.path()));
-    }
-
-    #[test]
-    fn a_file_in_src_bin_counts_as_a_binary() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(dir.path().join("src/bin")).expect("src/bin");
-        std::fs::write(dir.path().join("src/bin/tool.rs"), "fn main() {}\n").expect("tool");
-        assert!(cargo_declares_a_binary(dir.path()));
-    }
-
-    #[test]
-    fn a_build_only_flag_is_not_passed_to_install() {
-        assert!(install_accepts("--features=extra"));
-        assert!(install_accepts("--offline"));
-        assert!(!install_accepts("--target-dir=/tmp/x"));
-        assert!(!install_accepts("--release"));
-        assert!(!install_accepts("--locked"));
-    }
-
-    #[test]
-    fn install_tracks_nothing_and_carries_one_locked() {
-        let (args, skipped) = install_arguments("/tmp/root", &["--locked".to_string()]);
-        assert_eq!(args.iter().filter(|a| *a == "--locked").count(), 1);
-        assert!(args.iter().any(|a| a == "--no-track"));
-        assert_eq!(skipped, vec!["--locked".to_string()]);
-    }
-
-    #[test]
-    fn repeated_feature_flags_are_kept() {
-        let (args, skipped) = install_arguments(
-            "/tmp/root",
-            &["--features=a".to_string(), "--features=b".to_string()],
-        );
-        assert_eq!(
-            args.iter().filter(|a| a.starts_with("--features=")).count(),
-            2,
-            "cargo merges repeated feature flags, both must survive: {args:?}"
-        );
-        assert!(skipped.is_empty());
-    }
-
-    #[test]
-    fn a_recipe_feature_flag_reaches_install() {
-        let (args, skipped) = install_arguments("/tmp/root", &["--features=extra".to_string()]);
-        assert!(args.iter().any(|a| a == "--features=extra"));
-        assert!(skipped.is_empty());
-    }
-
-    #[test]
-    fn a_library_without_bins_is_not() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n")
-            .expect("manifest");
-        assert!(!cargo_declares_a_binary(dir.path()));
-    }
-}
+mod cargo_install_tests;

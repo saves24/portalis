@@ -1,85 +1,62 @@
-//! Structured launcher configuration shared by Portalis and pwrap.
-//!
-//! This is intentionally not a bubblewrap command line. The launcher renders
-//! one config document and pwrap is the only program that interprets it.
+//! Structured launcher configuration shared by Portalis and pstratum.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 pub const PROTOCOL: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PwrapConfig {
+pub struct PstratumConfig {
     pub protocol: u32,
     pub root: String,
     pub target: String,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub mounts: Vec<Mount>,
-    #[serde(default)]
-    pub namespace: Namespace,
-    #[serde(default)]
-    pub process: Process,
-    /// Size ceiling for the writable root tmpfs, in MiB. Zero is unlimited.
-    #[serde(default)]
-    pub root_tmpfs_mb: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Mount {
-    ReadOnlyBind { source: String, target: String },
-    ReadWriteBind { source: String, target: String },
-    DevBind { source: String, target: String },
-    Tmpfs {
-        target: String,
-        #[serde(default)]
-        size_mb: u64,
-    },
-    Symlink { target: String, link: String },
-    Dev { target: String },
-    Proc { target: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Namespace {
-    pub user: bool,
-    pub pid: bool,
-    pub ipc: bool,
-    pub uts: bool,
-    pub cgroup: bool,
-    /// True keeps the host network namespace.
-    pub network: bool,
-}
-
-impl Default for Namespace {
-    fn default() -> Self {
-        Self {
-            user: true,
-            pid: true,
-            ipc: true,
-            uts: true,
-            cgroup: true,
-            network: true,
-        }
+/// Returns the stable directory key for one store root under `/run/portalis/views`.
+pub fn store_view_key(store_root: &Path) -> String {
+    let name = store_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("store");
+    let sanitized: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '@') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "store".to_string()
+    } else {
+        sanitized
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Process {
-    pub new_session: bool,
-    pub die_with_parent: bool,
-    #[serde(default)]
-    pub chdir: Option<String>,
+/// Host-visible base used by the systemd BindPaths integration.
+pub fn logical_view_base() -> &'static str {
+    "/run/portalis/views"
 }
 
-impl Default for Process {
-    fn default() -> Self {
-        Self {
-            new_session: true,
-            die_with_parent: true,
-            chdir: None,
-        }
+/// View base for this process, respecting PORTALIS_ROOT for isolated tests.
+fn root_override() -> Option<std::ffi::OsString> {
+    let real_uid = unsafe { libc::getuid() };
+    let effective_uid = unsafe { libc::geteuid() };
+    if effective_uid != real_uid && real_uid != 0 {
+        return None;
     }
+    std::env::var_os("PORTALIS_ROOT").filter(|root| !root.is_empty())
+}
+
+pub fn view_base() -> PathBuf {
+    match root_override() {
+        Some(root) => PathBuf::from(root).join("run/portalis/views"),
+        None => PathBuf::from(logical_view_base()),
+    }
+}
+
+pub fn store_view_dir(store_root: &Path) -> PathBuf {
+    view_base().join(store_view_key(store_root))
 }

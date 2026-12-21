@@ -18,16 +18,6 @@ pub struct BuildOutcome {
     pub log_path: PathBuf,
 }
 
-/// Build parameters from appconfig/<package>/build.conf.
-#[derive(Debug, Default, Clone)]
-pub struct LocalFlags {
-    pub cflags: Option<String>,
-    pub cxxflags: Option<String>,
-    pub rustflags: Option<String>,
-    pub ldflags: Option<String>,
-    pub bytes: Vec<u8>,
-}
-
 /// The inputs of one prebuilt package import.
 pub(crate) struct BinaryJob<'a> {
     pub(crate) recipe: &'a Recipe,
@@ -41,29 +31,16 @@ pub(crate) struct BinaryJob<'a> {
     pub(crate) work: &'a Path,
     pub(crate) scrub_paths: bool,
     pub(crate) scrub_map: &'a [(String, String)],
-    pub(crate) local: Option<&'a LocalFlags>,
-    pub(crate) allow_path_leak: bool,
     pub(crate) log: &'a mut std::fs::File,
 }
 
 /// Store identity schema version.
 pub(crate) const STORE_IDENTITY_SCHEMA: u32 = 7;
 
-pub(crate) fn recipe_hash(
-    recipe: &Recipe,
-    local: Option<&LocalFlags>,
-    dep_stores: &[PathBuf],
-    scrub: bool,
-) -> Result<String> {
+pub(crate) fn recipe_hash(recipe: &Recipe, dep_stores: &[PathBuf], scrub: bool) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     // Hashes fields that affect the store contents.
-    let patches: Vec<(&str, &str, bool)> = recipe
-        .build
-        .patches
-        .iter()
-        .map(|patch| (patch.file.as_str(), patch.content.as_str(), patch.optional))
-        .collect();
     hasher.update(serde_json::to_vec(&serde_json::json!({
         "package": &recipe.package,
         "kind": &recipe.source.kind,
@@ -71,19 +48,9 @@ pub(crate) fn recipe_hash(
         "source_dir": &recipe.source.dir,
         "system": &recipe.build.system,
         "args": &recipe.build.args,
-        "cflags": &recipe.build.cflags,
-        "cxxflags": &recipe.build.cxxflags,
-        "rustflags": &recipe.build.rustflags,
-        "isolation": &recipe.build.isolation,
-        "env": &recipe.build.env,
-        "network": &recipe.build.network,
-        "writable": &recipe.build.writable,
-        "read": &recipe.build.read,
-        "patches": &patches,
         "setuid": &recipe.install.setuid,
         "setgid": &recipe.install.setgid,
         "prefix": &recipe.install.prefix,
-        "deps_ignore": &recipe.install.deps_ignore,
     }))?);
     // Includes the store identity schema.
     hasher.update(b"identity-schema\0");
@@ -118,10 +85,6 @@ pub(crate) fn recipe_hash(
     for dep in deps {
         hasher.update(dep.as_bytes());
         hasher.update(b"\0");
-    }
-    if let Some(flags) = local {
-        hasher.update(b"local\0");
-        hasher.update(&flags.bytes);
     }
     Ok(hasher
         .finalize()
