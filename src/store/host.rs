@@ -885,9 +885,11 @@ pub(crate) struct HostLibraryIndex;
 /// directories.
 pub(crate) fn host_libraries() -> Result<Vec<PathBuf>> {
     let mut paths = std::collections::BTreeSet::new();
-    for path in crate::elf::ldconfig_libraries().into_values() {
-        if let Some(path) = canonical_library_path(Path::new(&path)) {
-            paths.insert(path);
+    for candidate_paths in crate::elf::ldconfig_library_candidates().into_values() {
+        for path in candidate_paths {
+            if let Some(path) = canonical_library_path(Path::new(&path)) {
+                paths.insert(path);
+            }
         }
     }
     for directory in ["/lib", "/usr/lib", "/lib64", "/usr/lib64", "/usr/local/lib"] {

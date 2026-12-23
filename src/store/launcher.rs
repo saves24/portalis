@@ -67,13 +67,24 @@ fn pstratum_script(
     if json.lines().any(|line| line == "PORTALIS_PSTRATUM_CONFIG") {
         bail!("the pstratum configuration contains the heredoc terminator");
     }
+    let root_export = match runtime.root_override.as_ref() {
+        Some(root) => {
+            let text = root.to_string_lossy().to_string();
+            if text.contains('\n') || text.contains('\r') || text.contains('\0') {
+                bail!("a pstratum root override contains a line break or NUL byte");
+            }
+            format!("export PORTALIS_ROOT={}\n", shell_quote(&text))
+        }
+        None => String::new(),
+    };
     Ok(format!(
         "#!/bin/sh\n# moirse launcher for {pkg} in store {store}; reinstall to refresh\n# portalis-store-id={store}\n# runtime=pstratum ({})\n# pstratum reads one structured config from fd 3\nset -eu\n\
-         root={root}\npstratum={pstratum}\ntarget={target}\n{archived}\nexec 3<<'PORTALIS_PSTRATUM_CONFIG'\n{json}\nPORTALIS_PSTRATUM_CONFIG\nexec \"$pstratum\" /dev/fd/3 -- \"$target\" \"$@\"\n",
+         root={root}\npstratum={pstratum}\ntarget={target}\n{root_export}{archived}\nexec 3<<'PORTALIS_PSTRATUM_CONFIG'\n{json}\nPORTALIS_PSTRATUM_CONFIG\nexec \"$pstratum\" /dev/fd/3 -- \"$target\" \"$@\"\n",
         runtime.version_text(),
         root = shell_quote(&root_text),
         pstratum = shell_quote(&pstratum),
         target = shell_quote(target),
+        root_export = root_export,
         archived = ARCHIVED_GUARD,
     ))
 }

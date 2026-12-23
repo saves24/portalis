@@ -14,6 +14,31 @@ pub(crate) fn clean(paths: &Paths, yes: bool) -> Result<()> {
             manifest_problems.join("; ")
         );
     }
+    let stale = super::runtime_status::stale_records(paths)?;
+    if stale.is_empty() {
+        // nothing stale in this scope
+    } else if yes {
+        for (path, _) in &stale {
+            std::fs::remove_file(path)
+                .with_context(|| format!("removing {}", path.display()))?;
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            say!("removed  stale runtime record {name}");
+        }
+        say!("removed {} stale runtime record(s)", stale.len());
+    } else {
+        for (path, reason) in &stale {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            say!("stale    {name} ({reason})");
+        }
+        say!("would remove {} stale runtime record(s)", stale.len());
+        say!("re-run with --yes to delete");
+    }
     let entries = layout::list_entries(paths)?;
     if entries.is_empty() {
         say!("no stores");

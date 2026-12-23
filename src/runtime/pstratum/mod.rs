@@ -10,6 +10,7 @@ mod protocol;
 
 mod config;
 mod group_runtime;
+mod protection;
 #[path = "../isolation.rs"]
 mod isolation;
 mod store_manifest;
@@ -24,6 +25,31 @@ use std::path::{Component, Path, PathBuf};
 
 const MAX_CONFIG: u64 = 1024 * 1024;
 const CONFIG_FD: &str = "/dev/fd/3";
+
+static PENDING_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn record_signal(signal: libc::c_int) {
+    PENDING_SIGNAL.store(signal, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn install_signal_handler(signal: libc::c_int, handler: extern "C" fn(libc::c_int)) {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler as *const () as usize;
+        action.sa_flags = 0;
+        libc::sigemptyset(&mut action.sa_mask);
+        let _ = libc::sigaction(signal, &action, std::ptr::null_mut());
+    }
+}
+
+fn install_parent_signal_handlers() {
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+    }
+    install_signal_handler(libc::SIGTERM, record_signal);
+    install_signal_handler(libc::SIGHUP, record_signal);
+}
 
 fn main() {
     match run() {
@@ -106,6 +132,9 @@ fn run_host_view(
     let privileged_target = metadata
         .as_ref()
         .is_some_and(store_manifest::ExecutionMetadata::has_privilege);
+    if privileged_target && unsafe { libc::geteuid() } != 0 {
+        bail!("user-scope containers cannot run privileged store targets");
+    }
     let privileged_invocation = unsafe { libc::geteuid() } == 0 && unsafe { libc::getuid() } != 0;
     view::select_and_prepare(&root)?;
     let dependency_roots = view::dependency_layer_roots(&root)?;
@@ -198,44 +227,147 @@ fn run_host_view(
         }
     };
     let _keep_files = &keep_files;
-    drop_to_invoking_identity()?;
-    let error = command.exec();
-    Err(anyhow::anyhow!(
-        "{}",
-        crate::lsm::explain_failure(&format!("executing {target}"), &error)
-    ))
-}
+    let limits = protection::runtime_limits();
+    protection::sanitize_environment(&mut command);
+    install_parent_signal_handlers();
+    unsafe {
+        command.pre_exec(move || {
+            for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+                if libc::signal(sig, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            let real_uid = libc::getuid();
+            let effective_uid = libc::geteuid();
+            if effective_uid == 0 && real_uid != 0 {
+                let real_gid = libc::getgid();
+                const PR_CAP_AMBIENT: libc::c_int = 47;
+                const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
+                let _ = libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+                if libc::setgroups(1, &real_gid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setresgid(real_gid, real_gid, real_gid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setresuid(real_uid, real_uid, real_uid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            protection::apply_child_protections(limits, privileged_target)?;
+            Ok(())
+        });
+    }
 
-fn drop_to_invoking_identity() -> Result<()> {
-    let real_uid = unsafe { libc::getuid() };
-    let effective_uid = unsafe { libc::geteuid() };
-    if effective_uid != 0 || real_uid == 0 {
-        return Ok(());
+    let child = command.spawn().map_err(|error| {
+        anyhow::anyhow!(
+            "{}",
+            crate::lsm::explain_failure(&format!("spawning {target}"), &error)
+        )
+    })?;
+    let child_pid = child.id();
+    let starttime = protocol::proc_starttime(child_pid).unwrap_or_default();
+    let uid = unsafe { libc::getuid() } as u32;
+    let gid = unsafe { libc::getgid() } as u32;
+    let mut record = protocol::new_run_record(
+        &root,
+        target,
+        std::process::id(),
+        child_pid,
+        starttime,
+        uid,
+        gid,
+    );
+    record.protections = protection::protection_labels(limits, privileged_target);
+    if let Err(error) = protocol::write_run_record(&root, &record) {
+        eprintln!("pstratum: warning: cannot write initial run record: {error}");
     }
-    let real_gid = unsafe { libc::getgid() };
-    let effective_gid = unsafe { libc::getegid() };
-    const PR_CAP_AMBIENT: libc::c_int = 47;
-    const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
-    let _ = unsafe { libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
-    if unsafe { libc::setgroups(1, &real_gid) } != 0 {
-        bail!(
-            "cannot clear supplementary groups for invoking group {real_gid}: {}",
-            std::io::Error::last_os_error()
-        );
+
+    let mut status: libc::c_int = 0;
+    loop {
+        let waited =
+            unsafe { libc::waitpid(child_pid as i32, &mut status, libc::WUNTRACED | libc::WCONTINUED) };
+        if waited == child_pid as i32 {
+            if libc::WIFSTOPPED(status) {
+                let signal = libc::WSTOPSIG(status);
+                record.state = "stopped".into();
+                record.reason = Some(format!("stopped by signal SIG{signal}"));
+                record.updated_at_ms = protocol::now_ms();
+                if let Err(error) = protocol::write_run_record(&root, &record) {
+                    eprintln!("pstratum: warning: cannot write stopped run record: {error}");
+                }
+                continue;
+            }
+            if libc::WIFCONTINUED(status) {
+                record.state = "running".into();
+                record.reason = None;
+                record.updated_at_ms = protocol::now_ms();
+                if let Err(error) = protocol::write_run_record(&root, &record) {
+                    eprintln!("pstratum: warning: cannot write running run record: {error}");
+                }
+                continue;
+            }
+            if libc::WIFEXITED(status) {
+                let code = libc::WEXITSTATUS(status);
+                if code == 0 {
+                    record.state = "exited".into();
+                    record.exit_code = Some(0);
+                    record.signal = None;
+                    record.reason = None;
+                } else {
+                    record.state = "failed".into();
+                    record.exit_code = Some(code);
+                    record.signal = None;
+                    record.reason = Some(format!("exit code {code}"));
+                }
+                record.updated_at_ms = protocol::now_ms();
+                if let Err(error) = protocol::write_run_record(&root, &record) {
+                    eprintln!("pstratum: warning: cannot write exited run record: {error}");
+                }
+                return Ok(code);
+            }
+            if libc::WIFSIGNALED(status) {
+                let signal = libc::WTERMSIG(status);
+                record.state = "failed".into();
+                record.exit_code = None;
+                record.signal = Some(signal);
+                record.reason = Some(format!("killed by signal {signal}"));
+                record.updated_at_ms = protocol::now_ms();
+                if let Err(error) = protocol::write_run_record(&root, &record) {
+                    eprintln!("pstratum: warning: cannot write failed run record: {error}");
+                }
+                unsafe {
+                    libc::signal(signal, libc::SIG_DFL);
+                    libc::raise(signal);
+                }
+                return Ok(128 + signal);
+            }
+            record.state = "failed".into();
+            record.reason = Some(format!("unexpected wait status {status}"));
+            record.updated_at_ms = protocol::now_ms();
+            if let Err(error) = protocol::write_run_record(&root, &record) {
+                eprintln!("pstratum: warning: cannot write failed run record: {error}");
+            }
+            return Ok(1);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EINTR) {
+            let pending = PENDING_SIGNAL.swap(0, std::sync::atomic::Ordering::Relaxed);
+            if pending != 0 && unsafe { libc::kill(child_pid as i32, 0) } == 0 {
+                unsafe { libc::kill(child_pid as i32, pending) };
+            }
+            continue;
+        }
+        record.state = "failed".into();
+        record.reason = Some(format!("waitpid failed: {error}"));
+        record.updated_at_ms = protocol::now_ms();
+        if let Err(write_error) = protocol::write_run_record(&root, &record) {
+            eprintln!("pstratum: warning: cannot write failed run record: {write_error}");
+        }
+        return Err(anyhow::anyhow!(
+            "waiting for child process {child_pid}: {error}"
+        ));
     }
-    if effective_gid != real_gid && unsafe { libc::setresgid(real_gid, real_gid, real_gid) } != 0 {
-        bail!(
-            "cannot drop to invoking group identity {real_gid}: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    if unsafe { libc::setresuid(real_uid, real_uid, real_uid) } != 0 {
-        bail!(
-            "cannot drop to invoking user identity {real_uid}: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    Ok(())
 }
 
 fn prepare_privileged_executable(

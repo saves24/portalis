@@ -75,19 +75,23 @@ pub(super) fn normalize_owner(
             }
         }
         let fd = handle.as_raw_fd();
-        // Safety: fd is an open descriptor for the entry and stays alive
-        // through both calls.
-        if unsafe { libc::fchown(fd, 0, group) } != 0 {
-            bail!(
-                "setting the owner of {}: {}",
-                entry.path().display(),
-                std::io::Error::last_os_error()
-            );
-        }
         let declared_suid = allowed_setuid
             .iter()
             .any(|p| normalize_relative(p) == relative);
         let declared_sgid = groups.contains_key(&relative);
+        if unsafe { libc::geteuid() } == 0 {
+            // Safety: fd is an open descriptor for the entry and stays alive
+            // through both calls.
+            if unsafe { libc::fchown(fd, 0, group) } != 0 {
+                bail!(
+                    "setting the owner of {}: {}",
+                    entry.path().display(),
+                    std::io::Error::last_os_error()
+                );
+            }
+        } else if declared_suid || declared_sgid {
+            bail!("user scope cannot build setuid/setgid targets; use system/root scope");
+        }
         if meta.file_type().is_file() {
             // privileged bits apply only where the recipe declares them
             let had_bits = meta.mode() & 0o6000 != 0;

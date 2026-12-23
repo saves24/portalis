@@ -424,7 +424,13 @@ fn extra_capability_problems(root: &Path, plan: &StorePlan, store_label: &str) -
     problems
 }
 
-fn check_metadata(root: &Path, plan: &StorePlan, store_id: &str, problems: &mut Vec<String>) {
+fn check_metadata(
+    root: &Path,
+    plan: &StorePlan,
+    store_id: &str,
+    problems: &mut Vec<String>,
+    user_scope: bool,
+) {
     for (target, (uid, gid, mtime)) in &plan.owners {
         if is_root_target(target) {
             continue;
@@ -447,7 +453,13 @@ fn check_metadata(root: &Path, plan: &StorePlan, store_id: &str, problems: &mut 
                 continue;
             }
         };
-        if metadata.uid() != *uid || metadata.gid() != *gid {
+        let owner_matches = if user_scope {
+            metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.gid() == unsafe { libc::getegid() }
+        } else {
+            metadata.uid() == *uid && metadata.gid() == *gid
+        };
+        if !owner_matches {
             problems.push(format!(
                 "STORE {store_id}: {} has owner {}:{}, manifest requires {}:{}",
                 layout::printable(target),
@@ -590,7 +602,7 @@ fn check_host_integration(
     }
     let live = paths.under_path(Path::new(&target));
     if let Ok(metadata) = std::fs::symlink_metadata(&live) {
-        if metadata.uid() != 0 {
+        if !paths.is_user() && metadata.uid() != 0 {
             problems.push(format!(
                 "STORE {} host integration {} must be owned by root",
                 store_id,
@@ -857,9 +869,10 @@ pub(crate) fn inspect(paths: &Paths) -> Result<Vec<String>> {
                 continue;
             }
         }
-        if let Err(error) =
-            crate::store::permissions::validate_plan_permissions(&store.manifest.plan)
-        {
+        if let Err(error) = crate::store::permissions::validate_plan_permissions_scope(
+            &store.manifest.plan,
+            paths.is_user(),
+        ) {
             problems.push(format!(
                 "STORE {} has unsafe install permissions: {error:#}",
                 store.id
@@ -909,7 +922,7 @@ pub(crate) fn inspect(paths: &Paths) -> Result<Vec<String>> {
                 ));
             }
         }
-        check_metadata(root, &store.manifest.plan, &store.id, &mut problems);
+        check_metadata(root, &store.manifest.plan, &store.id, &mut problems, paths.is_user());
         if !store.archived {
             let active = layout::active_id(paths, &store.manifest.plan.metadata.name)?;
             let shared_launcher = layout::launcher_path(paths, &store.manifest);

@@ -69,7 +69,7 @@ pub(crate) fn install(
         .tempdir_in(layout::stores(paths))
         .with_context(|| "creating a store staging directory")?;
     let cas = CasStore::new(layout::cas(paths));
-    let mut plan = build::build(archive, host, &cas, &staging.path().join("root"))?;
+    let mut plan = build::build(archive, host, &cas, &staging.path().join("root"), paths.is_user())?;
     let lifecycle =
         crate::store::lifecycle::inspect_debian(archive, &metadata.name, &metadata.version)?;
     plan.package_lifecycle = vec![lifecycle];
@@ -133,7 +133,7 @@ pub(crate) fn finish_plan(
     plan.normalize_privileges()?;
     add_links(&mut plan)?;
     plan::add_usrmerge_host_links(&mut plan)?;
-    root::assemble(&plan, &cas, &staging.path().join("root"))?;
+    root::assemble_scope(&plan, &cas, &staging.path().join("root"), paths.is_user())?;
     crate::store::lifecycle::execute_install(paths, &mut plan, &staging.path().join("root"), mode)?;
     let entry = find_entry(&plan);
     let commit_started = std::time::Instant::now();

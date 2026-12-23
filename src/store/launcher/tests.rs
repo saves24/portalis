@@ -11,6 +11,7 @@ fn pstratum_launcher_uses_host_view_configuration() {
     let selection = RuntimeSelection {
         path: std::path::PathBuf::from("/portalis/runtime/pstratum"),
         version: Some("test".into()),
+        root_override: None,
     };
     let text =
         pstratum_script(&selection, "work", "tool", dir.path(), "/usr/bin/tool").expect("script");

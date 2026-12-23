@@ -9,7 +9,16 @@ use super::cas::CasStore;
 use super::plan::{PlanEntryKind, StorePlan};
 
 pub(crate) fn assemble(plan: &StorePlan, cas: &CasStore, root: &Path) -> Result<()> {
-    super::permissions::validate_plan_permissions(plan)?;
+    assemble_scope(plan, cas, root, false)
+}
+
+pub(crate) fn assemble_scope(
+    plan: &StorePlan,
+    cas: &CasStore,
+    root: &Path,
+    user_scope: bool,
+) -> Result<()> {
+    super::permissions::validate_plan_permissions_scope(plan, user_scope)?;
     cas.ensure_private_storage()?;
     let mut verified_dirs = std::collections::HashSet::new();
     ensure_directory_tree_cached(root, &mut verified_dirs)?;
@@ -129,7 +138,7 @@ pub(crate) fn assemble(plan: &StorePlan, cas: &CasStore, root: &Path) -> Result<
             metadata.file_type().is_symlink(),
         )?;
     }
-    super::permissions::validate_assembled_permissions(plan, root)?;
+    super::permissions::validate_assembled_permissions_scope(plan, root, user_scope)?;
     crate::file_capability::ensure_tree_absent(root, "assembled store")?;
     Ok(())
 }

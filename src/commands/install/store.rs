@@ -1,6 +1,6 @@
 use super::report;
 use super::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Picks the host package index for a prebuilt Debian archive.
 fn deb_store_host(paths: &Paths) -> Box<dyn crate::store::host::HostIndex + '_> {
@@ -75,8 +75,7 @@ fn detect_runtime_dependencies(
     outcome: &crate::build::BuildOutcome,
 ) -> Result<Vec<String>> {
     let host = source_store_host(paths);
-    let libraries = crate::elf::ldconfig_libraries();
-    let mut library_names = std::collections::BTreeSet::new();
+    let candidates = crate::elf::ldconfig_library_candidates();
     let mut interpreters = std::collections::BTreeSet::new();
     for entry in walkdir::WalkDir::new(&outcome.store_path)
         .follow_links(false)
@@ -95,14 +94,19 @@ fn detect_runtime_dependencies(
             }
             continue;
         };
-        library_names.extend(info.needed);
+        for name in &info.needed {
+            let base = Path::new(name)
+                .file_name()
+                .and_then(|part| part.to_str())
+                .unwrap_or(name);
+            if let Some(path) =
+                crate::elf::find_ldconfig_library(&candidates, name, base, info.bits, info.machine)
+            {
+                interpreters.insert(path);
+            }
+        }
         if let Some(interpreter) = info.interpreter {
             interpreters.insert(PathBuf::from(interpreter));
-        }
-    }
-    for name in library_names {
-        if let Some(path) = libraries.get(&name) {
-            interpreters.insert(PathBuf::from(path));
         }
     }
     let mut packages = std::collections::BTreeSet::new();
@@ -157,7 +161,7 @@ fn materialize_host_dependency(
         .prefix(&format!("{name}-"))
         .tempdir_in(&base)?;
     let root = directory.keep();
-    crate::store::root::assemble(&plan, &cas, &root)?;
+    crate::store::root::assemble_scope(&plan, &cas, &root, paths.is_user())?;
     let mut depends: Vec<String> = package
         .depends
         .iter()
@@ -258,10 +262,6 @@ fn install_source_store_mode(
     target: String,
     upgrade: bool,
 ) -> Result<()> {
-    let input = std::path::Path::new(&target);
-    if input.is_file() && !crate::derive::has_archive_suffix(&target) && crate::elf::is_elf(input) {
-        bail!("a bare ELF executable cannot be installed into a store");
-    }
     let names = InstallNames::default();
     let ResolvedInstall {
         name: _name,
@@ -577,7 +577,7 @@ fn ensure_store_upgrade(
     if current.manifest.archive_sha256 == next_digest {
         bail!("{name} already has this archive installed");
     }
-    let users = crate::proc::processes_using(&current.path)?;
+    let users = crate::proc::processes_using_scoped(&current.path, paths.is_user())?;
     if !users.is_empty() {
         let who: Vec<String> = users
             .iter()

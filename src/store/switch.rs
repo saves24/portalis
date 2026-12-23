@@ -310,7 +310,7 @@ pub(crate) fn switch(paths: &Paths, selector: &str) -> Result<String> {
     }
     if entry.archived {
         if let Some(previous) = &previous {
-            let users = crate::proc::processes_using(&previous.path)?;
+            let users = crate::proc::processes_using_scoped(&previous.path, paths.is_user())?;
             if !users.is_empty() {
                 super::pending_switch::record(paths, &deferred_selector)?;
                 let who: Vec<String> = users

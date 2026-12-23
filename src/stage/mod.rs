@@ -56,10 +56,16 @@ pub(crate) fn expose_etc(store_path: &Path, name: &str, paths: &Paths) -> Result
 
 /// The account that unpacks archives and applies patches.
 pub(crate) fn unpack_user() -> Option<(u32, u32)> {
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
     Some((util::BUILD_UID, util::BUILD_GID))
 }
 
 pub(crate) fn build_user() -> Option<(u32, u32)> {
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
     // root is the account inside the bubblewrap namespaces. Every other
     // confinement runs in the host namespaces with the lowered account.
     if util::sandbox_enabled() {

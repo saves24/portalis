@@ -63,7 +63,7 @@ pub(super) fn suffix_of(file_name: &str) -> Option<&'static str> {
 
 /// Strips the platform tail of a downloaded program name, for example
 /// `-linux-amd64`, `-linux-arm64`, or `-x86_64-unknown-linux-gnu`.
-fn strip_platform_suffix(stem: &str) -> &str {
+pub(super) fn strip_platform_suffix(stem: &str) -> &str {
     let mut rest = stem;
     for suffix in ["-gnu", "-musl"] {
         if let Some(head) = rest.strip_suffix(suffix) {

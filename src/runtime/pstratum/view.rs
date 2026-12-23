@@ -37,7 +37,7 @@ fn validate_view_paths(base: &Path, dir: &Path) -> Result<()> {
                 ancestor.display()
             );
         }
-        if metadata.uid() != 0 {
+        if !super::config::owner_allowed(metadata.uid()) {
             bail!(
                 "view base ancestor must be root-owned: {}",
                 ancestor.display()
@@ -52,7 +52,7 @@ fn validate_view_paths(base: &Path, dir: &Path) -> Result<()> {
     if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
         bail!("shared view path {} is not a real directory", dir.display());
     }
-    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+    if !super::config::owner_allowed(metadata.uid()) || metadata.mode() & 0o022 != 0 {
         bail!(
             "shared view path {} must be root-owned and not writable",
             dir.display()
@@ -186,6 +186,9 @@ fn verify_non_root_view(root: &Path) -> Result<()> {
 }
 
 pub(crate) fn select_and_prepare(root: &Path) -> Result<()> {
+    if super::config::user_scope() {
+        return Ok(());
+    }
     let root = fs::canonicalize(root)
         .with_context(|| format!("resolving store root {}", root.display()))?;
     if unsafe { libc::geteuid() } != 0 {
@@ -309,9 +312,9 @@ fn read_layer_manifest(root: &Path) -> Result<Option<LayerManifest>> {
     if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
         bail!("store manifest is not a regular file: {}", path.display());
     }
-    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+    if !super::config::owner_allowed(metadata.uid()) || metadata.mode() & 0o022 != 0 {
         bail!(
-            "store manifest must be root-owned and not group/other writable: {}",
+            "store manifest must be owned by the scope owner and not group/other writable: {}",
             path.display()
         );
     }
@@ -344,9 +347,9 @@ fn validate_layer_root(path: &Path, id: &str) -> Result<PathBuf> {
             path.display()
         );
     }
-    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+    if !super::config::owner_allowed(metadata.uid()) || metadata.mode() & 0o022 != 0 {
         bail!(
-            "dependency layer must be root-owned and not writable: {}",
+            "dependency layer must be owned by the scope owner and not writable: {}",
             path.display()
         );
     }
@@ -693,7 +696,11 @@ fn apply_existing_shared_view(
                     std::ptr::null(),
                     destination_c.as_ptr(),
                     std::ptr::null(),
-                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                    libc::MS_BIND
+                        | libc::MS_REMOUNT
+                        | libc::MS_RDONLY
+                        | libc::MS_NOSUID
+                        | libc::MS_NODEV,
                     std::ptr::null(),
                 )
             } != 0
@@ -794,7 +801,7 @@ fn mount_writable_overlay_at(
             source.as_ptr(),
             target.as_ptr(),
             fstype.as_ptr(),
-            0,
+            libc::MS_NOSUID | libc::MS_NODEV,
             options.as_ptr().cast(),
         )
     } != 0
@@ -849,7 +856,7 @@ fn mount_overlay_at(layers: &[PathBuf], host: &Path, target: &Path) -> Result<()
             source.as_ptr(),
             target.as_ptr(),
             fstype.as_ptr(),
-            libc::MS_RDONLY,
+            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
             options.as_ptr().cast(),
         )
     } != 0
@@ -901,7 +908,7 @@ impl ViewLock {
             .open(&path)
             .with_context(|| format!("opening view lock {}", path.display()))?;
         let metadata = file.metadata()?;
-        if !metadata.file_type().is_file() || metadata.uid() != 0 {
+        if !metadata.file_type().is_file() || !super::config::owner_allowed(metadata.uid()) {
             bail!(
                 "view lock {} is not a root-owned regular file",
                 path.display()
@@ -930,7 +937,7 @@ fn view_base_checked() -> Result<PathBuf> {
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             bail!("view base {} is not a real directory", base.display());
         }
-        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        if !super::config::owner_allowed(metadata.uid()) || metadata.mode() & 0o022 != 0 {
             bail!(
                 "view base {} must be root-owned and not group/other writable",
                 base.display()
@@ -956,7 +963,7 @@ fn read_view_state(dir: &Path) -> Result<SharedViewState> {
         .with_context(|| format!("reading view state {}", path.display()))?;
     if metadata.file_type().is_symlink()
         || !metadata.file_type().is_file()
-        || metadata.uid() != 0
+        || !super::config::owner_allowed(metadata.uid())
         || metadata.mode() & 0o022 != 0
     {
         bail!(

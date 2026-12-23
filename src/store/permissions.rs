@@ -116,6 +116,7 @@ fn validate_policy(
     mode: u32,
     uid: u32,
     critical: &BTreeSet<String>,
+    user_scope: bool,
 ) -> Result<()> {
     if matches!(kind, PlanEntryKind::Symlink { .. }) {
         return Ok(());
@@ -124,10 +125,11 @@ fn validate_policy(
         return Ok(());
     }
     if SYSTEM_ROOTS.contains(&target) {
-        if uid != 0 {
+        let current_uid = unsafe { libc::geteuid() };
+        if uid != 0 && !(user_scope && uid == current_uid) {
             bail!("store system directory {target} must be owned by root (uid {uid})");
         }
-        if mode & 0o022 != 0 {
+        if !user_scope && mode & 0o022 != 0 {
             bail!(
                 "store system directory {target} must not be group/other writable (mode {mode:o})"
             );
@@ -297,6 +299,26 @@ fn validate_assembled_privileged_ancestors(plan: &StorePlan, root: &Path) -> Res
 }
 
 pub(crate) fn validate_plan_permissions(plan: &StorePlan) -> Result<()> {
+    validate_plan_permissions_scope(plan, false)
+}
+
+pub(crate) fn validate_plan_permissions_scope(plan: &StorePlan, user_scope: bool) -> Result<()> {
+    if user_scope {
+        let privileged: Vec<String> = plan
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.declared_special_mode().is_some() || entry.original_capability.is_some()
+            })
+            .map(|entry| entry.target.clone())
+            .collect();
+        if !privileged.is_empty() {
+            bail!(
+                "user scope cannot install setuid/setgid or capability targets ({}); use system/root scope",
+                privileged.join(", ")
+            );
+        }
+    }
     validate_declared_capabilities(plan)?;
     validate_privileged_entries(plan)?;
     validate_plan_privileged_ancestors(plan)?;
@@ -310,12 +332,20 @@ pub(crate) fn validate_plan_permissions(plan: &StorePlan) -> Result<()> {
             .get(&entry.target)
             .map(|(uid, _, _)| *uid)
             .unwrap_or(0);
-        validate_policy(&entry.target, &entry.kind, entry.mode, uid, &critical)?;
+        validate_policy(&entry.target, &entry.kind, entry.mode, uid, &critical, user_scope)?;
     }
     Ok(())
 }
 
 pub(crate) fn validate_assembled_permissions(plan: &StorePlan, root: &Path) -> Result<()> {
+    validate_assembled_permissions_scope(plan, root, false)
+}
+
+pub(crate) fn validate_assembled_permissions_scope(
+    plan: &StorePlan,
+    root: &Path,
+    user_scope: bool,
+) -> Result<()> {
     validate_declared_capabilities(plan)?;
     validate_privileged_entries(plan)?;
     validate_assembled_privileged_ancestors(plan, root)?;
@@ -351,6 +381,7 @@ pub(crate) fn validate_assembled_permissions(plan: &StorePlan, root: &Path) -> R
             metadata.mode() & 0o7777,
             metadata.uid(),
             &critical,
+            user_scope,
         )?;
     }
     let known: BTreeSet<&str> = plan
@@ -379,6 +410,7 @@ pub(crate) fn validate_assembled_permissions(plan: &StorePlan, root: &Path) -> R
             metadata.mode() & 0o7777,
             metadata.uid(),
             &critical,
+            user_scope,
         )?;
     }
     Ok(())

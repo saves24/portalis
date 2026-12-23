@@ -68,6 +68,68 @@ fn launcher_backups_for(paths: &Paths, paths_to_backup: &[PathBuf]) -> Result<Ve
     Ok(backups)
 }
 
+fn validate_user_scope_plan(
+    paths: &Paths,
+    plan: &StorePlan,
+    detected: &crate::store::detect::RuntimeCapability,
+) -> Result<()> {
+    if !paths.is_user() {
+        return Ok(());
+    }
+    let privileged: Vec<String> = plan
+        .privileged_entries()
+        .into_iter()
+        .map(|entry| entry.target.clone())
+        .collect();
+    if !privileged.is_empty() {
+        bail!(
+            "user scope cannot install setuid/setgid or capability targets ({})；请在 system/root 作用域安装",
+            privileged.join(", ")
+        );
+    }
+    if plan.package_lifecycle.iter().any(|lifecycle| {
+        !lifecycle.scripts.is_empty()
+            || !lifecycle.triggers.is_empty()
+            || !lifecycle.intercepted_services.is_empty()
+    }) {
+        bail!("user scope cannot run system package lifecycle hooks；请在 system/root 作用域安装");
+    }
+    let mut integration = Vec::new();
+    for (label, items) in [
+        ("systemd", &detected.services),
+        ("sysusers", &detected.sysusers),
+        ("tmpfiles", &detected.tmpfiles),
+        ("udev", &detected.udev),
+        ("dbus", &detected.dbus),
+        ("firmware", &detected.firmware),
+        ("kernel_modules", &detected.kernel_modules),
+    ] {
+        if !items.is_empty() {
+            integration.push(format!("{label}: {}", items.join(", ")));
+        }
+    }
+    if detected.requires_init {
+        integration.push("requires_init".to_string());
+    }
+    for entry in &plan.entries {
+        let target = entry.target.as_str();
+        if target.starts_with("/usr/local/lib/systemd/system/")
+            || target.starts_with("/usr/local/lib/sysusers.d/")
+            || target.starts_with("/usr/local/lib/tmpfiles.d/")
+            || target.starts_with("/etc/systemd/")
+        {
+            integration.push(format!("system path: {target}"));
+        }
+    }
+    if !integration.is_empty() {
+        bail!(
+            "user scope only supports self-contained software; system integration is not supported ({})；请在 system/root 作用域安装",
+            integration.join("; ")
+        );
+    }
+    Ok(())
+}
+
 /// Writes the manifest, publishes the staging directory, and installs the
 /// entry launcher.
 pub(crate) fn publish_store(
@@ -101,6 +163,7 @@ pub(crate) fn publish_store_layers(
     let version = plan.metadata.version.clone();
     let host_entry = find_host_entry(&plan);
     let detected = crate::store::detect::inspect(&plan);
+    validate_user_scope_plan(paths, &plan, &detected)?;
     let detected_services = detected.services.clone();
     let detected_sysusers = detected.sysusers.clone();
     let detected_tmpfiles = detected.tmpfiles.clone();
@@ -227,7 +290,7 @@ pub(crate) fn publish_store_layers(
     {
         return Err(fail_publish(paths, &transaction, &record, error));
     }
-    if let Err(error) = crate::store::permissions::validate_plan_permissions(&plan) {
+    if let Err(error) = crate::store::permissions::validate_plan_permissions_scope(&plan, paths.is_user()) {
         return Err(fail_publish(paths, &transaction, &record, error));
     }
     if let Err(error) = crate::file_capability::ensure_tree_absent(

@@ -47,7 +47,7 @@ fn builds_a_store_root() {
     let archive = build_deb(work.path(), b"#!/bin/sh\nexit 0\n");
     let cas = CasStore::new(work.path().join("cas"));
     let root = work.path().join("root");
-    let plan = build(&archive, &EmptyHost, &cas, &root).unwrap();
+    let plan = build(&archive, &EmptyHost, &cas, &root, false).unwrap();
     assert_eq!(plan.metadata.name, "app");
     assert_eq!(
         fs::read(root.join("usr/bin/app")).unwrap(),

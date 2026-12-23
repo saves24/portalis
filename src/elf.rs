@@ -13,8 +13,8 @@ pub(crate) fn is_vdso(lib: &str) -> bool {
     VDSO_SONAMES.contains(&lib)
 }
 
-pub(crate) fn ldconfig_libraries() -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
+pub(crate) fn ldconfig_library_candidates() -> std::collections::HashMap<String, Vec<String>> {
+    let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     let Some(ldconfig) = crate::util::trusted_program("ldconfig") else {
         return map;
     };
@@ -29,10 +29,39 @@ pub(crate) fn ldconfig_libraries() -> std::collections::HashMap<String, String> 
         let Some((_, path)) = rest.rsplit_once("=> ") else {
             continue;
         };
-        map.entry(name.to_string())
-            .or_insert_with(|| path.trim().to_string());
+        let path = path.trim().to_string();
+        let entry = map.entry(name.to_string()).or_default();
+        if !entry.iter().any(|existing| existing == &path) {
+            entry.push(path);
+        }
     }
     map
+}
+
+pub(crate) fn find_ldconfig_library(
+    candidates: &std::collections::HashMap<String, Vec<String>>,
+    needed: &str,
+    base: &str,
+    bits: u8,
+    machine: u16,
+) -> Option<PathBuf> {
+    for key in [needed, base] {
+        let Some(paths) = candidates.get(key) else {
+            continue;
+        };
+        for path in paths {
+            let candidate = PathBuf::from(path);
+            let resolved = candidate
+                .canonicalize()
+                .unwrap_or_else(|_| candidate.clone());
+            if let Some(info) = elf_info(&resolved) {
+                if info.bits == bits && info.machine == machine {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Fields the manager reads from an ELF file.
@@ -253,9 +282,10 @@ pub(crate) fn elf_interpreter(path: &Path) -> Option<String> {
 }
 
 pub(crate) fn host_library_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = ldconfig_libraries()
-        .values()
-        .filter_map(|path| Path::new(path).canonicalize().ok())
+    let mut dirs: Vec<PathBuf> = ldconfig_library_candidates()
+        .into_values()
+        .flatten()
+        .filter_map(|path| Path::new(&path).canonicalize().ok())
         .filter_map(|path| path.parent().map(|dir| dir.to_path_buf()))
         .collect();
     dirs.sort();
@@ -328,4 +358,92 @@ pub(crate) fn elf_header(path: &Path) -> Option<[u8; 18]> {
 
 pub(crate) fn is_elf(path: &Path) -> bool {
     elf_header(path).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn ldconfig_candidate_selection_filters_by_elf_architecture() {
+        let work = tempfile::tempdir().unwrap();
+        let source = dynamic_elf_for_tests();
+        let info = elf_info(&source).expect("host ELF header");
+        let right = work.path().join("libdemo.so.1");
+        let wrong = work.path().join("libdemo-wrong.so.1");
+        std::fs::copy(&source, &right).unwrap();
+        std::fs::copy(&source, &wrong).unwrap();
+        let mut bytes = std::fs::read(&wrong).unwrap();
+        let wrong_machine = info.machine.wrapping_add(1);
+        bytes[18..20].copy_from_slice(&wrong_machine.to_le_bytes());
+        std::fs::write(&wrong, bytes).unwrap();
+        let patched = elf_info(&wrong).expect("patched ELF header");
+        assert_eq!(patched.machine, wrong_machine);
+
+        let mut candidates = HashMap::new();
+        candidates.insert(
+            "libdemo.so.1".to_string(),
+            vec![
+                wrong.to_string_lossy().to_string(),
+                right.to_string_lossy().to_string(),
+            ],
+        );
+        let found = find_ldconfig_library(
+            &candidates,
+            "libdemo.so.1",
+            "libdemo.so.1",
+            info.bits,
+            info.machine,
+        )
+        .expect("matching architecture");
+        assert_eq!(found, right);
+    }
+
+    #[test]
+    fn ldconfig_candidate_selection_returns_none_for_wrong_architectures_only() {
+        let work = tempfile::tempdir().unwrap();
+        let source = dynamic_elf_for_tests();
+        let info = elf_info(&source).expect("host ELF header");
+        let wrong = work.path().join("libdemo-wrong.so.1");
+        std::fs::copy(&source, &wrong).unwrap();
+        let mut bytes = std::fs::read(&wrong).unwrap();
+        let wrong_machine = info.machine.wrapping_add(1);
+        bytes[18..20].copy_from_slice(&wrong_machine.to_le_bytes());
+        std::fs::write(&wrong, bytes).unwrap();
+
+        // The only candidate is for a different architecture, so no library is
+        // selected even though the soname matches.
+        let mut candidates = HashMap::new();
+        candidates.insert(
+            "libdemo.so.1".to_string(),
+            vec![wrong.to_string_lossy().to_string()],
+        );
+        assert!(find_ldconfig_library(
+            &candidates,
+            "libdemo.so.1",
+            "libdemo.so.1",
+            info.bits,
+            info.machine,
+        )
+        .is_none());
+
+        // With multiple candidates, the architecture-matching one is chosen
+        // even when listed after mismatched entries.
+        let right = work.path().join("libdemo-right.so.1");
+        std::fs::copy(&source, &right).unwrap();
+        candidates
+            .get_mut("libdemo.so.1")
+            .unwrap()
+            .push(right.to_string_lossy().to_string());
+        let found = find_ldconfig_library(
+            &candidates,
+            "libdemo.so.1",
+            "libdemo.so.1",
+            info.bits,
+            info.machine,
+        )
+        .expect("matching architecture among candidates");
+        assert_eq!(found, right);
+    }
 }

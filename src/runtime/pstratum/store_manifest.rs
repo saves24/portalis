@@ -1,6 +1,7 @@
 //! Store manifest metadata used for execution identity and capabilities.
 
 use anyhow::{bail, Context, Result};
+use super::config::owner_allowed;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -71,9 +72,9 @@ fn validate_parent(root: &Path) -> Result<()> {
     if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
         bail!("store root is not a real directory: {}", root.display());
     }
-    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+    if !owner_allowed(metadata.uid()) || metadata.mode() & 0o022 != 0 {
         bail!(
-            "store root must be root-owned and not group/other writable: {}",
+            "store root must be owned by the scope owner and not group/other writable: {}",
             root.display()
         );
     }
@@ -102,9 +103,9 @@ pub(crate) fn execution_metadata(
     if !metadata.file_type().is_file() {
         bail!("store manifest is not a regular file: {}", path.display());
     }
-    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+    if !owner_allowed(metadata.uid()) || metadata.mode() & 0o022 != 0 {
         bail!(
-            "store manifest must be root-owned and not group/other writable: {}",
+            "store manifest must be owned by the scope owner and not group/other writable: {}",
             path.display()
         );
     }
@@ -151,7 +152,7 @@ pub(crate) fn execution_metadata(
                 .with_context(|| format!("inspecting ancestor {}", current.display()))?;
             if metadata.file_type().is_symlink()
                 || !metadata.file_type().is_dir()
-                || metadata.uid() != 0
+                || !owner_allowed(metadata.uid())
                 || metadata.mode() & 0o022 != 0
             {
                 bail!(

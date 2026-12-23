@@ -21,12 +21,18 @@ pub(super) fn validate_config(config: &PstratumConfig, target: &str) -> Result<(
         .with_context(|| format!("resolving store root {}", root.display()))?;
     let base_canonical = fs::canonicalize(&base)
         .with_context(|| format!("resolving store base {}", base.display()))?;
-    if !base_canonical.ends_with("portalis/stores")
-        || base_canonical
-            .components()
-            .filter(|component| component.as_os_str() == "stores")
-            .count()
-            != 1
+    let parent_ok = base_canonical
+        .parent()
+        .and_then(|parent| parent.file_name().map(|name| name.to_owned()))
+        .is_some_and(|name| name == "portalis" || name == ".portalis");
+    let stores_once = base_canonical
+        .components()
+        .filter(|component| component.as_os_str() == "stores")
+        .count()
+        == 1;
+    if !parent_ok
+        || base_canonical.file_name().map(|name| name == "stores") != Some(true)
+        || !stores_once
     {
         bail!(
             "store base {} is not a top-level Portalis stores directory",
@@ -70,6 +76,26 @@ pub(super) fn validate_config(config: &PstratumConfig, target: &str) -> Result<(
     Ok(())
 }
 
+pub(super) fn user_scope() -> bool {
+    (unsafe { libc::getuid() != 0 }) && root_override().is_some()
+}
+
+pub(super) fn expected_owner() -> u32 {
+    if user_scope() {
+        unsafe { libc::getuid() }
+    } else {
+        0
+    }
+}
+
+pub(super) fn owner_allowed(uid: u32) -> bool {
+    if user_scope() {
+        uid == expected_owner() || uid == 0
+    } else {
+        uid == 0
+    }
+}
+
 fn validate_ancestor_chain(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let mut ancestors: Vec<&Path> = path.ancestors().collect();
@@ -83,9 +109,9 @@ fn validate_ancestor_chain(path: &Path) -> Result<()> {
                 ancestor.display()
             );
         }
-        if metadata.uid() != 0 {
+        if !owner_allowed(metadata.uid()) {
             bail!(
-                "store base ancestor must be root-owned: {} (uid {})",
+                "store base ancestor is owned by an untrusted uid: {} (uid {})",
                 ancestor.display(),
                 metadata.uid()
             );
@@ -107,9 +133,9 @@ fn validate_managed_directory(path: &Path, what: &str) -> Result<()> {
     if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
         bail!("{what} is not a real directory: {}", path.display());
     }
-    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+    if !owner_allowed(metadata.uid()) || metadata.mode() & 0o022 != 0 {
         bail!(
-            "{what} must be root-owned and not group/other writable: {}",
+            "{what} must be owned by the scope owner and not group/other writable: {}",
             path.display()
         );
     }
@@ -127,9 +153,19 @@ fn root_override() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// User-scope data directory `root/.portalis`, present only when the new
+/// user layout has been created under `PORTALIS_ROOT`.
+fn user_data_root(root: &Path) -> Option<PathBuf> {
+    let candidate = root.join(".portalis");
+    candidate.is_dir().then_some(candidate)
+}
+
 pub(super) fn archive_store_base() -> PathBuf {
     match root_override() {
-        Some(root) => root.join("portalis/archive/stores"),
+        Some(root) => match user_data_root(&root) {
+            Some(base) => base.join("archive/stores"),
+            None => root.join("portalis/archive/stores"),
+        },
         None => PathBuf::from("/portalis/archive/stores"),
     }
 }
@@ -140,7 +176,10 @@ pub(super) fn store_base() -> Result<PathBuf> {
             if !root.is_absolute() {
                 bail!("PORTALIS_ROOT must be absolute");
             }
-            Ok(root.join("portalis/stores"))
+            match user_data_root(&root) {
+                Some(base) => Ok(base.join("stores")),
+                None => Ok(root.join("portalis/stores")),
+            }
         }
         _ => Ok(PathBuf::from("/portalis/stores")),
     }

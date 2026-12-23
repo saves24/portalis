@@ -8,10 +8,23 @@ Portalis 是 Linux 上的软件包管理器。它从本地归档安装软件，�
 
 预构建归档的依赖会随软件放入独立目录，不会安装到宿主机包管理器。源码归档会在独立目录中构建。安装时会提示随软件集成的服务，是否启用、禁用或删除由用户自行决定。
 
+## 用户容器
+
+普通用户作用域用于在不具备 root 权限的情况下安装并运行可独立运行的软件。用户容器数据统一存储于 `~/.portalis/`，命令入口安装至 `~/.local/bin/`。用户作用域安装不会修改系统目录，也不会影响系统级软件环境。
+
+用户容器仅用于安装和运行可独立运行的软件，不支持以下内容：
+
+- 具有 setuid/setgid 权限的文件；
+- 文件能力（File Capabilities）；
+- 依赖 systemd、sysusers、tmpfiles 等机制进行系统级集成的软件；
+- 包含软件包生命周期钩子的安装包。
+
+系统级软件安装仍需要 root 权限。
+
 ## 系统要求
 
 - Linux，x86_64 或 aarch64。
-- 安装、更新或删除软件时需要 root 权限。
+- 系统级安装需要 root 权限；普通用户可在无需 root 权限的情况下使用用户容器。
 
 ## 安装
 
@@ -49,13 +62,13 @@ Portalis 的所有用户命令都通过 `moirse` 提供：
 
 | 命令 | 用途 |
 | --- | --- |
-| `moirse install ARCHIVE...` | 安装一个或多个源码归档或预构建归档（需要 root）。 |
-| `moirse upgrade ARCHIVE...` | 使用一个或多个归档升级已安装软件（需要 root）。 |
-| `moirse remove NAME` | 删除某个软件名下的所有 Store；`moirse remove all` 删除全部 Store（需要 root）。 |
+| `moirse install ARCHIVE...` | 安装一个或多个源码归档或预构建归档。 |
+| `moirse upgrade ARCHIVE...` | 使用一个或多个归档升级已安装软件。 |
+| `moirse remove NAME` | 删除某个软件名下的所有 Store；`moirse remove all` 删除全部 Store。 |
 | `moirse ls` | 列出已安装的应用 Store 和命令入口。 |
 | `moirse which SOFTWARE` | 显示某软件当前选中的已安装 Store。 |
-| `moirse rollback SOFTWARE VERSION` | 将软件切换回某个归档版本（需要 root）。 |
-| `moirse clean` | 显示可删除的非活动 Store；`sudo moirse clean --yes` 执行删除（带 `--yes` 时需要 root）。 |
+| `moirse rollback SOFTWARE VERSION` | 将软件切换回某个归档版本。 |
+| `moirse clean` | 显示可删除的非活动 Store；`moirse clean --yes` 执行删除。 |
 | `moirse doctor` | 检查 Portalis 布局、Store、运行时和宿主集成健康状况。 |
 | `moirse config` | 显示当前 Store 单元配置和状态。 |
 | `moirse --version` | 显示当前安装的 Portalis 版本。 |
@@ -63,7 +76,7 @@ Portalis 的所有用户命令都通过 `moirse` 提供：
 
 ## 注意事项
 
-- 安装和删除软件需要 root 权限。
+- root 管理系统级安装；普通用户无需 sudo 管理自己的用户容器。
 - 官方安装脚本会在安装前校验下载文件的 SHA-256 校验和。
 - 依赖不会安装到宿主机。
 - 随软件集成的服务默认不会启用。

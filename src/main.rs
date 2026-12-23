@@ -2,6 +2,7 @@
 #[macro_use]
 mod json;
 mod archive;
+mod archive_analysis;
 mod build;
 mod build_types;
 mod cli;
@@ -85,6 +86,9 @@ fn open_database(paths: &Paths, reading: bool) -> Result<db::Db> {
                         .unwrap_or(false)
                 }) =>
         {
+            if paths.is_user() {
+                bail!("{error}\nthe user package database is not readable by this account")
+            }
             bail!("{error}\nthe package database is not readable by this account; run this as root")
         }
         Err(error) => Err(error),
@@ -168,6 +172,17 @@ fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<b
         _ => Ok(false),
     }
 }
+fn user_command_writes(command: Option<&Commands>) -> bool {
+    match command {
+        Some(Commands::Install { .. })
+        | Some(Commands::Upgrade { .. })
+        | Some(Commands::Remove { .. })
+        | Some(Commands::Rollback { .. }) => true,
+        Some(Commands::Clean { yes }) => *yes,
+        _ => false,
+    }
+}
+
 fn command_requires_root(command: Option<&Commands>) -> bool {
     match command {
         Some(Commands::Install { .. })
@@ -190,12 +205,23 @@ fn run() -> Result<()> {
         println!("{} {}", COMMAND_NAME, env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let paths = Paths::new();
+    let paths = Paths::detect()?;
     paths.validate()?;
-    if command_requires_root(cli.command.as_ref()) && !util::is_root() {
-        bail!("this command requires root privileges; run it with sudo");
+    if paths.is_user() {
+        say!(
+            "scope: user ({})",
+            paths.display_root().display()
+        );
+        if user_command_writes(cli.command.as_ref()) && !paths.is_initialized() {
+            paths.initialize_user_scope()?;
+        }
+    } else {
+        say!("scope: system ({})", paths.root.display());
+        if command_requires_root(cli.command.as_ref()) && !util::is_root() {
+            bail!("this command requires root privileges; run it with sudo");
+        }
+        paths.require_initialized()?;
     }
-    paths.require_initialized()?;
     if matches!(cli.command, Some(Commands::Config)) {
         return crate::commands::config(&paths);
     }

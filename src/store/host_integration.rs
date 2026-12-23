@@ -10,13 +10,10 @@ use super::plan::PlanEntryKind;
 use crate::paths::Paths;
 
 fn logical_path(paths: &Paths, actual: &Path) -> Result<String> {
-    if paths.root == Path::new("/") {
-        return Ok(actual.to_string_lossy().to_string());
+    if !paths.is_user() && paths.root != Path::new("/") && !actual.starts_with(&paths.root) {
+        bail!("{} is outside {}", actual.display(), paths.root.display());
     }
-    let relative = actual
-        .strip_prefix(&paths.root)
-        .with_context(|| format!("{} is outside {}", actual.display(), paths.root.display()))?;
-    Ok(format!("/{}", relative.to_string_lossy()))
+    Ok(paths.logical_path(actual))
 }
 
 /// A host-entry action restricted to command entry directories.
@@ -1000,6 +997,7 @@ pub(crate) fn integrate_systemd_units(
                 None => crate::runtime::backend::RuntimeSelection {
                     path: paths.pstratum(),
                     version: None,
+                    root_override: paths.pstratum_root_override(),
                 },
             };
             let body = crate::store::launcher::render_with_runtime(

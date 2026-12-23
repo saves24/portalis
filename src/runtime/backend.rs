@@ -11,6 +11,7 @@ use crate::paths::Paths;
 pub(crate) struct RuntimeSelection {
     pub(crate) path: PathBuf,
     pub(crate) version: Option<String>,
+    pub(crate) root_override: Option<PathBuf>,
 }
 
 impl RuntimeSelection {
@@ -32,6 +33,40 @@ pub(crate) fn select() -> Result<Option<RuntimeSelection>> {
 }
 
 pub(crate) fn select_for(paths: &Paths) -> Result<Option<RuntimeSelection>> {
+    if paths.is_user() {
+        let mut candidates = vec![paths.pstratum(), paths.pstratum_source()];
+        candidates.dedup();
+        for candidate in candidates {
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(metadata) => {
+                    validate_pstratum(&candidate, &metadata, false)?;
+                    if metadata.mode() & 0o6000 != 0 {
+                        bail!(
+                            "user-scope pstratum must not carry setuid/setgid bits: {}",
+                            candidate.display()
+                        );
+                    }
+                    let uid = unsafe { libc::geteuid() };
+                    if metadata.uid() != 0 && metadata.uid() != uid {
+                        bail!(
+                            "user-scope pstratum must be owned by the current user or root: {}",
+                            candidate.display()
+                        );
+                    }
+                    return Ok(Some(RuntimeSelection {
+                        path: candidate,
+                        version: None,
+                        root_override: paths.pstratum_root_override(),
+                    }));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("inspecting {}", candidate.display()))
+                }
+            }
+        }
+        return Ok(None);
+    }
     let pstratum = paths.pstratum();
     match std::fs::symlink_metadata(&pstratum) {
         Ok(metadata) => {
@@ -42,6 +77,7 @@ pub(crate) fn select_for(paths: &Paths) -> Result<Option<RuntimeSelection>> {
             return Ok(Some(RuntimeSelection {
                 path: pstratum,
                 version: Some(version),
+                root_override: None,
             }));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -61,6 +97,10 @@ pub(crate) fn available() -> bool {
 }
 
 pub(crate) fn available_for(paths: &Paths) -> bool {
+    if paths.is_user() {
+        return std::fs::symlink_metadata(paths.pstratum()).is_ok()
+            || std::fs::symlink_metadata(paths.pstratum_source()).is_ok();
+    }
     std::fs::symlink_metadata(paths.pstratum()).is_ok()
 }
 
@@ -80,6 +120,10 @@ pub(crate) fn install_test_runtime(paths: &Paths) -> Result<()> {
 
 pub(crate) fn status() -> Result<Option<RuntimeSelection>> {
     select()
+}
+
+pub(crate) fn status_for(paths: &Paths) -> Result<Option<RuntimeSelection>> {
+    select_for(paths)
 }
 
 fn read_pstratum_marker(paths: &Paths) -> Option<(String, String)> {

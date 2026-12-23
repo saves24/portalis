@@ -314,6 +314,22 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
         bail!("binary stage became a symlink; refusing to package it");
     }
     unwrap_single_directory(&stage)?;
+    let analysis = crate::archive_analysis::analyze_stage(&stage, &recipe.package.name)?;
+    for warning in &analysis.warnings {
+        writeln!(log, "analysis warning: {warning}")?;
+        crate::util::warn(format_args!("{warning}"));
+    }
+    writeln!(
+        log,
+        "layout {:?}\ncommands {}\nprimary {}\nunits {}\nconfig {}\ndata {}\n",
+        analysis.layout,
+        analysis.commands.len(),
+        analysis.primary.as_deref().unwrap_or("none"),
+        analysis.units.len(),
+        analysis.config_paths.len(),
+        analysis.data_paths.len()
+    )?;
+    crate::archive_analysis::apply_layout(&stage, &analysis)?;
     // rewrite absolute link targets into the tree, keep the rest
     close_absolute_links_at(&stage, &paths.target_root())?;
     validate_tree_links(&stage, true)?;

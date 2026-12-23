@@ -29,7 +29,7 @@ impl Report {
         say!("[FAIL] {label:<24} {detail}");
     }
 
-    fn finish(self) -> Result<()> {
+    fn finish(&self) -> Result<()> {
         say!(
             "\nResult: {} warning(s), {} error(s)",
             self.warnings,
@@ -45,6 +45,9 @@ impl Report {
 /// Reports system and package-manager health without modifying anything.
 pub(crate) fn doctor(paths: &Paths) -> Result<()> {
     let mut report = Report::default();
+    if paths.is_user() {
+        return doctor_user(paths, &mut report);
+    }
     say!("Portalis Doctor\n");
 
     let mut portalisd_running = false;
@@ -112,6 +115,7 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
     check_layout(paths, &mut report);
     check_runtime(&mut report);
     check_stores(paths, &mut report);
+    check_run_records(paths, &mut report);
     check_application_groups(paths, &mut report);
     check_systemd(paths, &mut report);
     check_sandbox(paths, &mut report);
@@ -295,6 +299,54 @@ fn check_stores(paths: &Paths, report: &mut Report) {
     }
 }
 
+fn check_run_records(paths: &Paths, report: &mut Report) {
+    use crate::runtime::protocol;
+    use crate::store::runtime_status;
+    let records = match runtime_status::run_records(paths) {
+        Ok(records) => records,
+        Err(error) => {
+            report.fail("run records", format!("{error:#}"));
+            return;
+        }
+    };
+    if records.is_empty() {
+        report.ok("run records", "none");
+        return;
+    }
+    let mut stale_count = 0usize;
+    for (path, record) in &records {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        if let Some(reason) = protocol::stale_reason(record) {
+            stale_count += 1;
+            report.warn("runtime", format!("stale {name}: {reason}"));
+        } else if record.state == "failed" {
+            report.warn(
+                "runtime",
+                format!(
+                    "failed {name}: {}",
+                    record.reason.as_deref().unwrap_or("unknown")
+                ),
+            );
+        } else if record.state == "running" || record.state == "stopped" {
+            report.ok(
+                "runtime",
+                format!("{} {}", runtime_status::display_state(record), runtime_status::summary(record)),
+            );
+        }
+    }
+    if stale_count > 0 {
+        report.warn(
+            "run records",
+            format!("{} record(s), {} stale; run `clean --yes` to remove stale records", records.len(), stale_count),
+        );
+    } else {
+        report.ok("run records", format!("{} record(s), 0 stale", records.len()));
+    }
+}
+
 fn check_sandbox(_paths: &Paths, report: &mut Report) {
     let bwrap = crate::util::trusted_program("bwrap");
     let landlock = crate::landlock::available();
@@ -392,4 +444,93 @@ fn free_bytes(path: &Path) -> Option<u64> {
         return None;
     }
     Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+
+fn doctor_user(paths: &Paths, report: &mut Report) -> Result<()> {
+    say!("Portalis Doctor (user scope)\n");
+    say!("scope: user ({})\n", paths.display_root().display());
+    check_layout(paths, report);
+    if paths.is_initialized() {
+        report.ok("initialization", "user layout marker present");
+    } else {
+        report.warn("initialization", "user layout is not initialized; run a write command such as install");
+    }
+    match crate::runtime::backend::status_for(paths) {
+        Ok(Some(selection)) => {
+            report.ok(
+                "runtime",
+                format!("pstratum at {} ({})", selection.path.display(), selection.version_text()),
+            );
+        }
+        Ok(None) => report.fail(
+            "runtime",
+            format!(
+                "pstratum not found (looked for {} and {})",
+                paths.pstratum().display(),
+                paths.pstratum_source().display()
+            ),
+        ),
+        Err(error) => report.fail("runtime", format!("{error:#}")),
+    }
+    check_stores(paths, report);
+    check_run_records(paths, report);
+    check_disk(paths, report);
+    match Db::open(paths, db::Access::Read) {
+        Ok(db) => {
+            report.ok("database", paths.db_file().display());
+            check_database(&db, report);
+        }
+        Err(_) if !paths.db_file().exists() => {
+            report.warn("database", "no user package database yet");
+        }
+        Err(error) => report.fail("database", format!("{error:#}")),
+    }
+    check_user_capabilities(report);
+    report.finish()
+}
+
+fn check_user_capabilities(report: &mut Report) {
+    let seccomp = std::fs::read_to_string("/proc/sys/kernel/seccomp/actions_avail")
+        .map(|text| !text.trim().is_empty())
+        .unwrap_or(false)
+        || std::fs::read_to_string("/proc/self/status")
+            .map(|text| text.lines().any(|line| line.starts_with("Seccomp:")))
+            .unwrap_or(false);
+    if seccomp {
+        report.ok("seccomp", "kernel support detected (not enabled in phase 1)");
+    } else {
+        report.warn("seccomp", "not detected");
+    }
+
+    let landlock = unsafe {
+        libc::syscall(444 as libc::c_long, std::ptr::null::<libc::c_void>(), 0usize, 1usize)
+    };
+    if landlock >= 1 {
+        report.ok("landlock", format!("ABI {landlock} detected (not enabled in phase 1)"));
+    } else {
+        report.warn("landlock", "not detected or disabled");
+    }
+
+    let userns = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+        .ok()
+        .map(|value| value.trim() == "1")
+        .unwrap_or_else(|| {
+            std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .map(|value| value > 0)
+                .unwrap_or(false)
+        });
+    if userns {
+        report.ok("user_namespaces", "available (not enabled in phase 1)");
+    } else {
+        report.warn("user_namespaces", "unavailable or restricted");
+    }
+
+    if Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
+        report.ok("cgroup_v2", "available (not enabled in phase 1)");
+    } else {
+        report.warn("cgroup_v2", "unified hierarchy not detected");
+    }
 }

@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-use super::layout;
+use super::{layout, runtime_status};
 use crate::paths::Paths;
 
 pub(crate) fn list(paths: &Paths) -> Result<()> {
@@ -15,6 +15,13 @@ pub(crate) fn list(paths: &Paths) -> Result<()> {
         return Ok(());
     }
     say!("{:<24} {:<16} {:<12} ENTRY", "SOFTWARE", "VERSION", "HOST");
+    let run_records = match runtime_status::run_records(paths) {
+        Ok(records) => Some(records),
+        Err(error) => {
+            crate::util::warn(format_args!("could not read run records: {error:#}"));
+            None
+        }
+    };
     for entry in entries {
         let name = &entry.manifest.plan.metadata.name;
         let host = super::host_status::status(paths, &entry).label();
@@ -32,6 +39,11 @@ pub(crate) fn list(paths: &Paths) -> Result<()> {
                 }
             })
         );
+        if let Some(records) = &run_records {
+            if let Some(record) = runtime_status::latest_for_store(records, &entry.path) {
+                say!("  runtime  {}", runtime_status::summary(record));
+            }
+        }
     }
     Ok(())
 }

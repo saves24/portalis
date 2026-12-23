@@ -15,6 +15,7 @@ pub(crate) fn build(
     host: &dyn HostIndex,
     cas: &CasStore,
     root_path: &Path,
+    user_scope: bool,
 ) -> Result<StorePlan> {
     let metadata = deb::read_metadata(archive)?;
     let mut plan = plan::build_plan(&metadata, host, cas)?;
@@ -38,7 +39,7 @@ pub(crate) fn build(
     plan.unify_commands()?;
     plan.normalize_privileges()?;
     plan::add_usrmerge_host_links(&mut plan)?;
-    root::assemble(&plan, cas, root_path)?;
+    root::assemble_scope(&plan, cas, root_path, user_scope)?;
     Ok(plan)
 }
 

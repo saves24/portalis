@@ -4,7 +4,8 @@ use std::path::Path;
 
 use super::deb::deb_control;
 use super::naming::{
-    leaf, marker_rank, one_line, source_marker, split_deb_name, split_name, suffix_of,
+    leaf, marker_rank, one_line, source_marker, split_deb_name, split_name, strip_platform_suffix,
+    suffix_of,
 };
 use super::{Derived, TempGuard};
 use crate::distro::deb::{ar_member, DATA_MEMBERS};
@@ -162,7 +163,7 @@ pub(crate) fn for_archive(archive: &Path) -> Result<Derived> {
             if suffix == ".deb" {
                 split_deb_name(stem)
             } else {
-                split_name(stem)
+                split_name(strip_platform_suffix(stem)).or_else(|| split_name(stem))
             }
         });
     // the caller takes over the payload on success; anything registered in the
@@ -270,6 +271,28 @@ fn is_top_level_document(name: &str) -> bool {
 /// an arbitrary source tree. One wrapper directory is allowed, as in a GitHub
 /// source archive; top-level release documents and files do not change the
 /// answer.
+fn is_top_level_installer(name: &str) -> bool {
+    const INSTALLERS: [&str; 5] = [
+        "install.sh",
+        "install",
+        "setup.sh",
+        "uninstall.sh",
+        "update.sh",
+    ];
+    INSTALLERS.contains(&name.to_ascii_lowercase().as_str())
+}
+
+fn has_top_level_executable(members: &[crate::archive::MemberMode]) -> bool {
+    members.iter().any(|member| {
+        let parts = path_parts(&member.path);
+        parts.len() == 1
+            && !is_directory(member)
+            && member.mode & 0o111 != 0
+            && !is_top_level_document(parts[0])
+            && !is_top_level_installer(parts[0])
+    })
+}
+
 fn looks_like_prebuilt(members: &[crate::archive::MemberMode]) -> bool {
     let mut roots = BTreeSet::new();
     for member in members {
@@ -285,11 +308,17 @@ fn looks_like_prebuilt(members: &[crate::archive::MemberMode]) -> bool {
         .into_iter()
         .filter(|name| !is_top_level_document(name))
         .collect();
+    if has_top_level_executable(members) {
+        return true;
+    }
     if roots.is_empty() {
         return false;
     }
     if roots.len() > 1 {
-        return roots.iter().all(|name| is_root_entry(name));
+        if roots.iter().all(|name| is_root_entry(name)) {
+            return true;
+        }
+        return has_top_level_executable(members);
     }
 
     let wrapper = &roots[0];
@@ -297,6 +326,8 @@ fn looks_like_prebuilt(members: &[crate::archive::MemberMode]) -> bool {
         return true;
     }
     let mut saw_content = false;
+    let mut saw_executable = false;
+    let mut saw_non_root_content = false;
     for member in members {
         let parts = path_parts(&member.path);
         if parts.first().copied() != Some(wrapper.as_str()) {
@@ -305,18 +336,31 @@ fn looks_like_prebuilt(members: &[crate::archive::MemberMode]) -> bool {
         let Some(second) = parts.get(1) else {
             continue;
         };
-        if parts.len() == 2 && !is_directory(member) {
-            continue;
-        }
         if is_top_level_document(second) {
             continue;
         }
-        saw_content = true;
-        if !is_root_entry(second) {
-            return false;
+        if parts.len() == 2 && !is_directory(member) {
+            if member.mode & 0o111 != 0 && !is_top_level_installer(second) {
+                saw_executable = true;
+            }
+            continue;
         }
+        if parts.len() <= 1 {
+            continue;
+        }
+        if !is_root_entry(second) {
+            saw_non_root_content = true;
+            if !is_directory(member) && member.mode & 0o111 != 0 {
+                saw_executable = true;
+            }
+            continue;
+        }
+        saw_content = true;
     }
-    saw_content
+    if saw_non_root_content && !saw_executable {
+        return false;
+    }
+    saw_content || saw_executable
 }
 
 fn is_directory(member: &crate::archive::MemberMode) -> bool {

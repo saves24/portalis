@@ -66,12 +66,19 @@ fn maps_path(line: &str) -> Option<&str> {
 /// Pids that hold the store open: mapped, executed, the working directory, or an
 /// open descriptor.
 pub(crate) fn processes_using(store: &Path) -> Result<Vec<(u32, String)>> {
-    processes_using_in(Path::new("/proc"), store)
+    processes_using_in(Path::new("/proc"), store, false)
+}
+
+pub(crate) fn processes_using_scoped(
+    store: &Path,
+    user_scope: bool,
+) -> Result<Vec<(u32, String)>> {
+    processes_using_in(Path::new("/proc"), store, user_scope)
 }
 
 /// Whether any process holds a file from `store`.
 pub(crate) fn store_in_use_in(proc_root: &Path, store: &Path) -> Result<bool> {
-    Ok(!processes_using_in(proc_root, store)?.is_empty())
+    Ok(!processes_using_in(proc_root, store, false)?.is_empty())
 }
 
 /// Looks through one process for a path under `needle`; the second value says
@@ -142,7 +149,11 @@ fn process_uses(proc_dir: &Path, needle: &str) -> (bool, bool) {
 /// The same scan over a given proc filesystem. A pid that cannot be inspected
 /// for a reason other than having exited makes this an error: "cannot tell" has
 /// to reach the caller as "in use".
-fn processes_using_in(proc_root: &Path, store: &Path) -> Result<Vec<(u32, String)>> {
+fn processes_using_in(
+    proc_root: &Path,
+    store: &Path,
+    user_scope: bool,
+) -> Result<Vec<(u32, String)>> {
     let store = store.canonicalize().unwrap_or_else(|_| store.to_path_buf());
     let needle = clean(&store.to_string_lossy());
     let mut found = Vec::new();
@@ -158,6 +169,9 @@ fn processes_using_in(proc_root: &Path, store: &Path) -> Result<Vec<(u32, String
         let proc_dir = entry.path();
         let (hit, unreadable) = process_uses(&proc_dir, &needle);
         if unreadable && !hit {
+            if user_scope {
+                continue;
+            }
             blind.push(pid);
             continue;
         }

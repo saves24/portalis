@@ -314,6 +314,9 @@ pub(crate) fn execute_install(
     if lifecycle.scripts.is_empty() && lifecycle.triggers.is_empty() {
         return Ok(());
     }
+    if paths.is_user() {
+        bail!("user scope cannot run system package lifecycle scripts or triggers; use system/root scope");
+    }
     require_lifecycle_runtime("install", &lifecycle)?;
     let env_started = Instant::now();
     let command_links = command_compat_links(plan);
@@ -1892,10 +1895,20 @@ impl Sandbox {
                 if let Some(interpreter) = info.interpreter {
                     queue.push(PathBuf::from(interpreter));
                 }
-                let map = crate::elf::ldconfig_libraries();
+                let candidates = crate::elf::ldconfig_library_candidates();
                 for needed in info.needed {
-                    if let Some(path) = map.get(&needed) {
-                        queue.push(PathBuf::from(path));
+                    let base = Path::new(&needed)
+                        .file_name()
+                        .and_then(|part| part.to_str())
+                        .unwrap_or(&needed);
+                    if let Some(path) = crate::elf::find_ldconfig_library(
+                        &candidates,
+                        &needed,
+                        base,
+                        info.bits,
+                        info.machine,
+                    ) {
+                        queue.push(path);
                     }
                 }
             }

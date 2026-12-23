@@ -321,6 +321,289 @@ fn source_archive(sb: &Sandbox, name: &str, version: &str, files: &[(&str, &str,
     archive
 }
 
+fn prebuilt_archive(
+    sb: &Sandbox,
+    name: &str,
+    version: &str,
+    files: &[(&str, &str, u32)],
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let tree = sb
+        .root
+        .join("prebuilt-trees")
+        .join(format!("{name}-{version}"));
+    for (path, body, mode) in files {
+        let target = tree.join(path);
+        fs::create_dir_all(target.parent().expect("prebuilt parent")).expect("prebuilt dir");
+        fs::write(&target, body).expect("prebuilt file");
+        fs::set_permissions(&target, fs::Permissions::from_mode(*mode)).expect("prebuilt mode");
+    }
+    let archive = sb
+        .root
+        .join("fixtures")
+        .join(format!("{name}-{version}.tar.gz"));
+    fs::create_dir_all(archive.parent().expect("fixtures dir")).expect("fixtures");
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&tree)
+        .arg(".")
+        .status()
+        .expect("running tar");
+    assert!(status.success(), "tar failed");
+    archive
+}
+
+#[test]
+fn flat_prebuilt_tar_installs_commands_and_service_unit() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let sb = Sandbox::new();
+    let archive = prebuilt_archive(
+        &sb,
+        "sample-flat",
+        "1.0",
+        &[
+            ("sample-flat", "#!/bin/sh\necho main\n", 0o755),
+            ("sample-flat-helper", "#!/bin/sh\necho helper\n", 0o755),
+            (
+                "deploy/sample-flat.service",
+                "[Unit]\nDescription=Sample\n[Service]\nExecStart=/usr/local/bin/sample-flat serve\n",
+                0o644,
+            ),
+            ("etc/sample-flat/config.conf", "enabled=false\n", 0o644),
+        ],
+    );
+    let output = sb.ok(&["install", archive.to_str().unwrap()]);
+    assert!(output.contains("store sample-flat@"), "{output}");
+    let which = sb.ok(&["which", "sample-flat"]);
+    assert!(which.contains("1.0"), "{which}");
+    let root = &sb.root;
+    let store_roots: Vec<PathBuf> = fs::read_dir(root.join("portalis/stores/sample-flat"))
+        .expect("store group")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(store_roots.len(), 1, "{store_roots:?}");
+    let store = &store_roots[0];
+    assert!(store.join("usr/bin/sample-flat").is_file());
+    assert!(store.join("usr/bin/sample-flat-helper").is_file());
+    assert!(store
+        .join("usr/lib/systemd/system/sample-flat.service")
+        .is_file());
+    let unit =
+        fs::read_to_string(store.join("usr/lib/systemd/system/sample-flat.service")).unwrap();
+    assert!(
+        unit.contains("ExecStart=/usr/bin/sample-flat serve"),
+        "{unit}"
+    );
+    assert!(store.join("etc/sample-flat/config.conf").is_file());
+}
+
+#[test]
+fn flat_tar_uses_service_reference_for_primary_entry() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let sb = Sandbox::new();
+    let archive = prebuilt_archive(
+        &sb,
+        "sample-bundle",
+        "1.0",
+        &[
+            ("alpha", "#!/bin/sh\necho alpha\n", 0o755),
+            ("beta", "#!/bin/sh\necho beta\n", 0o755),
+            (
+                "deploy/beta.service",
+                "[Unit]\nDescription=Beta\n[Service]\nExecStart=/usr/local/bin/beta serve\n",
+                0o644,
+            ),
+        ],
+    );
+    let output = sb.ok(&["install", archive.to_str().unwrap()]);
+    assert!(output.contains("store sample-bundle@"), "{output}");
+    let stores = fs::read_dir(sb.root.join("portalis/stores/sample-bundle"))
+        .expect("store group")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    let manifest = fs::read_to_string(stores[0].join("manifest.json")).expect("manifest");
+    assert!(
+        manifest.contains("\"entry\": \"/usr/bin/beta\""),
+        "{manifest}"
+    );
+}
+
+#[test]
+fn flat_tar_rejects_escaping_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let sb = Sandbox::new();
+    let tree = sb.root.join("prebuilt-trees/escape");
+    fs::create_dir_all(&tree).expect("escape tree");
+    fs::write(tree.join("tool"), "#!/bin/sh\nexit 0\n").expect("tool");
+    fs::set_permissions(tree.join("tool"), fs::Permissions::from_mode(0o755)).expect("mode");
+    std::os::unix::fs::symlink("../../../../etc/passwd", tree.join("escape")).expect("symlink");
+    let archive = sb.root.join("fixtures/escape-1.0.tar.gz");
+    fs::create_dir_all(archive.parent().unwrap()).expect("fixtures");
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&tree)
+        .arg(".")
+        .status()
+        .expect("tar");
+    assert!(status.success());
+    let error = sb.fail(&["install", archive.to_str().unwrap()]);
+    assert!(
+        error.contains("symlink") || error.contains("escape") || error.contains("link"),
+        "{error}"
+    );
+    assert!(sb.ok(&["ls"]).contains("no stores"));
+}
+
+#[test]
+fn flat_tar_does_not_overwrite_existing_host_command() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let sb = Sandbox::new();
+    let host = sb.root.join("usr/bin/conflict");
+    fs::create_dir_all(host.parent().unwrap()).expect("host bin");
+    fs::write(&host, b"#!/bin/sh\necho host\n").expect("host command");
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).expect("host mode");
+    let before = fs::read(&host).expect("host bytes");
+    let archive = prebuilt_archive(
+        &sb,
+        "conflict",
+        "1.0",
+        &[("conflict", "#!/bin/sh\necho package\n", 0o755)],
+    );
+    let output = sb.ok(&["install", archive.to_str().unwrap()]);
+    assert!(output.contains("store conflict@"), "{output}");
+    assert_eq!(fs::read(&host).expect("host bytes"), before);
+}
+
+#[test]
+fn flat_tar_skips_unit_with_unresolvable_exec_start() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let sb = Sandbox::new();
+    let archive = prebuilt_archive(
+        &sb,
+        "broken-unit",
+        "1.0",
+        &[
+            ("tool", "#!/bin/sh\nexit 0\n", 0o755),
+            (
+                "deploy/broken-unit.service",
+                "[Unit]\nDescription=Broken\n[Service]\nExecStart=/usr/bin/missing\n",
+                0o644,
+            ),
+        ],
+    );
+    let output = sb.ok(&["install", archive.to_str().unwrap()]);
+    assert!(output.contains("store broken-unit@"), "{output}");
+    let host_unit = sb
+        .root
+        .join("usr/local/lib/systemd/system/broken-unit.service");
+    assert!(!host_unit.exists(), "broken unit was copied to the host");
+}
+
+#[test]
+fn bare_elf_installs_as_a_command() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let binary = sb.root.join("bare-tool-1.0");
+    fs::copy("/bin/true", &binary).expect("copy bare ELF");
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).expect("bare ELF mode");
+    let output = sb.ok(&["install", binary.to_str().unwrap()]);
+    assert!(output.contains("store bare-tool@"), "{output}");
+    let stores = fs::read_dir(sb.root.join("portalis/stores/bare-tool"))
+        .expect("bare-tool store group")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    assert!(stores[0].join("usr/bin/bare-tool").is_file());
+    let which = sb.ok(&["which", "bare-tool"]);
+    assert!(which.contains("1.0"), "{which}");
+}
+
+#[test]
+fn real_monis_release_archive_installs() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/monis-1.2.0-linux-amd64.tar.gz");
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let archive = if fixture.is_file() {
+        fixture
+    } else {
+        let Some(bin_dir) = std::env::var_os("PORTALIS_MONIS_BIN_DIR") else {
+            return;
+        };
+        let tree = sb.root.join("prebuilt-trees/monis-1.2.0");
+        fs::create_dir_all(tree.join("deploy")).expect("monis tree");
+        for name in ["monis", "monis-relay"] {
+            let source = PathBuf::from(&bin_dir).join(name);
+            let destination = tree.join(name);
+            fs::copy(&source, &destination).expect("copy monis binary");
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o755))
+                .expect("monis mode");
+        }
+        fs::write(
+            tree.join("deploy/monis.service"),
+            "[Unit]\nDescription=monis node (relay and collector)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/monis serve --port 8686\nRestart=always\nRestartSec=5\nNoNewPrivileges=true\n\n[Install]\nWantedBy=multi-user.target\n",
+        )
+        .expect("monis unit");
+        let archive = sb.root.join("fixtures/monis-1.2.0-linux-amd64.tar.gz");
+        fs::create_dir_all(archive.parent().unwrap()).expect("fixtures");
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&tree)
+            .arg(".")
+            .status()
+            .expect("running tar");
+        assert!(status.success());
+        archive
+    };
+    let output = sb.ok(&["install", archive.to_str().unwrap()]);
+    assert!(output.contains("store monis@"), "{output}");
+    let stores = fs::read_dir(sb.root.join("portalis/stores/monis"))
+        .expect("monis store group")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    let store = &stores[0];
+    assert!(store.join("usr/bin/monis").is_file());
+    assert!(store.join("usr/bin/monis-relay").is_file());
+    assert!(store.join("usr/lib/systemd/system/monis.service").is_file());
+    let unit = fs::read_to_string(store.join("usr/lib/systemd/system/monis.service")).unwrap();
+    assert!(
+        unit.contains("ExecStart=/usr/bin/monis serve --port 8686"),
+        "{unit}"
+    );
+    let which = sb.ok(&["which", "monis"]);
+    assert!(which.contains("1.2.0"), "{which}");
+}
+
 fn port_files(root: &std::path::Path, found: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(root) else {
         return;

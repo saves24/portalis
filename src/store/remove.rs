@@ -202,17 +202,7 @@ pub(crate) fn remove_entries(paths: &Paths, entries: &[StoreEntry]) -> Result<()
                     );
                 }
                 if body.is_some() {
-                    let logical = if paths.root == Path::new("/") {
-                        qualified_path.to_string_lossy().to_string()
-                    } else {
-                        format!(
-                            "/{}",
-                            qualified_path
-                                .strip_prefix(&paths.root)
-                                .unwrap_or(&qualified_path)
-                                .to_string_lossy()
-                        )
-                    };
+                    let logical = paths.logical_path(&qualified_path);
                     removed_launchers.push(RemovedLauncher {
                         path: logical,
                         body,

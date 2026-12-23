@@ -5,6 +5,7 @@
 #[macro_use]
 mod json;
 pub(crate) mod archive;
+mod archive_analysis;
 pub(crate) mod build;
 pub(crate) mod build_types;
 pub(crate) mod cli;
