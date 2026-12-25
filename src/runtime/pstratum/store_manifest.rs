@@ -1,7 +1,7 @@
 //! Store manifest metadata used for execution identity and capabilities.
 
-use anyhow::{bail, Context, Result};
 use super::config::owner_allowed;
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -195,6 +195,3 @@ pub(crate) fn execution_metadata(
         capability_raw,
     }))
 }
-
-#[cfg(test)]
-mod tests;

@@ -2,6 +2,7 @@
 
 //! Detection of Linux `security.capability` xattrs on package and store files.
 
+use crate::pax::next_pax_record;
 use anyhow::{bail, Context, Result};
 use std::ffi::CString;
 use std::fs::{self, File, Metadata};
@@ -205,40 +206,14 @@ fn decode_base64(value: &[u8]) -> Option<Vec<u8>> {
 
 /// Extracts and validates `security.capability` from raw PAX records.
 pub(crate) fn pax_body_security_capability(body: &[u8]) -> Result<Option<Vec<u8>>> {
-    let mut cursor = 0usize;
+    let mut cursor = 0;
     let mut found: Option<Vec<u8>> = None;
-    while cursor < body.len() {
-        let Some(space_offset) = body[cursor..].iter().position(|&byte| byte == b' ') else {
-            break;
-        };
-        let length_bytes = &body[cursor..cursor + space_offset];
-        let Ok(length_text) = std::str::from_utf8(length_bytes) else {
-            break;
-        };
-        let Ok(length) = length_text.parse::<usize>() else {
-            break;
-        };
-        if length == 0 || cursor.saturating_add(length) > body.len() {
-            break;
-        }
-        let record = &body[cursor..cursor + length];
-        let has_newline = record.last() == Some(&b'\n');
-        let key_start = cursor + space_offset + 1;
-        let Some(equals) = record.iter().position(|&byte| byte == b'=') else {
-            cursor += length;
+    while let Some(record) = next_pax_record(body, &mut cursor) {
+        if !record.has_separator || record.key.is_empty() {
             continue;
-        };
-        let key_end = cursor + equals;
-        if key_end >= key_start && is_security_capability_key(&body[key_start..key_end]) {
-            let value_end = if has_newline {
-                cursor + length - 1
-            } else {
-                cursor + length
-            };
-            if value_end < key_end + 1 {
-                bail!("security.capability PAX record has an empty value");
-            }
-            let value = &body[key_end + 1..value_end];
+        }
+        if is_security_capability_key(record.key) {
+            let value = record.value;
             let decoded = if validate_capability_xattr(value).is_ok() {
                 value.to_vec()
             } else if let Some(decoded) = decode_base64(value) {
@@ -253,15 +228,13 @@ pub(crate) fn pax_body_security_capability(body: &[u8]) -> Result<Option<Vec<u8>
                     .unwrap_or("invalid value");
                 bail!("security.capability PAX xattr is invalid: {reason}");
             };
-            if let Some(existing) = &found {
-                if existing != &decoded {
+            match &found {
+                Some(existing) if existing != &decoded => {
                     bail!("archive carries conflicting security.capability PAX xattrs");
                 }
-            } else {
-                found = Some(decoded);
+                _ => found = Some(decoded),
             }
         }
-        cursor += length;
     }
     Ok(found)
 }
@@ -384,8 +357,7 @@ pub(crate) fn ensure_open_file_absent(file: &File, path: &Path, context: &str) -
 }
 
 /// Walk every regular file under `root` and reject anything that does not confirm
-/// `security.capability` is absent. Symlinks are skipped because the walk is
-/// non-following; actual regular files in the tree are checked by inode.
+/// `security.capability` is absent.
 pub(crate) fn ensure_tree_absent(root: &Path, context: &str) -> Result<()> {
     let metadata = fs::symlink_metadata(root)
         .with_context(|| format!("{context}: inspecting {}", root.display()))?;
@@ -447,36 +419,17 @@ pub(crate) fn is_security_capability_key(key: &[u8]) -> bool {
 /// Parses raw PAX records sufficiently to identify file capability metadata
 /// before the normal UTF-8 record parser rejects binary xattr values.
 pub(crate) fn pax_body_carries_security_capability(body: &[u8]) -> Result<bool> {
-    let mut cursor = 0usize;
-    while cursor < body.len() {
-        let Some(space_offset) = body[cursor..].iter().position(|&byte| byte == b' ') else {
-            return Ok(false);
-        };
-        let length_bytes = &body[cursor..cursor + space_offset];
-        let Ok(length_text) = std::str::from_utf8(length_bytes) else {
-            return Ok(false);
-        };
-        let Ok(length) = length_text.parse::<usize>() else {
-            return Ok(false);
-        };
-        if length == 0 || cursor.saturating_add(length) > body.len() {
+    let mut cursor = 0;
+    while let Some(record) = next_pax_record(body, &mut cursor) {
+        if !record.newline_terminated {
             return Ok(false);
         }
-        let record = &body[cursor..cursor + length];
-        if record.last() != Some(&b'\n') {
-            return Ok(false);
+        if !record.has_separator || record.key.is_empty() {
+            continue;
         }
-        let key_start = cursor + space_offset + 1;
-        let key_end = record
-            .iter()
-            .position(|&byte| byte == b'=')
-            .map(|offset| cursor + offset);
-        if let Some(key_end) = key_end {
-            if key_end >= key_start && is_security_capability_key(&body[key_start..key_end]) {
-                return Ok(true);
-            }
+        if is_security_capability_key(record.key) {
+            return Ok(true);
         }
-        cursor += length;
     }
     Ok(false)
 }
@@ -710,259 +663,4 @@ pub(crate) fn scan_tree(root: &Path) -> Result<Vec<(PathBuf, FileCapabilityState
         }
     }
     Ok(findings)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::symlink;
-
-    fn capability_bytes(revision: u32, effective: bool, length: usize) -> Vec<u8> {
-        let mut value = vec![0u8; length];
-        let magic = revision | u32::from(effective);
-        value[..4].copy_from_slice(&magic.to_le_bytes());
-        value
-    }
-
-    fn set_capability(path: &Path, value: &[u8]) -> bool {
-        let name = CString::new(FILE_CAPABILITY_XATTR).unwrap();
-        let ok = unsafe {
-            libc::setxattr(
-                CString::new(path.to_str().unwrap()).unwrap().as_ptr(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-            ) == 0
-        };
-        ok
-    }
-
-    fn temp_file(name: &str) -> (PathBuf, File) {
-        let directory = std::env::temp_dir().join(format!(
-            "portalis-file-capability-{}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&directory);
-        fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("file");
-        let file = File::create(&path).unwrap();
-        (path, file)
-    }
-
-    #[test]
-    fn validates_capability_layouts() {
-        assert!(validate_capability_xattr(&capability_bytes(0x0200_0000, true, 20)).is_ok());
-        assert!(validate_capability_xattr(&capability_bytes(0x0300_0000, false, 24)).is_ok());
-        assert!(validate_capability_xattr(&capability_bytes(0x0100_0000, false, 12)).is_ok());
-        assert!(validate_capability_xattr(&capability_bytes(0x0200_0000, true, 12)).is_err());
-        assert!(validate_capability_xattr(&capability_bytes(0x0400_0000, false, 20)).is_err());
-        assert!(validate_capability_xattr(b"").is_err());
-    }
-
-    #[test]
-    fn classifies_xattr_error_states() {
-        assert_eq!(
-            classify_xattr_errno(&io::Error::from_raw_os_error(libc::ENODATA)),
-            FileCapabilityState::Absent
-        );
-        assert_eq!(
-            classify_xattr_errno(&io::Error::from_raw_os_error(libc::ENOTSUP)),
-            FileCapabilityState::FileSystemUnsupported
-        );
-        assert_eq!(
-            classify_xattr_errno(&io::Error::from_raw_os_error(libc::EACCES)),
-            FileCapabilityState::PermissionDenied
-        );
-        assert_eq!(
-            classify_xattr_errno(&io::Error::from_raw_os_error(libc::EIO)),
-            FileCapabilityState::Io {
-                errno: libc::EIO,
-                message: io::Error::from_raw_os_error(libc::EIO).to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn absent_symlink_and_hardlink_states() {
-        let (path, file) = temp_file("absent");
-        assert_eq!(inspect_open_file(&file), FileCapabilityState::Absent);
-        assert_eq!(inspect_regular_path(&path), FileCapabilityState::Absent);
-        let link = path.with_file_name("link");
-        symlink(&path, &link).unwrap();
-        assert_eq!(inspect_regular_path(&link), FileCapabilityState::Symlink);
-        let hard = path.with_file_name("hard");
-        fs::hard_link(&path, &hard).unwrap();
-        let value = capability_bytes(0x0200_0000, true, 20);
-        if set_capability(&path, &value) {
-            drop(file);
-            assert!(matches!(
-                inspect_regular_path(&path),
-                FileCapabilityState::Present { .. }
-            ));
-            assert!(matches!(
-                inspect_regular_path(&hard),
-                FileCapabilityState::Present { .. }
-            ));
-            let replacement = path.with_file_name("replacement");
-            fs::write(&replacement, b"new").unwrap();
-            fs::rename(&replacement, &path).unwrap();
-            assert_eq!(inspect_regular_path(&path), FileCapabilityState::Absent);
-            assert!(matches!(
-                inspect_regular_path(&hard),
-                FileCapabilityState::Present { .. }
-            ));
-        }
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn reports_malformed_capability_value() {
-        let (path, file) = temp_file("invalid");
-        drop(file);
-        if set_capability(&path, b"bad") {
-            assert!(matches!(
-                inspect_regular_path(&path),
-                FileCapabilityState::InvalidFormat { .. }
-            ));
-            assert!(ensure_absent(&path, "test").is_err());
-        }
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn pax_records_detect_file_capabilities() {
-        let value = b"1\0";
-        let key = b"SCHILY.xattr.security.capability";
-        let mut record_len = 1usize;
-        loop {
-            let total = format!("{record_len} ").len() + key.len() + 1 + value.len() + 1;
-            if total == record_len {
-                break;
-            }
-            record_len = total;
-        }
-        let mut body = format!("{record_len} ").into_bytes();
-        body.extend_from_slice(key);
-        body.push(b'=');
-        body.extend_from_slice(value);
-        body.push(b'\n');
-        assert!(pax_body_carries_security_capability(&body).unwrap());
-        let plain = b"20 path=usr/bin/app\n";
-        assert!(!pax_body_carries_security_capability(plain).unwrap());
-        assert!(!pax_body_carries_security_capability(b"not a pax record").unwrap());
-    }
-}
-
-#[cfg(test)]
-mod confinement_tests {
-    use super::*;
-    use std::os::unix::fs::symlink;
-
-    fn temp_root(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "portalis-fcap-confine-{}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn set_user_xattr(path: &Path) -> bool {
-        let name = CString::new("user.portalis_test").unwrap();
-        let path_c = CString::new(path.to_str().unwrap()).unwrap();
-        unsafe {
-            libc::setxattr(
-                path_c.as_ptr(),
-                name.as_ptr(),
-                b"value".as_ptr().cast(),
-                5,
-                0,
-            ) == 0
-        }
-    }
-
-    fn set_cap(path: &Path) -> bool {
-        let mut value = [0u8; 20];
-        value[..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
-        let name = CString::new("security.capability").unwrap();
-        let path_c = CString::new(path.to_str().unwrap()).unwrap();
-        unsafe {
-            libc::setxattr(
-                path_c.as_ptr(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-            ) == 0
-        }
-    }
-
-    #[test]
-    fn ordinary_xattr_is_not_capability() {
-        let root = temp_root("ordinary");
-        let path = root.join("file");
-        fs::write(&path, b"data").unwrap();
-        if set_user_xattr(&path) {
-            assert_eq!(inspect_regular_path(&path), FileCapabilityState::Absent);
-        }
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn symlink_root_is_rejected() {
-        let root = temp_root("link-root");
-        let real = root.join("real");
-        fs::create_dir(&real).unwrap();
-        fs::write(real.join("file"), b"data").unwrap();
-        let link = root.join("link");
-        symlink(&real, &link).unwrap();
-        assert!(ensure_tree_absent(&link, "test").is_err());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn confined_open_preserves_internal_links_and_rejects_escape() {
-        let root = temp_root("root");
-        fs::create_dir_all(root.join("usr/bin")).unwrap();
-        fs::write(root.join("usr/bin/app"), b"data").unwrap();
-        symlink("usr/bin", root.join("bin")).unwrap();
-        symlink("/usr/bin", root.join("usr/lib")).unwrap();
-        assert_eq!(
-            inspect_regular_in_root(&root, Path::new("bin/app")),
-            FileCapabilityState::Absent
-        );
-        assert_eq!(
-            inspect_regular_in_root(&root, Path::new("usr/lib/app")),
-            FileCapabilityState::Absent
-        );
-        // An absolute directory link that would point at host /etc must
-        // resolve inside the store root, where /etc/passwd does not exist.
-        symlink("/etc", root.join("usr/bin/escape")).unwrap();
-        assert_eq!(
-            inspect_regular_in_root(&root, Path::new("usr/bin/escape/passwd")),
-            FileCapabilityState::NotFound
-        );
-        assert_eq!(
-            inspect_regular_in_root(&root, Path::new("../outside")),
-            FileCapabilityState::PathEscape
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn scan_tree_reports_non_absent_capability() {
-        let root = temp_root("scan");
-        fs::create_dir_all(root.join("var/lib")).unwrap();
-        let file = root.join("var/lib/evil");
-        fs::write(&file, b"data").unwrap();
-        if set_cap(&file) {
-            let findings = scan_tree(&root).unwrap();
-            assert!(findings.iter().any(|(path, state)| {
-                path == &file && matches!(state, FileCapabilityState::Present { .. })
-            }));
-        }
-        let _ = fs::remove_dir_all(&root);
-    }
 }

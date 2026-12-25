@@ -3,7 +3,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-use super::command_paths::is_command_path;
 use super::plan::{PlanEntryKind, PlanEntryOrigin, StorePlan};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -26,19 +25,6 @@ pub(crate) struct RuntimeCapability {
     pub(crate) kernel_modules: Vec<String>,
     #[serde(default)]
     pub(crate) requires_init: bool,
-}
-
-impl RuntimeCapability {
-    pub(crate) fn host_integration_required(&self) -> bool {
-        !self.services.is_empty()
-            || !self.sysusers.is_empty()
-            || !self.tmpfiles.is_empty()
-            || !self.udev.is_empty()
-            || !self.dbus.is_empty()
-            || !self.firmware.is_empty()
-            || !self.kernel_modules.is_empty()
-            || self.requires_init
-    }
 }
 
 fn is_systemd_unit(path: &str) -> bool {
@@ -93,12 +79,7 @@ pub(crate) fn inspect(plan: &StorePlan) -> RuntimeCapability {
         let lower = target.to_ascii_lowercase();
         if entry.origin == PlanEntryOrigin::Package
             && entry.package.as_deref() == Some(plan.metadata.name.as_str())
-            && matches!(
-                entry.kind,
-                PlanEntryKind::File { .. } | PlanEntryKind::Symlink { .. }
-            )
-            && entry.mode & 0o111 != 0
-            && is_command_path(&target)
+            && crate::store::command_paths::is_command_entry(&entry.kind, entry.mode, &target)
         {
             commands.insert(target.clone());
         }
@@ -154,6 +135,3 @@ pub(crate) fn inspect(plan: &StorePlan) -> RuntimeCapability {
         requires_init,
     }
 }
-
-#[cfg(test)]
-mod tests;

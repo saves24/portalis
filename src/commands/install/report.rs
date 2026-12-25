@@ -30,39 +30,6 @@ pub(super) fn report_store(paths: &Paths, installed: &crate::store::install::Ins
     if let Some(entry) = &installed.entry {
         say!("entry     {}", crate::store::layout::printable(entry));
     }
-    if let Ok(manifest) = crate::store::layout::read_manifest(paths, &installed.id) {
-        let integrated_services: Vec<String> = manifest
-            .host_integration
-            .iter()
-            .filter_map(|entry| {
-                entry
-                    .path
-                    .strip_prefix("/usr/local/lib/systemd/system/")
-                    .map(str::to_string)
-            })
-            .collect();
-        if !integrated_services.is_empty() {
-            say!("services  integrated: {}", integrated_services.join(", "));
-        }
-        for (prefix, label) in [
-            ("/usr/local/lib/sysusers.d/", "sysusers  integrated"),
-            ("/usr/local/lib/tmpfiles.d/", "tmpfiles  integrated"),
-        ] {
-            let names: Vec<&str> = manifest
-                .host_integration
-                .iter()
-                .filter_map(|entry| entry.path.strip_prefix(prefix))
-                .collect();
-            if !names.is_empty() {
-                say!("{label}: {}", names.join(", "));
-            }
-        }
-        let pending = crate::store::host_integration::pending_integration(&manifest);
-        if !pending.is_empty() {
-            say!("host integration pending: {}", pending.join(", "));
-            say!("         store body is installed; host-side integration is not complete");
-        }
-    }
     let runtime_reasons = crate::store::runtime_status::unavailable_reasons(paths, &installed.plan);
     if !runtime_reasons.is_empty() {
         say!("runtime   unavailable: {}", runtime_reasons.join("; "));

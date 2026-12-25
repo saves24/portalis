@@ -9,4 +9,3 @@ pub mod protocol;
 pub mod recovery;
 pub mod runtime;
 pub mod state;
-pub mod switches;

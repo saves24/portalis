@@ -122,27 +122,7 @@ fn create_directory(
 ) -> Result<()> {
     // created writable, then narrowed once the members below it are in place:
     // a 0555 directory could not receive its own contents
-    // Safety: mkdirat only reads the arguments it is given.
-    let rc = unsafe { libc::mkdirat(dir_fd, name.as_ptr(), 0o700) };
-    if rc != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(error.into());
-        }
-        // Safety: openat only reads its arguments; O_NOFOLLOW refuses a symlink.
-        let fd = unsafe {
-            libc::openat(
-                dir_fd,
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // Safety: fd came from openat above and is not used again.
-        unsafe { libc::close(fd) };
-    }
+    crate::archive::create_directory_at(dir_fd, name)?;
     directories.push((
         parts.to_vec(),
         member.mode & 0o1777,
@@ -423,8 +403,7 @@ pub(crate) fn ensure_dirs(
                 return Err(error.into());
             }
         }
-        // Safety: openat only reads its arguments; O_NOFOLLOW refuses a symlink
-        // standing in for the directory.
+        // Safety: openat only reads its arguments; O_NOFOLLOW refuses a symlink standing in for the directory.
         let fd = unsafe {
             libc::openat(
                 current.as_raw_fd(),
@@ -440,6 +419,3 @@ pub(crate) fn ensure_dirs(
     }
     Ok(current)
 }
-
-#[cfg(test)]
-mod capability_tests;

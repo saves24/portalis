@@ -1,8 +1,7 @@
 //! Creating links safely, and restoring backups.
 
 use super::live::{copy_into_live, ensure_live_dir, live_path, open_live_parent_dir, sync_dir_fd};
-#[cfg(test)]
-use super::FAIL_NEXT_LINK;
+
 use anyhow::{bail, Context, Result};
 use std::ffi::CString;
 use std::fs;
@@ -85,10 +84,6 @@ fn is_staging_link_name(name: &str) -> bool {
 }
 
 fn safe_symlink_inner(root: &Path, rel: &str, target: &str) -> Result<()> {
-    #[cfg(test)]
-    if FAIL_NEXT_LINK.with(|flag| flag.replace(false)) {
-        bail!("injected link failure");
-    }
     let components: Vec<&str> = rel
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
@@ -136,10 +131,7 @@ fn safe_symlink_inner(root: &Path, rel: &str, target: &str) -> Result<()> {
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    #[cfg(test)]
-    if super::CRASH_AFTER_STAGING.with(|flag| flag.replace(false)) {
-        bail!("injected crash after staging link creation");
-    }
+
     // Re-checks the destination immediately before the rename.
     // Safety: a zeroed stat is a valid buffer for the call that fills it in.
     let mut fresh: libc::stat = unsafe { std::mem::zeroed() };

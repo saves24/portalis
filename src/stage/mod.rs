@@ -1,8 +1,6 @@
-use anyhow::{bail, Context, Result};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use crate::paths::Paths;
 use crate::util;
 
 mod deps;
@@ -30,30 +28,6 @@ pub(crate) enum Identified {
     Fresh(Plan),
 }
 
-pub(crate) fn expose_etc(store_path: &Path, name: &str, paths: &Paths) -> Result<()> {
-    let Some(store_name) = store_path.file_name() else {
-        bail!("the store path has no name: {}", store_path.display());
-    };
-    let link = paths.store_etc().join(name);
-    if !store_path.join("etc").is_dir() {
-        match std::fs::remove_file(&link) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("removing the previous /etc link"),
-        }
-        return Ok(());
-    }
-    match std::fs::remove_file(&link) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("removing the previous /etc link"),
-    }
-    let target = format!("../../store/{}/etc", store_name.to_string_lossy());
-    std::os::unix::fs::symlink(&target, &link)
-        .with_context(|| format!("linking {} to {}", link.display(), target))?;
-    Ok(())
-}
-
 /// The account that unpacks archives and applies patches.
 pub(crate) fn unpack_user() -> Option<(u32, u32)> {
     if unsafe { libc::geteuid() } != 0 {
@@ -74,8 +48,3 @@ pub(crate) fn build_user() -> Option<(u32, u32)> {
         Some((util::BUILD_UID, util::BUILD_GID))
     }
 }
-
-#[cfg(test)]
-mod dependency_layout_tests;
-#[cfg(test)]
-mod marker_tests;

@@ -1,6 +1,5 @@
 //! Process inspection: who is using a store or a live path.
 
-use crate::paths::Paths;
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::Path;
@@ -63,22 +62,8 @@ fn maps_path(line: &str) -> Option<&str> {
     path.starts_with('/').then_some(path)
 }
 
-/// Pids that hold the store open: mapped, executed, the working directory, or an
-/// open descriptor.
-pub(crate) fn processes_using(store: &Path) -> Result<Vec<(u32, String)>> {
-    processes_using_in(Path::new("/proc"), store, false)
-}
-
-pub(crate) fn processes_using_scoped(
-    store: &Path,
-    user_scope: bool,
-) -> Result<Vec<(u32, String)>> {
+pub(crate) fn processes_using_scoped(store: &Path, user_scope: bool) -> Result<Vec<(u32, String)>> {
     processes_using_in(Path::new("/proc"), store, user_scope)
-}
-
-/// Whether any process holds a file from `store`.
-pub(crate) fn store_in_use_in(proc_root: &Path, store: &Path) -> Result<bool> {
-    Ok(!processes_using_in(proc_root, store, false)?.is_empty())
 }
 
 /// Looks through one process for a path under `needle`; the second value says
@@ -129,7 +114,6 @@ fn process_uses(proc_dir: &Path, needle: &str) -> (bool, bool) {
                                 break;
                             }
                         }
-                        // the process closed the descriptor under us
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) if error.raw_os_error() == Some(libc::EBADF) => {}
                         Err(_) => {
@@ -146,9 +130,7 @@ fn process_uses(proc_dir: &Path, needle: &str) -> (bool, bool) {
     (hit, unreadable)
 }
 
-/// The same scan over a given proc filesystem. A pid that cannot be inspected
-/// for a reason other than having exited makes this an error: "cannot tell" has
-/// to reach the caller as "in use".
+/// Scan a proc filesystem for pids using a store path; uninspectable pids are reported as in use.
 fn processes_using_in(
     proc_root: &Path,
     store: &Path,
@@ -202,101 +184,3 @@ fn processes_using_in(
     found.dedup();
     Ok(found)
 }
-
-/// True for boot artifacts, which no user process maps.
-pub(crate) fn is_boot_path(path: &str) -> bool {
-    under(path, "/boot") || under(path, "/lib/modules") || under(path, "/usr/lib/modules")
-}
-
-pub(crate) fn is_critical_path(path: &str, in_use: &std::collections::HashSet<String>) -> bool {
-    let canonical = fs::canonicalize(path)
-        .ok()
-        .map(|resolved| resolved.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.to_string());
-    is_boot_path(path)
-        || is_boot_path(&canonical)
-        || in_use.contains(path)
-        || in_use.contains(&canonical)
-}
-
-pub(crate) fn live_from_store(paths: &Paths, candidate: &str) -> Option<String> {
-    let store = paths
-        .store()
-        .canonicalize()
-        .unwrap_or_else(|_| paths.store());
-    let store = store.to_string_lossy().to_string();
-    let rest = candidate.strip_prefix(&store)?.trim_start_matches('/');
-    let (_package, inner) = rest.split_once('/')?;
-    if inner.is_empty() {
-        None
-    } else {
-        Some(format!("/{inner}"))
-    }
-}
-
-/// Records one path a process holds. A path under the store is reduced to the
-/// live path that backs it; any other path is recorded as given.
-fn record(path: &str, store: &str, paths: &Paths, used: &mut std::collections::HashSet<String>) {
-    if under(path, store) {
-        if let Some(live) = live_from_store(paths, path) {
-            used.insert(live);
-        }
-    } else {
-        used.insert(path.to_string());
-    }
-}
-
-/// Collects live paths currently mapped or executed by any process.
-///
-/// Scope: `/proc/<pid>/maps` and `/proc/<pid>/exe` only. This answers "would
-/// replacing this file disturbs something that is running", not "does any process
-/// hold this store open" — that question belongs to [`store_in_use_in`], which
-/// also looks at `cwd` and open descriptors.
-pub(crate) fn live_paths_in_use(paths: &Paths) -> Result<std::collections::HashSet<String>> {
-    let store = paths.store().to_string_lossy().to_string();
-    let mut used = std::collections::HashSet::new();
-    let mut blind: Vec<u32> = Vec::new();
-    for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        let dir = entry.path();
-        let mut unreadable = false;
-        match fs::read_to_string(dir.join("maps")) {
-            Ok(maps) => {
-                for path in maps.lines().filter_map(maps_path) {
-                    record(&clean(path), &store, paths, &mut used);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => unreadable = true,
-        }
-        match fs::read_link(dir.join("exe")) {
-            Ok(path) => record(&clean(&path.to_string_lossy()), &store, paths, &mut used),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => unreadable = true,
-        }
-        if unreadable {
-            blind.push(pid);
-        }
-    }
-    if !blind.is_empty() {
-        blind.sort_unstable();
-        let shown: Vec<String> = blind.iter().take(5).map(|pid| pid.to_string()).collect();
-        bail!(
-            "cannot tell which files are in use: no access to {} process(es) ({}{})",
-            blind.len(),
-            shown.join(", "),
-            if blind.len() > shown.len() {
-                ", …"
-            } else {
-                ""
-            }
-        );
-    }
-    Ok(used)
-}
-
-#[cfg(test)]
-mod tests;

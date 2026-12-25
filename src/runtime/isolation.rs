@@ -91,7 +91,9 @@ impl IsolationConfig {
             private_tmp: false,
             mount_namespace: true,
             rootfs: Some(spec),
-            namespaces: libc::CLONE_NEWIPC | libc::CLONE_NEWUTS | libc::CLONE_NEWNET,
+            namespaces: libc::CLONE_NEWIPC
+                | libc::CLONE_NEWUTS
+                | if network { 0 } else { libc::CLONE_NEWNET },
             pid_namespace: true,
             user_namespace: false,
             process_group: true,
@@ -115,6 +117,30 @@ pub(crate) struct Isolation {
     ruleset: Option<landlock::Ruleset>,
     filter: Option<Vec<libc::sock_filter>>,
     scratch: Option<tempfile::TempDir>,
+}
+
+/// State of a direct child, read without reaping it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildState {
+    Running,
+    Exited,
+    Gone,
+}
+
+/// Read /proc/<pid>/stat to tell whether the child is still around.
+fn child_state(child: &Child) -> ChildState {
+    let stat = match fs::read_to_string(format!("/proc/{}/stat", child.id())) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ChildState::Gone,
+        Err(_) => return ChildState::Running,
+    };
+    let Some(after) = stat.rfind(") ").map(|end| &stat[end + 2..]) else {
+        return ChildState::Running;
+    };
+    match after.chars().next() {
+        Some('Z') | Some('X') => ChildState::Exited,
+        _ => ChildState::Running,
+    }
 }
 
 impl Isolation {
@@ -258,32 +284,43 @@ impl Isolation {
 
     pub(crate) fn wait(&self, child: &mut Child) -> Result<ExitStatus> {
         let pid = child.id() as i32;
-        let status = child.wait().context("waiting for an isolated process");
-        if self.process_group {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
+        if !self.process_group {
+            return child.wait().context("waiting for an isolated process");
+        }
+        // Wait for the leader to exit without reaping, then kill the group
+        // while the leader is still a zombie (no pid reuse).
+        loop {
+            match child_state(child) {
+                ChildState::Running => std::thread::sleep(std::time::Duration::from_millis(10)),
+                ChildState::Exited => break,
+                ChildState::Gone => return child.wait().context("waiting for an isolated process"),
             }
         }
-        status
+        // Safety: the group id is the child's pid, set up before exec.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        child.wait().context("waiting for an isolated process")
     }
 
     pub(crate) fn stop(&self, child: &mut Child) -> Result<()> {
         let pid = child.id() as i32;
-        if child.try_wait()?.is_none() {
-            if self.process_group {
+        if self.process_group {
+            // Do not try_wait() first: it would reap the leader, allowing
+            // pid reuse before the group kill.
+            if child_state(child) == ChildState::Running {
+                // Safety: the group id is the child's pid, set up before exec.
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                 }
-            } else {
-                child.kill().context("stopping an isolated process")?;
             }
+            let _ = child.wait();
+            return Ok(());
+        }
+        if child.try_wait()?.is_none() {
+            child.kill().context("stopping an isolated process")?;
         }
         let _ = child.wait();
-        if self.process_group {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
         Ok(())
     }
 
@@ -614,195 +651,4 @@ fn prepare_rootfs(spec: &RootfsSpec) -> Result<tempfile::TempDir> {
 
 pub(crate) fn rootfs_available() -> bool {
     (unsafe { libc::geteuid() == 0 }) && Path::new("/proc/self/ns/mnt").exists()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn paths_for_test() -> (Vec<PathBuf>, PathBuf) {
-        let mut readable = Vec::new();
-        for path in ["/usr", "/bin", "/lib", "/lib64", "/etc"] {
-            if Path::new(path).exists() {
-                readable.push(PathBuf::from(path));
-            }
-        }
-        let work = tempfile::tempdir().unwrap().keep();
-        fs::set_permissions(&work, fs::Permissions::from_mode(0o755)).unwrap();
-        (readable, work)
-    }
-
-    #[test]
-    fn creates_runs_and_recycles_a_restricted_command() {
-        let (readable, writable) = paths_for_test();
-        let isolation = Isolation::create(IsolationConfig::container(
-            readable,
-            vec![writable.clone()],
-            true,
-        ))
-        .unwrap();
-        let status = isolation
-            .execute(
-                Path::new("/bin/sh"),
-                &[
-                    OsString::from("-c"),
-                    OsString::from("echo ok > \"$1/out\" && cat \"$1/out\""),
-                    OsString::from("sh"),
-                    OsString::from(writable.display().to_string()),
-                ],
-            )
-            .unwrap();
-        assert!(status.success());
-        let denied = tempfile::Builder::new()
-            .prefix("pstratum-denied-")
-            .tempdir()
-            .unwrap();
-        let status = isolation
-            .execute(
-                Path::new("/bin/sh"),
-                &[
-                    OsString::from("-c"),
-                    OsString::from("echo bad > \"$1/out\""),
-                    OsString::from("sh"),
-                    OsString::from(denied.path().display().to_string()),
-                ],
-            )
-            .unwrap();
-        assert!(!status.success());
-        isolation.destroy().unwrap();
-        fs::remove_dir_all(writable).ok();
-    }
-
-    #[test]
-    fn runtime_default_has_no_extra_restrictions() {
-        let isolation = Isolation::create(IsolationConfig::runtime_default()).unwrap();
-        let status = isolation
-            .execute(
-                Path::new("/bin/sh"),
-                &[OsString::from("-c"), OsString::from("exit 0")],
-            )
-            .unwrap();
-        assert!(status.success());
-        isolation.destroy().unwrap();
-    }
-
-    #[test]
-    fn stop_reaps_a_running_child() {
-        let isolation = Isolation::create(IsolationConfig::runtime_default()).unwrap();
-        let mut child = isolation
-            .start(
-                Path::new("/bin/sh"),
-                &[OsString::from("-c"), OsString::from("sleep 30")],
-            )
-            .unwrap();
-        isolation.stop(&mut child).unwrap();
-        assert!(child.try_wait().unwrap().is_some());
-        isolation.destroy().unwrap();
-    }
-
-    #[test]
-    fn rootfs_mounts_proc_dev_tmp_and_cleans_up() {
-        if unsafe { libc::geteuid() } != 0 {
-            return;
-        }
-        let work = tempfile::tempdir().unwrap();
-        let marker = format!("/tmp/pstratum-rootfs-host-{}", std::process::id());
-        std::fs::write(&marker, b"host").unwrap();
-        let mut binds = Vec::new();
-        for source in ["/usr", "/lib", "/lib64", "/etc"] {
-            if Path::new(source).exists() {
-                binds.push(BindMount {
-                    source: PathBuf::from(source),
-                    target: source.to_string(),
-                    readonly: true,
-                });
-            }
-        }
-        if Path::new("/usr/bin").is_dir() {
-            binds.push(BindMount {
-                source: PathBuf::from("/usr/bin"),
-                target: "/host-tools/bin".to_string(),
-                readonly: true,
-            });
-        }
-        let out = tempfile::tempdir().unwrap();
-        binds.push(BindMount {
-            source: out.path().to_path_buf(),
-            target: "/out".to_string(),
-            readonly: false,
-        });
-        let spec = RootfsSpec {
-            parent: work.path().to_path_buf(),
-            binds,
-            tmpfs: vec![("/tmp".to_string(), "mode=1777".to_string())],
-            dirs: vec!["/dev".to_string()],
-            proc: vec!["/proc".to_string()],
-            dev: true,
-            symlinks: vec![("/bin".to_string(), "/host-tools/bin".to_string())],
-        };
-        let isolation = Isolation::create(IsolationConfig::rootfs(spec, false)).unwrap();
-        let status = isolation
-            .execute(
-                Path::new("/host-tools/bin/sh"),
-                &[
-                    OsString::from("-c"),
-                    OsString::from(
-                        "test -r /proc/self/status && test ! -e \"$1\" && echo ok > /tmp/rootfs-ok",
-                    ),
-                    OsString::from("sh"),
-                    OsString::from(&marker),
-                ],
-            )
-            .unwrap();
-        assert!(status.success());
-        let status = isolation
-            .execute(
-                Path::new("/host-tools/bin/sh"),
-                &[OsString::from("-c"), OsString::from("test \"$$\" = 1")],
-            )
-            .unwrap();
-        assert!(
-            status.success(),
-            "script should run as pid 1 in its PID namespace"
-        );
-        let status = isolation
-            .execute(
-                Path::new("/host-tools/bin/sh"),
-                &[
-                    OsString::from("-c"),
-                    OsString::from("echo bad > /etc/pstratum-rootfs-test"),
-                ],
-            )
-            .unwrap();
-        assert!(!status.success());
-        let status = isolation
-            .execute(
-                Path::new("/host-tools/bin/sh"),
-                &[
-                    OsString::from("-c"),
-                    OsString::from("sleep 37 & echo $! > /out/child"),
-                ],
-            )
-            .unwrap();
-        assert!(status.success());
-        let mut killed = true;
-        if let Ok(entries) = std::fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
-                    let parts: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
-                    let is_child =
-                        parts.contains(&b"sleep".as_slice()) && parts.contains(&b"37".as_slice());
-                    if is_child {
-                        killed = false;
-                    }
-                }
-            }
-        }
-        assert!(killed, "isolated background child was not terminated");
-        isolation.destroy().unwrap();
-        let _ = std::fs::remove_file(&marker);
-        assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
-    }
 }

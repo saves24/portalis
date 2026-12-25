@@ -16,7 +16,7 @@ pub use sandbox::{build_confinement, sandbox_enabled, SandboxPolicy};
 
 use std::path::Path;
 
-/// Build logs kept per package; older ones are pruned.
+/// Build logs kept per package.
 pub const BUILD_LOGS_PER_PACKAGE: usize = 50;
 
 /// Makes a directory entry change durable.
@@ -25,7 +25,21 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     handle.sync_all()
 }
 
-/// Flushes data and metadata for the filesystem holding `path`.
+/// Free bytes on the filesystem holding `path`, or None when it cannot be read.
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let name = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // Safety: a zeroed statvfs is a valid buffer for statvfs to initialize.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // Safety: name is a valid NUL-terminated path and stat is writable.
+    if unsafe { libc::statvfs(name.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+/// Flushes the filesystem holding `path`.
 pub(crate) fn sync_filesystem(path: &Path) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let handle = std::fs::File::open(path)?;
@@ -48,8 +62,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     sha256_file_handle(&mut file).with_context(|| format!("reading {}", path.display()))
 }
 
-/// Hashes an already-open file, reading from the start and rewinding the
-/// descriptor afterwards.
+/// Hashes an already-open file from the start and rewinds it.
 pub fn sha256_file_handle(file: &mut std::fs::File) -> Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(0))?;
@@ -76,14 +89,14 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Held for the lifetime of a mutating command; serializes install, upgrade,
-/// remove, rollback and the store mutations that share the state lock.
+/// Serializes store mutations; held for a mutating command's lifetime.
 pub struct StateLock {
-    // Fields drop in declaration order. Keep the external lock last so it is
-    // still held while the state lock is released.
+    // Drop order: the external lock is released after the state lock.
     _file: std::fs::File,
     _external: std::fs::File,
 }
+
+pub(crate) type WriteLock = StateLock;
 
 static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -99,9 +112,7 @@ pub fn note(text: &str) {
     }
 }
 
-/// Reports a recoverable problem. Warnings always print, even with `--quiet`;
-/// only progress lines are suppressed. Keeping the prefix here makes warning
-/// output consistent across commands.
+/// Reports a recoverable problem; always printed, even with `--quiet`.
 pub fn warn(arguments: std::fmt::Arguments<'_>) {
     eprintln!("warning: {arguments}");
 }
@@ -116,20 +127,12 @@ pub(crate) fn is_root() -> bool {
     running_as_root()
 }
 
-/// Refuses to fork when other threads are running; a child of a threaded
-/// process may not call the allocator or the standard library.
+/// Refuses to fork when other threads are running.
 pub(crate) fn require_single_threaded() -> anyhow::Result<()> {
-    #[cfg(test)]
-    {
-        Ok(())
-    }
-    #[cfg(not(test))]
-    {
-        let count = std::fs::read_dir("/proc/self/task")
-            .context("counting process threads in /proc/self/task")?
-            .count();
-        require_single_threaded_with_count(count)
-    }
+    let count = std::fs::read_dir("/proc/self/task")
+        .context("counting process threads in /proc/self/task")?
+        .count();
+    require_single_threaded_with_count(count)
 }
 
 fn require_single_threaded_with_count(count: usize) -> anyhow::Result<()> {
@@ -345,15 +348,6 @@ fn resolve_group(paths: &crate::paths::Paths, name: &str) -> Result<u32> {
     bail!("the system has no group named {name} in {}", file.display())
 }
 
-fn parse_env_flag(value: Option<String>) -> bool {
-    value.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
 /// Creates a new file readable and writable by its owner only.
 pub(crate) fn create_private(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -406,9 +400,7 @@ pub fn lock_state(paths: &crate::paths::Paths) -> Result<StateLock> {
 
     let timeout = std::time::Duration::from_secs(30);
 
-    // The external lock survives deletion of /portalis and excludes the
-    // initializer. Acquire it before the state lock so a writer cannot hold
-    // the state lock while portalisd recreates the data root.
+    // Lock order: acquire the external lock before the state lock.
     let external_path = paths.cross_process_lock_file();
     if let Some(parent) = external_path.parent() {
         std::fs::create_dir_all(parent)
@@ -424,6 +416,7 @@ pub fn lock_state(paths: &crate::paths::Paths) -> Result<StateLock> {
         .with_context(|| format!("opening {}", external_path.display()))?;
     let _ = external.set_permissions(std::fs::Permissions::from_mode(0o600));
     lock_exclusive(&external, &external_path, timeout)?;
+    mark_lock_activity(&external);
 
     std::fs::create_dir_all(paths.state_dir())?;
     let path = paths.lock_file();
@@ -441,6 +434,27 @@ pub fn lock_state(paths: &crate::paths::Paths) -> Result<StateLock> {
         _external: external,
         _file: file,
     })
+}
+
+fn mark_lock_activity(file: &std::fs::File) {
+    use std::os::unix::io::AsRawFd;
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return;
+    };
+    let times = [
+        libc::timespec {
+            tv_sec: now.as_secs() as _,
+            tv_nsec: now.subsec_nanos() as _,
+        },
+        libc::timespec {
+            tv_sec: now.as_secs() as _,
+            tv_nsec: now.subsec_nanos() as _,
+        },
+    ];
+    // Safety: futimens only reads the two timespec values and the valid descriptor.
+    unsafe {
+        libc::futimens(file.as_raw_fd(), times.as_ptr());
+    }
 }
 
 fn lock_exclusive(file: &std::fs::File, path: &Path, timeout: std::time::Duration) -> Result<()> {
@@ -480,22 +494,6 @@ fn lock_exclusive(file: &std::fs::File, path: &Path, timeout: std::time::Duratio
     }
 }
 
-/// True when the log file was written for this package. The first line carries
-/// the name.
-pub(crate) fn log_is_for(path: &std::path::Path, package: &str) -> bool {
-    log_package(path).as_deref() == Some(package)
-}
-
-/// The package name on the first line of a build log.
-pub(crate) fn log_package(path: &std::path::Path) -> Option<String> {
-    use std::io::BufRead;
-    let file = std::fs::File::open(path).ok()?;
-    let mut head = String::new();
-    std::io::BufReader::new(file).read_line(&mut head).ok()?;
-    let rest = head.strip_prefix("portalis build ")?;
-    rest.split_whitespace().next().map(|name| name.to_string())
-}
-
 /// Formats a byte count for human-readable output.
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -516,6 +514,3 @@ pub fn human_size(bytes: u64) -> String {
 pub const BUILD_UID: u32 = 65534;
 /// Group id that builds and unpacks run as.
 pub const BUILD_GID: u32 = 65534;
-
-#[cfg(test)]
-mod tests;

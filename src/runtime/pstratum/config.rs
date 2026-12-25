@@ -39,16 +39,6 @@ pub(super) fn validate_config(config: &PstratumConfig, target: &str) -> Result<(
             base_canonical.display()
         );
     }
-    let archive_base = archive_store_base();
-    if fs::canonicalize(&archive_base)
-        .ok()
-        .is_some_and(|base| root_canonical.starts_with(base))
-    {
-        bail!(
-            "store root {} is archived; switch to it before running",
-            root_canonical.display()
-        );
-    }
     if root_canonical == base_canonical || !root_canonical.starts_with(&base_canonical) {
         bail!(
             "store root {} is outside {}",
@@ -158,16 +148,6 @@ fn root_override() -> Option<PathBuf> {
 fn user_data_root(root: &Path) -> Option<PathBuf> {
     let candidate = root.join(".portalis");
     candidate.is_dir().then_some(candidate)
-}
-
-pub(super) fn archive_store_base() -> PathBuf {
-    match root_override() {
-        Some(root) => match user_data_root(&root) {
-            Some(base) => base.join("archive/stores"),
-            None => root.join("portalis/archive/stores"),
-        },
-        None => PathBuf::from("/portalis/archive/stores"),
-    }
 }
 
 pub(super) fn store_base() -> Result<PathBuf> {

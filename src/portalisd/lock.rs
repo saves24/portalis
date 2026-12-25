@@ -1,8 +1,4 @@
-//! Cross-process initialization lock.
-//!
-//! The lock lives under the configuration directory, outside the data root.
-//! That keeps it available when `/portalis` disappears and lets normal writers
-//! exclude the initializer without recreating the data root merely to lock it.
+//! Cross-process initialization lock, stored under the configuration directory.
 
 use anyhow::{bail, Context, Result};
 use std::fs::OpenOptions;
@@ -58,12 +54,8 @@ impl InitLock {
     }
 }
 
-/// A non-blocking shared lock over the same external writer lock.
-///
-/// Writers hold `/etc/portalis/write.lock` exclusively for the whole write
-/// transaction (CLI `lock_state()` and portalisd initialization). A shared lock
-/// lets read-only portalisd scans fail fast with "busy" instead of observing a
-/// half-applied database/live-tree transaction.
+/// Non-blocking shared lock over `/etc/portalis/write.lock`; lets read-only
+/// scans fail fast with "busy" while writers hold it exclusively.
 pub struct ReadLock {
     _file: std::fs::File,
 }

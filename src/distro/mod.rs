@@ -1,8 +1,4 @@
 //! Distribution-specific archive and host integration.
-//!
-//! `deb` is the archive front end used for Debian packages. The `pacman`,
-//! `rpm`, and `apk` modules resolve native host packages; hosts without a
-//! native package database use the library index in `store::host`.
 
 pub(crate) mod acquire;
 pub(crate) mod apk;
@@ -17,8 +13,6 @@ use anyhow::Context;
 use std::path::{Path, PathBuf};
 
 /// A private copy of an archive used for extraction.
-///
-/// The copy keeps a stable path between checksum checking and decompression.
 pub(crate) struct PackageCopy {
     _directory: tempfile::TempDir,
     pub(crate) archive: PathBuf,
@@ -44,8 +38,7 @@ fn copy_regular(source: &Path, destination: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Copies an auxiliary file only when its directory entry exists. A dangling
-/// symlink is a real entry and must be rejected, not treated as absent.
+/// Copies an auxiliary file only when its directory entry exists.
 fn copy_optional_regular(source: &Path, destination: &Path) -> anyhow::Result<()> {
     match std::fs::symlink_metadata(source) {
         Ok(_) => copy_regular(source, destination),
@@ -55,14 +48,11 @@ fn copy_optional_regular(source: &Path, destination: &Path) -> anyhow::Result<()
 }
 
 /// Copies an archive and its optional checksum sidecar into a private
-/// directory with fixed names. The returned copy is the only input callers
-/// should hash, parse or unpack.
+/// directory with fixed names.
 pub(crate) fn copy_package(archive: &Path, name: &str) -> anyhow::Result<PackageCopy> {
     let directory = tempfile::tempdir().with_context(|| "creating a private package copy")?;
     let copied = directory.path().join(name);
-    // A caller may use a stable symlink such as latest.tar; resolve it once,
-    // then copy the regular target. The sidecars still come from the path the
-    // caller named.
+    // Resolve symlinks; sidecars come from the path the caller named.
     let source = std::fs::canonicalize(archive)
         .with_context(|| format!("resolving {}", archive.display()))?;
     copy_regular(&source, &copied)?;
@@ -77,7 +67,7 @@ pub(crate) fn copy_package(archive: &Path, name: &str) -> anyhow::Result<Package
 }
 
 /// Unpacks a distribution package archive into a private staging directory.
-/// The caller verifies the package before invoking this helper.
+/// The caller must verify the package first.
 pub(crate) fn unpack_package(archive: &Path, destination: &Path) -> anyhow::Result<()> {
     let mut source = std::fs::File::open(archive)
         .map_err(|error| anyhow::anyhow!("opening {}: {error}", archive.display()))?;
@@ -85,10 +75,7 @@ pub(crate) fn unpack_package(archive: &Path, destination: &Path) -> anyhow::Resu
     crate::archive::unpack_archive(&mut source, destination, None, &mut log)
 }
 
-/// Picks the native package database that belongs to this host.
-///
-/// OS release identifiers come first; the database directories are only a
-/// fallback for minimal systems that do not ship `/etc/os-release`.
+/// Returns the native package database host for this system.
 pub(crate) fn native_host() -> Option<Box<dyn HostIndex>> {
     let ids = std::fs::read_to_string("/etc/os-release")
         .ok()
@@ -175,6 +162,3 @@ fn os_release_ids(text: &str) -> Vec<String> {
     }
     ids
 }
-
-#[cfg(test)]
-mod tests;

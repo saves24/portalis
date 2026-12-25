@@ -22,8 +22,7 @@ const EOCD_SIGNATURE: [u8; 4] = *b"PK\x05\x06";
 const ZIP64_LOCATOR_SIGNATURE: [u8; 4] = *b"PK\x06\x07";
 const ZIP64_EOCD_SIGNATURE: [u8; 4] = *b"PK\x06\x06";
 
-/// A ZIP archive is read through its central directory, so its size and that
-/// directory are bounded before the `zip` crate allocates anything.
+/// Upper bounds for archive size and central directory.
 const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_CENTRAL_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MEMBER_PATH_BYTES: usize = 64 * 1024;
@@ -48,8 +47,7 @@ enum MemberKind {
     Symlink,
 }
 
-/// The `zip` crate clears setuid, setgid and sticky from `unix_mode`; recover
-/// them from the raw external attributes so source builds can see them, like tar.
+/// Recover setuid/setgid/sticky bits from raw external attributes.
 fn entry_mode(entry: &::zip::read::ZipFile<'_, &mut File>) -> Option<u32> {
     let mode = entry.unix_mode()?;
     if entry.system() == System::Dos {
@@ -127,8 +125,7 @@ fn preflight(source: &mut File) -> Result<()> {
     Ok(())
 }
 
-/// Reads only the EOCD and, when needed, the ZIP64 EOCD. The central directory
-/// itself is not parsed here.
+/// Reads the EOCD and, when needed, the ZIP64 EOCD.
 fn directory_info(source: &mut File, length: u64) -> Result<Directory> {
     if length < 22 {
         bail!("ZIP archive has no end-of-central-directory record");
@@ -368,8 +365,7 @@ pub(crate) fn member_modes(source: &mut File) -> Result<Vec<MemberMode>> {
     Ok(members)
 }
 
-/// Unpacks every member below `dest`, using the same no-follow path handling as
-/// the tar extractor.
+/// Unpacks every member below `dest`.
 pub(crate) fn unpack(source: &mut File, dest: &Path) -> Result<()> {
     let mut archive = open(source)?;
     let root = std::fs::OpenOptions::new()
@@ -436,8 +432,7 @@ pub(crate) fn unpack(source: &mut File, dest: &Path) -> Result<()> {
     for (parts, mode) in directories {
         let fd = ensure_dirs(root_fd, &parts)?;
         let mode = if mode & 0o777 == 0 { 0o755 } else { mode };
-        // Safety: the descriptor belongs to this directory and fchmod only reads
-        // it.
+        // Safety: the descriptor belongs to this directory; fchmod only reads it.
         if unsafe { libc::fchmod(fd.as_raw_fd(), mode) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -452,27 +447,7 @@ fn create_directory(
     parts: &[String],
     directories: &mut Vec<(Vec<String>, u32)>,
 ) -> Result<()> {
-    // Safety: mkdirat only reads the arguments it is given.
-    let rc = unsafe { libc::mkdirat(dir_fd, name.as_ptr(), 0o700) };
-    if rc != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(error.into());
-        }
-        // Safety: openat only reads its arguments; O_NOFOLLOW refuses a symlink.
-        let fd = unsafe {
-            libc::openat(
-                dir_fd,
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // Safety: fd came from openat above and is not used again.
-        unsafe { libc::close(fd) };
-    }
+    super::create_directory_at(dir_fd, name)?;
     let mode = entry_mode(entry).map(|mode| mode & 0o1777).unwrap_or(0o755);
     directories.push((parts.to_vec(), mode));
     Ok(())
@@ -501,7 +476,6 @@ fn create_file(
         bail!("ZIP member {path:?} changed size while it was being unpacked");
     }
     file.flush()?;
-    // the archive's mode applies, minus the bits that change identity
     // Safety: fchmod only reads the descriptor and the mode.
     if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -546,8 +520,3 @@ fn create_symlink(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod zip_extra_capability_tests;

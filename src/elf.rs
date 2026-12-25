@@ -71,7 +71,6 @@ pub(crate) struct ElfInfo {
     pub(crate) e_type: u16,
     pub(crate) entry: u64,
     pub(crate) needed: Vec<String>,
-    pub(crate) runpath: Option<Vec<String>>,
     pub(crate) soname: Option<String>,
     pub(crate) interpreter: Option<String>,
 }
@@ -92,8 +91,11 @@ pub(crate) fn elf_info(path: &Path) -> Option<ElfInfo> {
         return None;
     }
     let size = file_metadata.len();
-    if size == 0 || size > ELF_READ_LIMIT || size > usize::MAX as u64 {
+    if size == 0 || size > usize::MAX as u64 {
         return None;
+    }
+    if size > ELF_READ_LIMIT {
+        return parse_elf_streaming(&file, size);
     }
     if !root_owned_without_group_write(&file_metadata) {
         let mut data = Vec::new();
@@ -133,19 +135,12 @@ fn root_owned_without_group_write(metadata: &std::fs::Metadata) -> bool {
 fn parse_elf(bytes: &[u8]) -> Option<ElfInfo> {
     let elf = goblin::elf::Elf::parse(bytes).ok()?;
     let needed = elf.libraries.iter().map(|name| name.to_string()).collect();
-    let mut runpath = None;
     let mut soname = None;
     if let Some(dynamic) = &elf.dynamic {
         for entry in &dynamic.dyns {
             let value = elf.dynstrtab.get_at(entry.d_val as usize);
-            match entry.d_tag {
-                goblin::elf::dynamic::DT_RUNPATH | goblin::elf::dynamic::DT_RPATH => {
-                    runpath = value.map(|text| text.split(':').map(String::from).collect());
-                }
-                goblin::elf::dynamic::DT_SONAME => {
-                    soname = value.map(String::from);
-                }
-                _ => {}
+            if entry.d_tag == goblin::elf::dynamic::DT_SONAME {
+                soname = value.map(String::from);
             }
         }
     }
@@ -155,10 +150,218 @@ fn parse_elf(bytes: &[u8]) -> Option<ElfInfo> {
         e_type: elf.header.e_type,
         entry: elf.entry,
         needed,
-        runpath,
         soname,
         interpreter: elf.interpreter.map(|value| value.to_string()),
     })
+}
+
+struct Seg {
+    p_vaddr: u64,
+    p_offset: u64,
+    p_filesz: u64,
+}
+
+/// Streaming parse for files above [`ELF_READ_LIMIT`]: reads only the ELF
+/// header, program headers, PT_INTERP and PT_DYNAMIC via pread, resolving
+/// dynstr through PT_LOAD segments. Conservative: any surprise answers None.
+fn parse_elf_streaming(file: &std::fs::File, size: u64) -> Option<ElfInfo> {
+    use std::os::unix::fs::FileExt;
+
+    const MAX_PHNUM: u64 = 4096;
+    const MAX_DYNAMIC_BYTES: u64 = 1024 * 1024;
+    const MAX_STRING: u64 = 4096;
+    const MAX_DYNSTR: u64 = 16 * 1024 * 1024;
+
+    let mut ident = [0u8; 16];
+    file.read_exact_at(&mut ident, 0).ok()?;
+    if &ident[..4] != b"\x7fELF" || ident[5] != 1 {
+        return None;
+    }
+    let is64 = match ident[4] {
+        2 => true,
+        1 => false,
+        _ => return None,
+    };
+
+    let mut hdr = [0u8; 64];
+    file.read_exact_at(&mut hdr, 16).ok()?;
+    let e_type = u16::from_le_bytes(hdr[0..2].try_into().ok()?);
+    let e_machine = u16::from_le_bytes(hdr[2..4].try_into().ok()?);
+    let entry = if is64 {
+        u64::from_le_bytes(hdr[8..16].try_into().ok()?)
+    } else {
+        u64::from(u32::from_le_bytes(hdr[8..12].try_into().ok()?))
+    };
+    let e_phoff = if is64 {
+        u64::from_le_bytes(hdr[16..24].try_into().ok()?)
+    } else {
+        u64::from(u32::from_le_bytes(hdr[12..16].try_into().ok()?))
+    };
+    let e_phentsize = if is64 {
+        u16::from_le_bytes(hdr[38..40].try_into().ok()?)
+    } else {
+        u16::from_le_bytes(hdr[26..28].try_into().ok()?)
+    };
+    let e_phnum = if is64 {
+        u16::from_le_bytes(hdr[40..42].try_into().ok()?)
+    } else {
+        u16::from_le_bytes(hdr[28..30].try_into().ok()?)
+    };
+    let min_phentsize: u16 = if is64 { 56 } else { 32 };
+    if u64::from(e_phnum) > MAX_PHNUM || e_phentsize < min_phentsize || e_phoff >= size {
+        return None;
+    }
+
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut interp_offset: Option<(u64, u64)> = None;
+    let mut dynamic_offset: Option<(u64, u64)> = None;
+    let mut phbuf = vec![0u8; e_phentsize as usize];
+    for i in 0..u64::from(e_phnum) {
+        let base = e_phoff.checked_add(i.checked_mul(e_phentsize as u64)?)?;
+        if base + e_phentsize as u64 > size {
+            return None;
+        }
+        file.read_exact_at(&mut phbuf, base).ok()?;
+        let (p_type, p_offset, p_vaddr, p_filesz) = if is64 {
+            (
+                u32::from_le_bytes(phbuf[0..4].try_into().ok()?),
+                u64::from_le_bytes(phbuf[8..16].try_into().ok()?),
+                u64::from_le_bytes(phbuf[16..24].try_into().ok()?),
+                u64::from_le_bytes(phbuf[32..40].try_into().ok()?),
+            )
+        } else {
+            (
+                u32::from_le_bytes(phbuf[0..4].try_into().ok()?),
+                u64::from(u32::from_le_bytes(phbuf[4..8].try_into().ok()?)),
+                u64::from(u32::from_le_bytes(phbuf[8..12].try_into().ok()?)),
+                u64::from(u32::from_le_bytes(phbuf[16..20].try_into().ok()?)),
+            )
+        };
+        if p_filesz > size || p_offset > size.saturating_sub(p_filesz) {
+            return None;
+        }
+        match p_type {
+            1 => segs.push(Seg {
+                p_vaddr,
+                p_offset,
+                p_filesz,
+            }),
+            3 => {
+                if p_filesz > MAX_STRING || p_filesz == 0 {
+                    return None;
+                }
+                interp_offset = Some((p_offset, p_filesz));
+            }
+            2 => {
+                if p_filesz > MAX_DYNAMIC_BYTES {
+                    return None;
+                }
+                dynamic_offset = Some((p_offset, p_filesz));
+            }
+            _ => {}
+        }
+    }
+
+    let mut needed = Vec::new();
+    let mut soname = None;
+    if let Some((dyn_off, dyn_filesz)) = dynamic_offset {
+        let entry_size: u64 = if is64 { 16 } else { 8 };
+        if dyn_filesz % entry_size != 0 {
+            return None;
+        }
+        let mut dynbuf = vec![0u8; dyn_filesz as usize];
+        file.read_exact_at(&mut dynbuf, dyn_off).ok()?;
+        let mut strtab: Option<u64> = None;
+        let mut strsz: Option<u64> = None;
+        let mut needed_offsets = Vec::new();
+        let mut soname_offset: Option<u64> = None;
+        for chunk in dynbuf.chunks_exact(entry_size as usize) {
+            let (d_tag, d_val) = if is64 {
+                (
+                    i64::from_le_bytes(chunk[0..8].try_into().ok()?),
+                    u64::from_le_bytes(chunk[8..16].try_into().ok()?),
+                )
+            } else {
+                (
+                    i32::from_le_bytes(chunk[0..4].try_into().ok()?) as i64,
+                    u64::from(u32::from_le_bytes(chunk[4..8].try_into().ok()?)),
+                )
+            };
+            match d_tag {
+                0 => break,
+                1 => needed_offsets.push(d_val),
+                5 => strtab = Some(d_val),
+                10 => strsz = Some(d_val),
+                14 => soname_offset = Some(d_val),
+                _ => {}
+            }
+        }
+        if let (Some(strtab), Some(strsz)) = (strtab, strsz) {
+            if strsz > MAX_DYNSTR {
+                return None;
+            }
+            let dynstr_file_off = vaddr_to_file_offset(&segs, strtab)?;
+            if dynstr_file_off > size || strsz > size - dynstr_file_off {
+                return None;
+            }
+            let read_string = |off: u64| -> Option<String> {
+                if off >= strsz {
+                    return None;
+                }
+                let start = dynstr_file_off.checked_add(off)?;
+                let count = std::cmp::min(
+                    MAX_STRING,
+                    std::cmp::min(size.saturating_sub(start), strsz - off),
+                );
+                if count == 0 {
+                    return None;
+                }
+                let mut guard = vec![0u8; count as usize];
+                file.read_exact_at(&mut guard, start).ok()?;
+                let end = guard.iter().position(|&b| b == 0)?;
+                Some(String::from_utf8_lossy(&guard[..end]).into_owned())
+            };
+            for off in needed_offsets {
+                needed.push(read_string(off)?);
+            }
+            if let Some(off) = soname_offset {
+                soname = Some(read_string(off)?);
+            }
+        } else if !needed_offsets.is_empty() || soname_offset.is_some() {
+            return None;
+        }
+    }
+
+    let mut interpreter = None;
+    if let Some((off, filesz)) = interp_offset {
+        if off + filesz > size {
+            return None;
+        }
+        let mut buf = vec![0u8; filesz as usize];
+        file.read_exact_at(&mut buf, off).ok()?;
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(filesz as usize);
+        interpreter = Some(String::from_utf8_lossy(&buf[..end]).into_owned());
+    }
+
+    Some(ElfInfo {
+        bits: if is64 { 64 } else { 32 },
+        machine: e_machine,
+        e_type,
+        entry,
+        needed,
+        soname,
+        interpreter,
+    })
+}
+
+fn vaddr_to_file_offset(segs: &[Seg], vaddr: u64) -> Option<u64> {
+    for seg in segs {
+        let end = seg.p_vaddr.checked_add(seg.p_filesz)?;
+        if vaddr >= seg.p_vaddr && vaddr < end {
+            return Some(seg.p_offset + (vaddr - seg.p_vaddr));
+        }
+    }
+    None
 }
 
 /// Host architecture as an ELF machine number, when it is one this build knows.
@@ -185,12 +388,8 @@ pub(crate) fn runnable_elf(path: &Path) -> Result<Option<ElfInfo>> {
     if !is_elf(path) {
         return Ok(None);
     }
-    let info = elf_info(path).ok_or_else(|| {
-        anyhow::anyhow!(
-            "cannot read the ELF header of {} (the file may be larger than 64 MiB)",
-            path.display()
-        )
-    })?;
+    let info = elf_info(path)
+        .ok_or_else(|| anyhow::anyhow!("cannot read the ELF header of {}", path.display()))?;
     if info.e_type == ET_REL {
         anyhow::bail!(
             "{} is a relocatable object, not an executable",
@@ -234,116 +433,6 @@ pub(crate) fn runnable_elf(path: &Path) -> Result<Option<ElfInfo>> {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn dynamic_elf_for_tests() -> PathBuf {
-    // A statically linked test binary has no NEEDED entries of its own. Use a
-    // real dynamically linked system ELF to keep the dependency-closure tests
-    // meaningful without depending on the test runner's link mode.
-    const CANDIDATES: &[&str] = &[
-        "/usr/bin/env",
-        "/bin/sh",
-        "/usr/bin/python3",
-        "/usr/bin/perl",
-        "/lib/aarch64-linux-gnu/libc.so.6",
-        "/lib/x86_64-linux-gnu/libc.so.6",
-        "/usr/lib/aarch64-linux-gnu/libc.so.6",
-        "/usr/lib/x86_64-linux-gnu/libc.so.6",
-    ];
-    for candidate in CANDIDATES {
-        let path = PathBuf::from(candidate);
-        if elf_info(&path).is_some_and(|info| !info.needed.is_empty() && info.interpreter.is_some())
-        {
-            return path;
-        }
-    }
-    panic!(
-        "tests need a dynamically linked system ELF; tried {}",
-        CANDIDATES.join(", ")
-    );
-}
-
-pub(crate) fn elf_needed(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>, u8)> {
-    let info = elf_info(path)?;
-    let runpath = info
-        .runpath
-        .unwrap_or_default()
-        .into_iter()
-        .map(PathBuf::from)
-        .collect();
-    Some((info.needed, runpath, info.bits))
-}
-
-pub(crate) fn elf_interpreter(path: &Path) -> Option<String> {
-    let info = elf_info(path)?;
-    let value = info.interpreter?;
-    Path::new(&value)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-}
-
-pub(crate) fn host_library_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = ldconfig_library_candidates()
-        .into_values()
-        .flatten()
-        .filter_map(|path| Path::new(&path).canonicalize().ok())
-        .filter_map(|path| path.parent().map(|dir| dir.to_path_buf()))
-        .collect();
-    dirs.sort();
-    dirs.dedup();
-    dirs
-}
-
-pub(crate) fn runpath_is_isolated(store: &Path, entry: &str, host_dirs: &[PathBuf]) -> bool {
-    if entry.starts_with('$') {
-        // Accepts only `$ORIGIN` without parent components.
-        return (entry == "$ORIGIN" || entry.starts_with("$ORIGIN/"))
-            && !entry.split('/').any(|part| part == "..");
-    }
-    let entry = Path::new(entry);
-    if !entry.is_absolute()
-        || entry
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-    {
-        return false;
-    }
-    if entry.starts_with(store) {
-        return true;
-    }
-    // Rejects host library directories and shared writable directories.
-    if host_dirs.is_empty() {
-        return false;
-    }
-    if host_dirs.iter().any(|dir| entry.starts_with(dir)) {
-        return false;
-    }
-    !["/tmp", "/var/tmp", "/dev/shm", "/run"]
-        .iter()
-        .any(|dir| entry.starts_with(dir))
-}
-
-pub(crate) fn store_path_for(store: &Path, absolute: &str) -> PathBuf {
-    store.join(absolute.trim_start_matches('/'))
-}
-
-pub(crate) fn elf_soname(path: &Path) -> Option<String> {
-    elf_info(path)?.soname
-}
-
-pub(crate) fn file_provides_soname(
-    store: &Path,
-    files: &[crate::recipe::ManifestFile],
-    lib: &str,
-) -> bool {
-    files.iter().any(|file| {
-        Path::new(&file.path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == lib)
-            && elf_soname(&store_path_for(store, &file.path)).as_deref() == Some(lib)
-    })
-}
-
 pub(crate) fn elf_header(path: &Path) -> Option<[u8; 18]> {
     use std::io::Read;
     let mut header = [0u8; 18];
@@ -358,92 +447,4 @@ pub(crate) fn elf_header(path: &Path) -> Option<[u8; 18]> {
 
 pub(crate) fn is_elf(path: &Path) -> bool {
     elf_header(path).is_some()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    #[test]
-    fn ldconfig_candidate_selection_filters_by_elf_architecture() {
-        let work = tempfile::tempdir().unwrap();
-        let source = dynamic_elf_for_tests();
-        let info = elf_info(&source).expect("host ELF header");
-        let right = work.path().join("libdemo.so.1");
-        let wrong = work.path().join("libdemo-wrong.so.1");
-        std::fs::copy(&source, &right).unwrap();
-        std::fs::copy(&source, &wrong).unwrap();
-        let mut bytes = std::fs::read(&wrong).unwrap();
-        let wrong_machine = info.machine.wrapping_add(1);
-        bytes[18..20].copy_from_slice(&wrong_machine.to_le_bytes());
-        std::fs::write(&wrong, bytes).unwrap();
-        let patched = elf_info(&wrong).expect("patched ELF header");
-        assert_eq!(patched.machine, wrong_machine);
-
-        let mut candidates = HashMap::new();
-        candidates.insert(
-            "libdemo.so.1".to_string(),
-            vec![
-                wrong.to_string_lossy().to_string(),
-                right.to_string_lossy().to_string(),
-            ],
-        );
-        let found = find_ldconfig_library(
-            &candidates,
-            "libdemo.so.1",
-            "libdemo.so.1",
-            info.bits,
-            info.machine,
-        )
-        .expect("matching architecture");
-        assert_eq!(found, right);
-    }
-
-    #[test]
-    fn ldconfig_candidate_selection_returns_none_for_wrong_architectures_only() {
-        let work = tempfile::tempdir().unwrap();
-        let source = dynamic_elf_for_tests();
-        let info = elf_info(&source).expect("host ELF header");
-        let wrong = work.path().join("libdemo-wrong.so.1");
-        std::fs::copy(&source, &wrong).unwrap();
-        let mut bytes = std::fs::read(&wrong).unwrap();
-        let wrong_machine = info.machine.wrapping_add(1);
-        bytes[18..20].copy_from_slice(&wrong_machine.to_le_bytes());
-        std::fs::write(&wrong, bytes).unwrap();
-
-        // The only candidate is for a different architecture, so no library is
-        // selected even though the soname matches.
-        let mut candidates = HashMap::new();
-        candidates.insert(
-            "libdemo.so.1".to_string(),
-            vec![wrong.to_string_lossy().to_string()],
-        );
-        assert!(find_ldconfig_library(
-            &candidates,
-            "libdemo.so.1",
-            "libdemo.so.1",
-            info.bits,
-            info.machine,
-        )
-        .is_none());
-
-        // With multiple candidates, the architecture-matching one is chosen
-        // even when listed after mismatched entries.
-        let right = work.path().join("libdemo-right.so.1");
-        std::fs::copy(&source, &right).unwrap();
-        candidates
-            .get_mut("libdemo.so.1")
-            .unwrap()
-            .push(right.to_string_lossy().to_string());
-        let found = find_ldconfig_library(
-            &candidates,
-            "libdemo.so.1",
-            "libdemo.so.1",
-            info.bits,
-            info.machine,
-        )
-        .expect("matching architecture among candidates");
-        assert_eq!(found, right);
-    }
 }

@@ -78,18 +78,6 @@ impl Conf {
         self.last(key)
     }
 
-    pub fn all(&self, key: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut index = 0;
-        if let Some(values) = self.values.get(key) {
-            for value in values {
-                out.push(self.render(key, value, index));
-                index += 1;
-            }
-        }
-        out
-    }
-
     fn last(&self, key: &str) -> Option<String> {
         let values = self.values.get(key)?;
         let index = values.len().saturating_sub(1);
@@ -117,15 +105,6 @@ impl Conf {
         match self.last(key) {
             Some(raw) => split_list(&raw),
             None => Vec::new(),
-        }
-    }
-
-    pub fn flag(&self, key: &str, default: bool) -> Result<bool> {
-        match self.last(key) {
-            None => Ok(default),
-            Some(value) if value == "true" => Ok(true),
-            Some(value) if value == "false" => Ok(false),
-            Some(other) => bail!("{key} must be true or false, found {other}"),
         }
     }
 

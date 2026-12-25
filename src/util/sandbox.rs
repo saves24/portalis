@@ -63,10 +63,8 @@ pub(crate) fn read_only_view() -> Vec<(String, String)> {
     view
 }
 
-/// True when a step that must stay offline can still reach the network.
-///
-/// Landlock handles the file system; this path also installs a socket filter
-/// that blocks INET and INET6 sockets.
+/// True when an offline-required step can still reach the network; the
+/// non-Landlock/bwrap path blocks INET/INET6 via a socket filter.
 pub(super) fn network_left_open(network_allowed: bool, confinement: &str) -> bool {
     if network_allowed {
         return false;
@@ -74,9 +72,7 @@ pub(super) fn network_left_open(network_allowed: bool, confinement: &str) -> boo
     !matches!(confinement, "bubblewrap" | "landlock")
 }
 
-/// The confinement build steps run under on this host. Self-developed
-/// Landlock/seccomp isolation is preferred; bubblewrap is a compatibility
-/// fallback only when Landlock is unavailable.
+/// Confinement build steps run under on this host.
 pub fn build_confinement() -> &'static str {
     if crate::landlock::available() {
         "landlock"
@@ -94,7 +90,7 @@ pub fn sandbox_enabled() -> bool {
         if crate::landlock::available() {
             return false;
         }
-        // Runs a trivial sandbox to verify bwrap works.
+        // Verify bwrap works by running a trivial sandbox.
         let Some(bwrap) = crate::util::trusted_program("bwrap") else {
             return false;
         };

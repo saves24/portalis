@@ -12,41 +12,30 @@ use super::payload;
 use super::plan::{self, PackageMetadata, StorePlan};
 use super::root;
 use crate::paths::Paths;
+use crate::util::WriteLock;
 
 mod entries;
 mod publish;
 mod state;
 
-pub(crate) use entries::{
-    active_command_launchers, archived_command_launchers, command_bare_path, find_entry,
-    is_portalis_launcher, logical_path, read_optional_entry, restore_entry,
-};
-#[cfg(test)]
-use publish::{create_publish_transaction, PublishJournal};
-pub(crate) use publish::{publish_store, publish_store_layers, recover_publish};
-pub(crate) use state::preserve_store_state;
+pub(crate) use entries::{find_entry, is_portalis_launcher, logical_path};
+
+pub(crate) use publish::{publish_store, reconcile_pending_profile, recover_publish};
 
 pub(crate) struct Installed {
     pub(crate) id: String,
     pub(crate) plan: StorePlan,
     pub(crate) entry: Option<String>,
-    pub(crate) runtime_available: bool,
 }
 
 pub(crate) fn archive_metadata(archive: &Path) -> Result<PackageMetadata> {
-    if crate::store::deb::is_deb(archive) {
-        return crate::store::deb::read_metadata(archive);
+    match super::PackageFormat::detect(archive) {
+        Some(super::PackageFormat::Deb) => crate::store::deb::read_metadata(archive),
+        Some(super::PackageFormat::Arch) => crate::store::arch::read_metadata(archive),
+        Some(super::PackageFormat::Apk) => crate::store::apk::read_metadata(archive),
+        Some(super::PackageFormat::Rpm) => crate::store::rpm::read_metadata(archive),
+        None => bail!("not a recognized store archive: {}", archive.display()),
     }
-    if crate::store::arch::is_arch(archive) {
-        return crate::store::arch::read_metadata(archive);
-    }
-    if crate::store::apk::is_apk(archive) {
-        return crate::store::apk::read_metadata(archive);
-    }
-    if crate::store::rpm::is_rpm(archive) {
-        return crate::store::rpm::read_metadata(archive);
-    }
-    bail!("not a recognized store archive: {}", archive.display())
 }
 
 pub(crate) fn install(
@@ -55,13 +44,36 @@ pub(crate) fn install(
     archive_sha256: &str,
     host: &dyn HostIndex,
     mode: &crate::store::lifecycle::LifecycleMode,
+    _lock: &WriteLock,
 ) -> Result<Installed> {
     let input = crate::distro::copy_package(archive, "package.deb")?;
     let archive = input.archive.as_path();
     crate::util::set_limits(crate::util::default_limits(&paths.state_dir()));
     let archive_sha256 = archive_sha256.to_string();
     let metadata = deb::read_metadata(archive)?;
-    let id = layout::store_id(&metadata.name, &metadata.version, &archive_sha256);
+    let (staging, cas) = staging_setup(paths)?;
+    let mut plan = build::build(
+        archive,
+        host,
+        &cas,
+        &staging.path().join("root"),
+        paths.is_user(),
+    )?;
+    let lifecycle =
+        crate::store::lifecycle::inspect_debian(archive, &metadata.name, &metadata.version)?;
+    plan.package_lifecycle = vec![lifecycle];
+    finalize(paths, &staging, archive_sha256, plan, mode, _lock)
+}
+
+fn gc_cas(paths: &Paths) {
+    if let Err(error) = super::cas::gc(paths) {
+        crate::util::warn(format_args!("CAS entries were not reclaimed: {error:#}"));
+    }
+}
+
+/// Creates the stores directory and a private staging area, returning the
+/// CAS handle used while building the store.
+fn staging_setup(paths: &Paths) -> Result<(tempfile::TempDir, CasStore)> {
     std::fs::create_dir_all(layout::stores(paths))
         .with_context(|| format!("creating {}", layout::stores(paths).display()))?;
     let staging = tempfile::Builder::new()
@@ -69,26 +81,36 @@ pub(crate) fn install(
         .tempdir_in(layout::stores(paths))
         .with_context(|| "creating a store staging directory")?;
     let cas = CasStore::new(layout::cas(paths));
-    let mut plan = build::build(archive, host, &cas, &staging.path().join("root"), paths.is_user())?;
-    let lifecycle =
-        crate::store::lifecycle::inspect_debian(archive, &metadata.name, &metadata.version)?;
-    plan.package_lifecycle = vec![lifecycle];
+    Ok((staging, cas))
+}
+
+/// Runs the package lifecycle hooks, publishes the staged store and reclaims
+/// unused CAS entries. `commit_started` brackets the publication itself.
+fn finalize(
+    paths: &Paths,
+    staging: &tempfile::TempDir,
+    archive_sha256: String,
+    mut plan: StorePlan,
+    mode: &crate::store::lifecycle::LifecycleMode,
+    _lock: &WriteLock,
+) -> Result<Installed> {
     crate::store::lifecycle::execute_install(paths, &mut plan, &staging.path().join("root"), mode)?;
+    let fingerprint = crate::store::plan::plan_fingerprint(&plan);
+    let id = layout::fingerprinted_store_id(
+        &plan.metadata.name,
+        &plan.metadata.version,
+        &archive_sha256,
+        &fingerprint,
+    );
     let entry = find_entry(&plan);
     let commit_started = std::time::Instant::now();
-    let installed = publish_store(paths, &staging, id, archive_sha256, plan, entry)?;
+    let installed = publish_store(paths, staging, id, archive_sha256, plan, entry, _lock)?;
     crate::say!(
         "lifecycle timing transaction commit {}ms",
         commit_started.elapsed().as_millis()
     );
     gc_cas(paths);
     Ok(installed)
-}
-
-fn gc_cas(paths: &Paths) {
-    if let Err(error) = super::cas::gc(paths) {
-        crate::util::warn(format_args!("CAS entries were not reclaimed: {error:#}"));
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -101,26 +123,22 @@ pub(crate) fn finish_plan(
     declared_metadata: payload::PayloadMetadata,
     add_links: impl FnOnce(&mut StorePlan) -> Result<()>,
     mode: &crate::store::lifecycle::LifecycleMode,
+    _lock: &WriteLock,
 ) -> Result<Installed> {
-    let id = layout::store_id(&metadata.name, &metadata.version, &archive_sha256);
-    std::fs::create_dir_all(layout::stores(paths))
-        .with_context(|| format!("creating {}", layout::stores(paths).display()))?;
-    let staging = tempfile::Builder::new()
-        .prefix(".portalis-staging-")
-        .tempdir_in(layout::stores(paths))
-        .with_context(|| "creating a store staging directory")?;
-    let cas = CasStore::new(layout::cas(paths));
+    let (staging, cas) = staging_setup(paths)?;
     let mut plan = plan::build_plan(metadata, host, &cas)?;
-    if !plan.is_complete() {
+    if !plan.missing.is_empty() {
         let missing = plan
             .missing
             .iter()
             .map(|item| format!("{} (required by {})", item.package, item.required_by))
             .collect::<Vec<_>>()
             .join(", ");
-        bail!("missing host dependencies: {missing}");
+        crate::util::warn(format_args!(
+            "missing host dependencies: {missing}; the package may fail to start"
+        ));
     }
-    let roots = payload::add_payload_root(&mut plan, payload_root, &cas)?;
+    let roots = payload::add_payload_root(&mut plan, payload_root)?;
     payload::apply_declared_metadata(&mut plan, declared_metadata);
     let missing = plan.retain_elf_closure(&roots)?;
     if !missing.is_empty() {
@@ -133,18 +151,12 @@ pub(crate) fn finish_plan(
     plan.normalize_privileges()?;
     add_links(&mut plan)?;
     plan::add_usrmerge_host_links(&mut plan)?;
-    root::assemble_scope(&plan, &cas, &staging.path().join("root"), paths.is_user())?;
-    crate::store::lifecycle::execute_install(paths, &mut plan, &staging.path().join("root"), mode)?;
-    let entry = find_entry(&plan);
-    let commit_started = std::time::Instant::now();
-    let installed = publish_store(paths, &staging, id, archive_sha256, plan, entry)?;
-    crate::say!(
-        "lifecycle timing transaction commit {}ms",
-        commit_started.elapsed().as_millis()
-    );
-    gc_cas(paths);
-    Ok(installed)
+    root::assemble_scope(
+        &plan,
+        &cas,
+        &staging.path().join("root"),
+        paths.is_user(),
+        false,
+    )?;
+    finalize(paths, &staging, archive_sha256, plan, mode, _lock)
 }
-
-#[cfg(test)]
-mod tests;

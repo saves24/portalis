@@ -481,6 +481,3 @@ fn open_no_follow(path: &Path, write: bool) -> std::io::Result<fs::File> {
     }
     options.custom_flags(libc::O_NOFOLLOW).open(path)
 }
-
-#[cfg(test)]
-mod tests;

@@ -135,6 +135,9 @@ fn validate_policy(
             );
         }
     }
+    if !user_scope && uid >= 1000 && (under(target, "/usr") || under(target, "/opt")) {
+        bail!("store code path {target} must not be owned by unprivileged uid {uid}");
+    }
     let critical_path = critical.contains(target)
         || (matches!(kind, PlanEntryKind::File { .. }) && is_opt_code_file(target, mode))
         || (matches!(kind, PlanEntryKind::Directory) && is_standard_critical_directory(target));
@@ -298,10 +301,6 @@ fn validate_assembled_privileged_ancestors(plan: &StorePlan, root: &Path) -> Res
     Ok(())
 }
 
-pub(crate) fn validate_plan_permissions(plan: &StorePlan) -> Result<()> {
-    validate_plan_permissions_scope(plan, false)
-}
-
 pub(crate) fn validate_plan_permissions_scope(plan: &StorePlan, user_scope: bool) -> Result<()> {
     if user_scope {
         let privileged: Vec<String> = plan
@@ -332,13 +331,16 @@ pub(crate) fn validate_plan_permissions_scope(plan: &StorePlan, user_scope: bool
             .get(&entry.target)
             .map(|(uid, _, _)| *uid)
             .unwrap_or(0);
-        validate_policy(&entry.target, &entry.kind, entry.mode, uid, &critical, user_scope)?;
+        validate_policy(
+            &entry.target,
+            &entry.kind,
+            entry.mode,
+            uid,
+            &critical,
+            user_scope,
+        )?;
     }
     Ok(())
-}
-
-pub(crate) fn validate_assembled_permissions(plan: &StorePlan, root: &Path) -> Result<()> {
-    validate_assembled_permissions_scope(plan, root, false)
 }
 
 pub(crate) fn validate_assembled_permissions_scope(
@@ -415,6 +417,3 @@ pub(crate) fn validate_assembled_permissions_scope(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

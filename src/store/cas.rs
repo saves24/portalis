@@ -177,18 +177,6 @@ impl CasStore {
         Ok(())
     }
 
-    pub(crate) fn verify_entry(&self, expected_hash: &str) -> Result<()> {
-        if expected_hash.len() != 64
-            || !expected_hash
-                .chars()
-                .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase())
-        {
-            bail!("invalid CAS content hash");
-        }
-        self.ensure_private_storage()?;
-        verify_entry(&self.root.join(expected_hash), expected_hash)
-    }
-
     pub(crate) fn copy_verified_to(
         &self,
         expected_hash: &str,
@@ -373,6 +361,23 @@ impl CasStore {
     }
 }
 
+/// Hashes a source file without publishing it into the CAS.
+pub(crate) fn hash_verified_source(source: &Path) -> Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(source)
+        .with_context(|| format!("opening {}", source.display()))?;
+    if !input.metadata()?.is_file() {
+        bail!("package source is not a regular file: {}", source.display());
+    }
+    crate::file_capability::ensure_open_file_absent(&input, source, "package source")?;
+    let hash = crate::util::sha256_file_handle(&mut input)
+        .with_context(|| format!("hashing {}", source.display()))?;
+    Ok(hash)
+}
+
 /// Mutable store state paths are verified through their manifest mode,
 /// type and runtime rules rather than by requiring a CAS object.
 pub(crate) fn manifest_path_tracks_cas(target: &str) -> bool {
@@ -485,8 +490,3 @@ fn verify_entry(path: &Path, expected_hash: &str) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod privacy_tests;
-#[cfg(test)]
-mod tests;

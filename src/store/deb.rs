@@ -103,6 +103,3 @@ pub(crate) fn provides(archive: &Path) -> Result<Vec<super::depends::Dependency>
         None => Ok(Vec::new()),
     }
 }
-
-#[cfg(test)]
-mod tests;

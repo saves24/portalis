@@ -1,12 +1,13 @@
 use anyhow::{bail, Result};
 
 use crate::paths::Paths;
+use crate::util::WriteLock;
 
 /// Removes an application store. The caller has already taken the state
 /// lock and recovered pending work.
-pub(crate) fn store_remove(name: &str, paths: &Paths) -> Result<()> {
+pub(crate) fn store_remove(name: &str, paths: &Paths, _lock: &WriteLock) -> Result<()> {
     if name == "all" {
-        let removed = crate::store::remove::remove_all(paths)?;
+        let removed = crate::store::remove::remove_all(paths, _lock)?;
         if removed.is_empty() {
             say!("no stores");
         } else {
@@ -28,7 +29,7 @@ pub(crate) fn store_remove(name: &str, paths: &Paths) -> Result<()> {
         bail!("no store for {name}");
     }
     crate::store::remove::validate_active_entry(paths, name, &entries)?;
-    crate::store::remove::remove_entries(paths, &entries)?;
+    crate::store::remove::remove_entries(paths, &entries, _lock)?;
     say!("store removed {name}");
     Ok(())
 }

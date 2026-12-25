@@ -150,66 +150,6 @@ pub(crate) fn ensure_live_dir(root: &Path, rel: &str) -> Result<()> {
     Ok(())
 }
 
-/// Creates one directory below `root`; answers whether it was created now.
-pub(crate) fn ensure_live_directory(root: &Path, rel: &str, mode: u32) -> Result<bool> {
-    let (name, dirs) = split_live(rel)?;
-    let parent = open_live_parent_dir(root, &dirs)?;
-    let name = CString::new(name)?;
-    // Safety: mkdirat only reads its arguments.
-    let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
-    if rc == 0 {
-        let directory = open_dir_at(parent.as_raw_fd(), &name.to_string_lossy())?;
-        let mode = if mode & 0o1777 == 0 {
-            0o755
-        } else {
-            mode & 0o1777
-        };
-        // Safety: the descriptor belongs to the directory just created.
-        if unsafe { libc::fchmod(directory.as_raw_fd(), mode) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        sync_dir_fd(parent.as_raw_fd())?;
-        return Ok(true);
-    }
-    let error = std::io::Error::last_os_error();
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        match open_dir_at(parent.as_raw_fd(), &name.to_string_lossy()) {
-            Ok(_directory) => return Ok(false),
-            Err(_) => {
-                // A merged-/usr host has /bin, /sbin and /lib as symlinks to
-                // directories. Accept an existing link only when it resolves
-                // inside the target root and names a directory.
-                let candidate = root.join(rel);
-                let canonical_root = fs::canonicalize(root)?;
-                let resolved = fs::canonicalize(&candidate)?;
-                if resolved.starts_with(&canonical_root) && resolved.is_dir() {
-                    return Ok(false);
-                }
-            }
-        }
-    }
-    Err(error.into())
-}
-
-/// Removes one empty directory below `root`.
-pub(crate) fn remove_live_directory(root: &Path, rel: &str) -> Result<()> {
-    let (name, dirs) = split_live(rel)?;
-    let parent = open_live_parent_dir(root, &dirs)?;
-    let name = CString::new(name)?;
-    // Safety: unlinkat reads the name and the directory descriptor, and
-    // AT_REMOVEDIR only removes an empty directory.
-    let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
-    if rc != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::NotFound {
-            return Ok(());
-        }
-        return Err(error.into());
-    }
-    sync_dir_fd(parent.as_raw_fd())?;
-    Ok(())
-}
-
 /// Removes the entry at `rel`, addressing it through its parent directory.
 pub(crate) fn remove_in_live(root: &Path, rel: &str) -> Result<()> {
     let (name, dirs) = split_live(rel)?;
@@ -307,8 +247,7 @@ pub(crate) fn copy_into_live(
     }
     drop(out);
     let final_c = CString::new(final_name.clone())?;
-    // RENAME_NOREPLACE keeps an existing entry for both the plain copy and a
-    // .pacnew; a saved merge candidate must not be silently replaced.
+    // RENAME_NOREPLACE fails if the target entry already exists.
     let flags = libc::RENAME_NOREPLACE;
     // Safety: both names live in the directory the descriptor refers to.
     let rc = unsafe {
@@ -338,53 +277,6 @@ pub(crate) fn copy_into_live(
 /// Directories on the way to `rel` that a non-root account could replace: mode
 /// bits for group or other, without the sticky bit that protects the entries in
 /// them. The final component is not a parent and is left out.
-pub(crate) fn writable_parents(root: &Path, rel: &str) -> Vec<String> {
-    let parts: Vec<&str> = rel
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .collect();
-    let mut bad = Vec::new();
-    let mut current = root.to_path_buf();
-    let mut shown = String::new();
-    for part in parts.iter().take(parts.len().saturating_sub(1)) {
-        current = current.join(part);
-        shown.push('/');
-        shown.push_str(part);
-        let Ok(meta) = fs::symlink_metadata(&current) else {
-            // a component that does not exist yet is created by this install
-            break;
-        };
-        if meta.file_type().is_symlink() {
-            // Judges the directory the link resolves to.
-            match fs::canonicalize(&current) {
-                Ok(target) if target.starts_with(root) => current = target,
-                _ => {
-                    bad.push(shown.clone());
-                    break;
-                }
-            }
-            let Ok(resolved) = fs::metadata(&current) else {
-                break;
-            };
-            let mode = resolved.mode();
-            let shared = mode & 0o022 != 0;
-            if shared || resolved.uid() != 0 {
-                bad.push(shown.clone());
-            }
-            continue;
-        }
-        if !meta.is_dir() {
-            break;
-        }
-        let mode = meta.mode();
-        let shared = mode & 0o022 != 0;
-        if shared || meta.uid() != 0 {
-            bad.push(shown.clone());
-        }
-    }
-    bad
-}
-
 pub(crate) fn live_path(root: &Path, absolute: &str) -> PathBuf {
     let path = Path::new(absolute);
     if root != Path::new("/") && path.starts_with(root) {
@@ -399,78 +291,4 @@ pub(crate) fn try_live_path(root: &Path, absolute: &str) -> Result<PathBuf> {
         bail!("live path contains a parent component: {absolute}");
     }
     Ok(live_path(root, absolute))
-}
-
-/// Resolves a live path's parent and appends its final name.
-pub(crate) fn resolved_live_target(root: &Path, absolute: &str) -> Result<PathBuf> {
-    let path = Path::new(absolute);
-    let Some(parent) = path.parent() else {
-        return Ok(live_path(root, absolute));
-    };
-    let parent = resolved_live_path(root, &parent.to_string_lossy())?;
-    Ok(parent.join(path.file_name().unwrap_or_default()))
-}
-
-/// Resolves symlinked components of a live path without creating anything.
-pub(crate) fn resolved_live_path(root: &Path, absolute: &str) -> Result<PathBuf> {
-    if absolute.split('/').any(|part| part == "..") {
-        bail!("live path contains a parent component: {absolute}");
-    }
-    fn normalize(path: &Path) -> PathBuf {
-        let mut out = PathBuf::new();
-        for part in path.components() {
-            match part {
-                std::path::Component::RootDir => out.push("/"),
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                std::path::Component::Normal(name) => out.push(name),
-                _ => {}
-            }
-        }
-        out
-    }
-
-    let root = fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;
-    let mut current = root.clone();
-    for part in absolute
-        .trim_start_matches('/')
-        .split('/')
-        .filter(|part| !part.is_empty())
-    {
-        current = current.join(part);
-        let mut depth = 0usize;
-        loop {
-            let meta = match fs::symlink_metadata(&current) {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(error) => {
-                    return Err(error).with_context(|| format!("reading {}", current.display()))
-                }
-            };
-            if !meta.file_type().is_symlink() {
-                break;
-            }
-            depth += 1;
-            if depth > 40 {
-                bail!("symlink chain is too deep: {}", current.display());
-            }
-            let target = fs::read_link(&current)?;
-            let base = current.parent().unwrap_or(&root);
-            current = normalize(&if target.is_absolute() {
-                target
-            } else {
-                base.join(target)
-            });
-            if !current.starts_with(&root) {
-                bail!(
-                    "live path escapes {}: {}",
-                    root.display(),
-                    current.display()
-                );
-            }
-        }
-    }
-    Ok(current)
 }

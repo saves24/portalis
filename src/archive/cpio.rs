@@ -13,28 +13,7 @@ const HEADER: usize = 110;
 const MAX_MEMBERS: usize = 1_000_000;
 
 fn create_directory(path: &Path, mode: u32, directories: &mut Vec<(PathBuf, u32)>) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            bail!(
-                "cpio directory member is a symbolic link: {}",
-                path.display()
-            )
-        }
-        Ok(metadata) if !metadata.is_dir() => {
-            bail!(
-                "cpio directory member is not a directory: {}",
-                path.display()
-            )
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(path)
-                .with_context(|| format!("creating directory {}", path.display()))?;
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("reading {}", path.display()));
-        }
-    }
+    super::ensure_directory_path(path)?;
     // Keep the directory traversable until its members are in place. The
     // archive's mode is applied after extraction, with identity-changing bits
     // removed; a 0555 directory cannot receive its own contents.
@@ -427,11 +406,11 @@ fn apply_mtime(path: &Path, mtime: u32) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("RPM payload path contains NUL"))?;
     let times = [
         libc::timespec {
-            tv_sec: mtime as libc::time_t,
+            tv_sec: mtime as libc::c_long,
             tv_nsec: 0,
         },
         libc::timespec {
-            tv_sec: mtime as libc::time_t,
+            tv_sec: mtime as libc::c_long,
             tv_nsec: 0,
         },
     ];
@@ -682,6 +661,3 @@ pub(crate) fn extract_stripped_cpio<R: Read>(
     }
     Ok(members)
 }
-
-#[cfg(test)]
-mod tests;

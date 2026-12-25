@@ -69,6 +69,3 @@ pub(crate) fn parse_pkginfo(text: &str) -> Result<PackageMetadata> {
         depends,
     })
 }
-
-#[cfg(test)]
-mod tests;

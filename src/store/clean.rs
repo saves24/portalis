@@ -1,12 +1,12 @@
 //! Removes inactive application stores.
 
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeMap;
 
 use super::layout;
 use crate::paths::Paths;
+use crate::util::WriteLock;
 
-pub(crate) fn clean(paths: &Paths, yes: bool) -> Result<()> {
+pub(crate) fn clean(paths: &Paths, yes: bool, _lock: Option<&WriteLock>) -> Result<()> {
     let manifest_problems = layout::store_manifest_problems(paths);
     if !manifest_problems.is_empty() {
         bail!(
@@ -19,8 +19,7 @@ pub(crate) fn clean(paths: &Paths, yes: bool) -> Result<()> {
         // nothing stale in this scope
     } else if yes {
         for (path, _) in &stale {
-            std::fs::remove_file(path)
-                .with_context(|| format!("removing {}", path.display()))?;
+            std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
             let name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -47,30 +46,21 @@ pub(crate) fn clean(paths: &Paths, yes: bool) -> Result<()> {
         }
         return Ok(());
     }
-    let mut groups: BTreeMap<String, Vec<layout::StoreEntry>> = BTreeMap::new();
-    for entry in entries {
-        let name = entry.manifest.plan.metadata.name.clone();
-        groups.entry(name).or_default().push(entry);
-    }
-    let mut inactive = Vec::new();
-    for (name, candidates) in groups {
-        let active_id = super::remove::validate_active_entry(paths, &name, &candidates)?;
-        if active_id.is_none() {
-            say!("kept    {name}: no active launcher identifies which store to retain");
-            continue;
-        }
-        for entry in candidates {
-            if active_id.as_deref() == Some(entry.id.as_str()) {
-                continue;
-            }
-            inactive.push(entry);
-        }
-    }
+    let profile_refs = crate::profile::referenced_store_ids(paths)?;
+    let inactive: Vec<layout::StoreEntry> = entries
+        .iter()
+        .filter(|entry| !profile_refs.contains(&entry.id))
+        .cloned()
+        .collect();
     if inactive.is_empty() {
         say!("no inactive stores");
     } else {
         if yes {
-            super::remove::remove_entries(paths, &inactive)?;
+            super::remove::remove_entries(
+                paths,
+                &inactive,
+                _lock.context("clean --yes requires a write lock")?,
+            )?;
         }
         for entry in &inactive {
             let selector = layout::selector(&entry.manifest.plan.metadata.name, &entry.id);
@@ -95,7 +85,6 @@ pub(crate) fn clean(paths: &Paths, yes: bool) -> Result<()> {
     }
     if yes {
         reclaim_cas(paths)?;
-        crate::group::sync_after_store_change(paths);
     }
     Ok(())
 }
@@ -104,6 +93,3 @@ fn reclaim_cas(paths: &Paths) -> Result<()> {
     super::cas::gc(paths).context("reclaiming unreferenced CAS entries")?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

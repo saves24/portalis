@@ -62,15 +62,19 @@ Portalis 的所有用户命令都通过 `moirse` 提供：
 
 | 命令 | 用途 |
 | --- | --- |
-| `moirse install ARCHIVE...` | 安装一个或多个源码归档或预构建归档。 |
-| `moirse upgrade ARCHIVE...` | 使用一个或多个归档升级已安装软件。 |
-| `moirse remove NAME` | 删除某个软件名下的所有 Store；`moirse remove all` 删除全部 Store。 |
-| `moirse ls` | 列出已安装的应用 Store 和命令入口。 |
-| `moirse which SOFTWARE` | 显示某软件当前选中的已安装 Store。 |
-| `moirse rollback SOFTWARE VERSION` | 将软件切换回某个归档版本。 |
-| `moirse clean` | 显示可删除的非活动 Store；`moirse clean --yes` 执行删除。 |
-| `moirse doctor` | 检查 Portalis 布局、Store、运行时和宿主集成健康状况。 |
-| `moirse config` | 显示当前 Store 单元配置和状态。 |
+| `moirse profile install ARCHIVE...` | 安装一个或多个源码归档或预构建归档。 |
+| `moirse profile upgrade ARCHIVE...` | 使用一个或多个归档升级已安装软件。 |
+| `moirse profile remove NAME` | 删除某个软件名下的所有 Store；`moirse profile remove all` 删除全部 Store。 |
+| `moirse profile ls` | 列出已安装的应用 Store 和命令入口。 |
+| `moirse profile which SOFTWARE` | 显示某软件当前选中的已安装 Store。 |
+| `moirse profile rollback NAME VERSION` | 将软件切换回某个归档版本。 |
+| `moirse profile clean` | 显示可回收的 Store；`moirse profile clean --yes` 执行删除。 |
+| `moirse profile generations` | 列出系统 profile 记录的代（generation）。 |
+| `moirse profile use [GENERATION]` | 默认切换到上一代，或切换到指定编号的代。 |
+| `moirse profile wipe [KEEP]` | 删除旧的代，保留当前代外加最新的 KEEP 个旧代（默认 1；0 表示只保留当前代）。 |
+| `moirse profile repair` | 重建当前代的 sw 树和宿主链接，并进行校验。 |
+| `moirse profile doctor` | 检查 Portalis 布局、Store、运行时和宿主集成健康状况。 |
+| `moirse profile config` | 显示当前 Store 单元配置和状态。 |
 | `moirse --version` | 显示当前安装的 Portalis 版本。 |
 | `moirse --help` | 显示命令帮助；`moirse <command> --help` 显示单个命令选项。 |
 
@@ -80,6 +84,13 @@ Portalis 的所有用户命令都通过 `moirse` 提供：
 - 官方安装脚本会在安装前校验下载文件的 SHA-256 校验和。
 - 依赖不会安装到宿主机。
 - 随软件集成的服务默认不会启用。
+
+## Store、代与宿主链接
+
+- Store 是不可变的：升级或重装会创建新的 Store 目录而不修改旧目录，旧 Store 目录会一直保留直到被清理。
+- profile 的当前代决定哪个 Store 处于活动状态；旧 Store 只有在执行代的 wipe/prune 之后再运行 `moirse profile clean` 才会被回收。
+- 宿主链接：命令、systemd 单元、sysusers、tmpfiles 等集成文件会从 Store 链接到宿主路径。宿主链接变化时会链接 systemd 单元并尝试执行 `daemon-reload`，但单元不会自动启用或启动；由用户自行显式启用和启动。
+- `/etc` 配置文件保留在 Store 内，不会自动映射或覆盖到宿主机，也没有完整的 config-protect 实现。
 
 ## 许可证
 

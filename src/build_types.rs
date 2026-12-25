@@ -15,7 +15,6 @@ use crate::util;
 pub struct BuildOutcome {
     pub store_path: PathBuf,
     pub manifest: BuildManifest,
-    pub log_path: PathBuf,
 }
 
 /// The inputs of one prebuilt package import.
@@ -27,7 +26,6 @@ pub(crate) struct BinaryJob<'a> {
     pub(crate) source_path: &'a Path,
     pub(crate) archive_sha256: &'a str,
     pub(crate) paths: &'a Paths,
-    pub(crate) log_path: &'a Path,
     pub(crate) work: &'a Path,
     pub(crate) scrub_paths: bool,
     pub(crate) scrub_map: &'a [(String, String)],

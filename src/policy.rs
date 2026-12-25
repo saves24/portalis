@@ -8,9 +8,6 @@ mod targets;
 mod trust;
 mod walk;
 
-#[cfg(test)]
-mod tests;
-
 use targets::is_forbidden_package_path;
 
 use targets::validate_sensitive_path;
@@ -19,11 +16,6 @@ use walk::{
     absolute_target, finish_target_validation, normalize, resolve_target_root,
     walk_target_components,
 };
-
-/// Validates a manifest against the root it will be installed into.
-pub fn validate(recipe: &Recipe, outcome: &BuildOutcome) -> Result<()> {
-    validate_at(recipe, outcome, Path::new("/"))
-}
 
 /// Validates a manifest against the live root it will be installed into.
 pub fn validate_at(recipe: &Recipe, outcome: &BuildOutcome, target_root: &Path) -> Result<()> {

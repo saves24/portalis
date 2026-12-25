@@ -1,11 +1,10 @@
 //! Runtime sandbox protections for pstratum: environment sanitization and
-//! resource limits. seccomp/capabilities are handled by a later task.
+//! resource limits.
 
 use std::process::Command;
 
-/// Cap applied to inherited limits; RLIMIT_INFINITY or unattainable caps are
-/// replaced by this value when sane, otherwise the limit is unset (0).
-/// Inherited limits are only tightened, never raised.
+/// Cap for inherited limits; RLIMIT_INFINITY is replaced by this value, and
+/// inherited limits are only tightened, never raised.
 const HARD_CAP: libc::rlim_t = 4096;
 
 /// Resource limits to apply for a spawned target.
@@ -25,7 +24,6 @@ fn inherited_limit(resource: u32) -> Option<u64> {
     if rc != 0 {
         return None;
     }
-    // Only tighten: never raise a limit above what the parent already had.
     let soft = if rlimit.rlim_cur == libc::RLIM_INFINITY {
         HARD_CAP
     } else {
@@ -43,10 +41,8 @@ fn inherited_limit(resource: u32) -> Option<u64> {
     Some(capped)
 }
 
-/// Compute runtime limits from inherited rlimits, capped at 4096. Inherited
-/// limits are only tightened, never raised (e.g. soft=512, hard=1M stays 512).
-/// A limit of 0 means "do not set" (e.g. RLIM_INFINITY handled via cap, or
-/// getrlimit failure).
+/// Compute runtime limits from inherited rlimits, capped at HARD_CAP; 0 means
+/// "do not set".
 #[allow(clippy::unnecessary_cast)]
 pub(super) fn runtime_limits() -> RuntimeLimits {
     RuntimeLimits {
@@ -82,8 +78,8 @@ const DANGEROUS_ENV_VARS: &[&str] = &[
     "NODE_PATH",
 ];
 
-/// Strip loader/interpreter injection variables from the child environment.
-/// TMPDIR and PATH are intentionally kept.
+/// Strip loader/interpreter injection variables from the child environment;
+/// TMPDIR and PATH are kept.
 pub(super) fn sanitize_environment(command: &mut Command) {
     for name in DANGEROUS_ENV_VARS {
         command.env_remove(name);
@@ -156,7 +152,7 @@ const CAP_HEADER_VERSION: u32 = 0x2008_0522;
 const PR_CAP_AMBIENT: libc::c_int = 47;
 const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
 
-/// seccomp filter constants (avoid depending on linux/seccomp.h).
+/// seccomp filter constants.
 const SECCOMP_MODE_FILTER: libc::c_int = 2;
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
@@ -218,14 +214,12 @@ const BLOCKED_SYSCALLS: &[i64] = &[
     libc::SYS_acct,
 ];
 
-/// Compile a fixed seccomp-bpf filter that kills the process on arch
-/// mismatch, allows only the blocked-list's complements via JEQ skips, and
-/// returns EPERM for every blocked syscall.
-fn install_minimal_seccomp() -> std::io::Result<()> {
+/// Install a seccomp-bpf filter: kill on arch mismatch, EPERM for blocked
+/// syscalls, allow otherwise.
+pub(super) fn install_minimal_seccomp() -> std::io::Result<()> {
     const N: usize = 6 + BLOCKED_SYSCALLS.len();
     let n = BLOCKED_SYSCALLS.len();
-    // Layout: arch load/check/kill, nr load, one JEQ per blocked syscall
-    // (match jumps to ERRNO, mismatch falls through), ALLOW, ERRNO(EPERM).
+    // Layout: arch load/check/kill, nr load, one JEQ per blocked syscall, ALLOW, ERRNO(EPERM).
     let mut prog: [SockFilter; N] = [SockFilter {
         code: 0,
         jt: 0,
@@ -304,12 +298,12 @@ fn install_minimal_seccomp() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Apply the full pre-exec sandbox: no_new_privs + capability wipe for
-/// unprivileged targets, then seccomp and rlimits for everyone.
-/// Must be called in the forked child, immediately before exec.
+/// Apply the pre-exec sandbox: no_new_privs + capability wipe for unprivileged
+/// targets, then seccomp and rlimits. Call in the forked child before exec.
 pub(super) fn apply_child_protections(
     limits: RuntimeLimits,
     privileged_target: bool,
+    seccomp_installed: bool,
 ) -> std::io::Result<()> {
     if !privileged_target {
         // SAFETY: prctl with PR_SET_NO_NEW_PRIVS takes no pointer args.
@@ -320,9 +314,7 @@ pub(super) fn apply_child_protections(
 
         // Clear ambient capabilities.
         // SAFETY: PR_CAP_AMBIENT_CLEAR_ALL ignores operand pointers.
-        let rc = unsafe {
-            libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)
-        };
+        let rc = unsafe { libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -345,6 +337,8 @@ pub(super) fn apply_child_protections(
         }
     }
 
-    install_minimal_seccomp()?;
+    if !seccomp_installed {
+        install_minimal_seccomp()?;
+    }
     apply_runtime_limits(limits)
 }

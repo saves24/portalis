@@ -234,13 +234,11 @@ impl Drop for Ruleset {
     }
 }
 
-/// Applies a ruleset in the child. Only syscalls; safe inside `pre_exec`.
+/// Applies a ruleset in the child.
 ///
 /// # Safety
 ///
-/// Must be called in the child between fork and exec, with a ruleset built by
-/// this process; `fd` must still be open and is read here. From then on the
-/// calling thread is restricted, irreversibly.
+/// Call in the child between fork and exec; `fd` must be open. Restriction is irreversible.
 pub unsafe fn restrict(fd: RawFd) -> std::io::Result<()> {
     if libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
         return Err(std::io::Error::last_os_error());

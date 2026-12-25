@@ -1,17 +1,22 @@
 //! Dependency resolution for store plans.
-use super::command_paths::is_command_path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use super::cas::CasStore;
-use super::depends::{applies_to, Dependency};
+use super::depends::Dependency;
 use super::host::{HostIndex, HostPackage};
+
+mod fingerprint;
+mod resolve;
+mod symlink;
+pub(crate) use fingerprint::plan_fingerprint;
+pub(crate) use resolve::resolve;
+pub(crate) use symlink::{add_usrmerge_host_links, map_link_target, resolve_plan_symlink_target};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PackageMetadata {
@@ -30,12 +35,6 @@ pub(crate) struct MissingDependency {
 pub(crate) struct Resolution {
     pub(crate) packages: Vec<HostPackage>,
     pub(crate) missing: Vec<MissingDependency>,
-}
-
-impl Resolution {
-    pub(crate) fn is_complete(&self) -> bool {
-        self.missing.is_empty()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,61 +79,9 @@ impl PlanEntry {
     }
 }
 
-fn lexical_absolute(base: &str, target: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if !target.starts_with('/') {
-        for component in Path::new(base)
-            .parent()
-            .unwrap_or(Path::new("/"))
-            .components()
-        {
-            if let Component::Normal(name) = component {
-                parts.push(name.to_string_lossy().into_owned());
-            }
-        }
-    }
-    for component in Path::new(target).components() {
-        match component {
-            Component::RootDir => parts.clear(),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                parts.pop();
-            }
-            Component::Normal(name) => parts.push(name.to_string_lossy().into_owned()),
-            Component::Prefix(_) => {}
-        }
-    }
-    format!("/{}", parts.join("/"))
-}
-
 impl StorePlan {
     pub(crate) fn entry(&self, target: &str) -> Option<&PlanEntry> {
         self.entries.iter().find(|entry| entry.target == target)
-    }
-
-    pub(crate) fn target_requires_privileged_runtime(&self, target: &str) -> bool {
-        let mut current = target.to_string();
-        let mut seen = BTreeSet::new();
-        while seen.insert(current.clone()) {
-            let entry = self.entry(&current).or_else(|| {
-                self.entries
-                    .iter()
-                    .find(|entry| entry.host_path.as_deref() == Some(current.as_str()))
-            });
-            let Some(entry) = entry else {
-                return false;
-            };
-            if entry.declared_special_mode().is_some() {
-                return true;
-            }
-            match &entry.kind {
-                PlanEntryKind::Symlink { target: link } => {
-                    current = lexical_absolute(&entry.target, link);
-                }
-                _ => return false,
-            }
-        }
-        false
     }
 
     pub(crate) fn privileged_entries(&self) -> Vec<&PlanEntry> {
@@ -170,76 +117,6 @@ pub(crate) fn is_runtime_path(path: &Path) -> bool {
                 Some("tmp" | "var" | "run" | "home" | "root" | "dev" | "proc" | "sys")
             )
     )
-}
-
-fn normalize_lexical(path: &Path) -> Result<PathBuf> {
-    let mut result = PathBuf::from("/");
-    for component in path.components() {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => result.push(name),
-            Component::ParentDir => {
-                if !result.pop() {
-                    anyhow::bail!("path climbs out of the root: {}", path.display());
-                }
-            }
-            Component::Prefix(_) => {
-                anyhow::bail!("unsupported path prefix: {}", path.display())
-            }
-        }
-    }
-    Ok(result)
-}
-
-fn relative_from(from_dir: &Path, target: &Path) -> String {
-    fn normal_parts(path: &Path) -> Vec<&OsStr> {
-        path.components()
-            .filter_map(|component| match component {
-                Component::Normal(name) => Some(name),
-                _ => None,
-            })
-            .collect()
-    }
-    let from = normal_parts(from_dir);
-    let to = normal_parts(target);
-    let common = from
-        .iter()
-        .zip(to.iter())
-        .take_while(|(left, right)| left == right)
-        .count();
-    let mut result: Vec<String> = Vec::new();
-    for _ in common..from.len() {
-        result.push("..".into());
-    }
-    for part in &to[common..] {
-        result.push(part.to_string_lossy().into_owned());
-    }
-    if result.is_empty() {
-        ".".into()
-    } else {
-        result.join("/")
-    }
-}
-
-fn map_link_target(original: &str, link: &str) -> Result<String> {
-    let parent = Path::new(original).parent().unwrap_or(Path::new("/"));
-    let resolved = if link.starts_with('/') {
-        PathBuf::from(link)
-    } else {
-        parent.join(link)
-    };
-    let normalized = normalize_lexical(&resolved)?;
-    let text = normalized.to_string_lossy();
-    if is_command_path(&text) {
-        if let Some(name) = normalized.file_name().and_then(|name| name.to_str()) {
-            return Ok(format!("/usr/bin/{name}"));
-        }
-    }
-    if link.starts_with('/') {
-        Ok(text.into_owned())
-    } else {
-        Ok(relative_from(Path::new("/usr/bin"), &normalized))
-    }
 }
 
 fn entry_identity(entry: &PlanEntry) -> Option<(u64, u64)> {
@@ -301,18 +178,15 @@ impl StorePlan {
         let mut renames = BTreeMap::new();
         for entry in &mut self.entries {
             if entry.origin != PlanEntryOrigin::Package
-                || entry.mode & 0o111 == 0
-                || !matches!(
-                    entry.kind,
-                    PlanEntryKind::File { .. } | PlanEntryKind::Symlink { .. }
+                || !crate::store::command_paths::is_command_entry(
+                    &entry.kind,
+                    entry.mode,
+                    &entry.target,
                 )
             {
                 continue;
             }
             let original = entry.target.clone();
-            if !is_command_path(&original) {
-                continue;
-            }
             let Some(name) = std::path::Path::new(&original)
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -512,6 +386,12 @@ impl StorePlan {
         if roots.is_empty() {
             return Ok(Vec::new());
         }
+        let symlink_lookup: BTreeMap<String, PlanEntry> = host_entries
+            .iter()
+            .cloned()
+            .chain(package_entries.iter().cloned())
+            .map(|entry| (entry.target.clone(), entry))
+            .collect();
         let mut closure_input = host_entries;
         closure_input.extend(package_entries.iter().cloned());
         let required = super::elf::close(closure_input, roots)?;
@@ -525,6 +405,28 @@ impl StorePlan {
             .collect();
         for entry in required.entries {
             merged.insert(entry.target.clone(), entry);
+        }
+        let mut added = true;
+        while added {
+            added = false;
+            let pending: Vec<PlanEntry> = merged
+                .values()
+                .filter_map(|entry| {
+                    let PlanEntryKind::Symlink { target } = &entry.kind else {
+                        return None;
+                    };
+                    let resolved = resolve_plan_symlink_target(&entry.target, target)?;
+                    if merged.contains_key(&resolved) {
+                        return None;
+                    }
+                    symlink_lookup.get(&resolved).cloned()
+                })
+                .collect();
+            for entry in pending {
+                if merged.insert(entry.target.clone(), entry).is_none() {
+                    added = true;
+                }
+            }
         }
         self.entries = merged.into_values().collect();
         let present: BTreeSet<String> = self
@@ -569,17 +471,6 @@ pub(crate) fn build_plan(
     } else {
         Resolution::default()
     };
-    if !resolution.is_complete() {
-        return Ok(StorePlan {
-            metadata: metadata.clone(),
-            packages: resolution.packages,
-            entries: Vec::new(),
-            missing: resolution.missing,
-            package_lifecycle: Vec::new(),
-            owners: std::collections::BTreeMap::new(),
-            hardlinks: std::collections::BTreeMap::new(),
-        });
-    }
     let mut by_target: BTreeMap<String, PlanEntry> = BTreeMap::new();
     for package in &resolution.packages {
         let store_metadata: Option<StoredPrivilegeMetadata> = package
@@ -685,7 +576,7 @@ pub(crate) fn build_plan(
         metadata: metadata.clone(),
         packages: resolution.packages,
         entries,
-        missing: Vec::new(),
+        missing: resolution.missing,
         package_lifecycle: Vec::new(),
         owners,
         hardlinks,
@@ -708,76 +599,7 @@ fn is_host_identity_target(target: &str) -> bool {
     )
 }
 
-/// Adds host usrmerge compatibility links so dynamic ELF interpreters and
-/// shebangs reach the canonical `/usr` paths stored in the store.
-pub(crate) fn add_usrmerge_host_links(plan: &mut StorePlan) -> Result<()> {
-    let needed = plan.entries.iter().any(|entry| {
-        entry.target.starts_with("/usr/bin/")
-            || entry.target.starts_with("/usr/sbin/")
-            || entry.target.starts_with("/usr/lib/")
-            || entry.target.starts_with("/usr/lib64/")
-    });
-    if !needed {
-        return Ok(());
-    }
-    for name in ["bin", "sbin", "lib", "lib64"] {
-        let target = format!("/{name}");
-        let alias_prefix = format!("/{name}/");
-        if plan
-            .entries
-            .iter()
-            .any(|entry| entry.target == target || entry.target.starts_with(&alias_prefix))
-        {
-            continue;
-        }
-        let source = Path::new(&target);
-        let Ok(metadata) = fs::symlink_metadata(source) else {
-            continue;
-        };
-        if !metadata.file_type().is_symlink() {
-            continue;
-        }
-        let Ok(link) = fs::read_link(source) else {
-            continue;
-        };
-        let Some(link_text) = link.to_str() else {
-            continue;
-        };
-        let normalized = link_text.trim_start_matches('/').trim_end_matches('/');
-        if normalized != format!("usr/{name}") {
-            continue;
-        }
-        plan.insert_entry(PlanEntry {
-            source: source.to_path_buf(),
-            target,
-            host_path: None,
-            package: None,
-            original_mode: None,
-            original_capability: None,
-            identity: None,
-            mode: metadata.permissions().mode() & 0o7777,
-            kind: PlanEntryKind::Symlink {
-                target: link_text.to_string(),
-            },
-            origin: PlanEntryOrigin::Host,
-        })?;
-    }
-    Ok(())
-}
-
-fn canonical_usrmerge_target(target: String) -> String {
-    for (alias, canonical) in [
-        ("/bin/", "/usr/bin/"),
-        ("/sbin/", "/usr/sbin/"),
-        ("/lib/", "/usr/lib/"),
-        ("/lib64/", "/usr/lib64/"),
-    ] {
-        if let Some(rest) = target.strip_prefix(alias) {
-            return format!("{canonical}{rest}");
-        }
-    }
-    target
-}
+use symlink::canonical_usrmerge_target;
 
 fn plan_entry(
     source: &Path,
@@ -820,7 +642,11 @@ fn plan_entry(
         }
     } else if metadata.is_file() {
         PlanEntryKind::File {
-            sha256: cas.add_file(source)?,
+            sha256: if package_origin {
+                crate::store::cas::hash_verified_source(source)?
+            } else {
+                cas.add_file(source)?
+            },
         }
     } else {
         anyhow::bail!("unsupported host file type: {}", source.display());
@@ -852,117 +678,3 @@ fn plan_entry(
         },
     }))
 }
-
-pub(crate) fn resolve(root: &PackageMetadata, host: &dyn HostIndex) -> Result<Resolution> {
-    let mut state = State::default();
-    let architecture = host.architecture()?;
-    let profiles = host.build_profiles()?;
-    prefetch_dependencies(host, &root.depends);
-    for dependency in &root.depends {
-        state.visit_group(dependency, &root.name, host, &architecture, &profiles)?;
-    }
-    Ok(Resolution {
-        packages: state.packages.into_values().collect(),
-        missing: state.missing,
-    })
-}
-
-fn prefetch_dependencies(host: &dyn HostIndex, dependencies: &[Dependency]) {
-    let names: Vec<String> = dependencies
-        .iter()
-        .flat_map(|dependency| dependency.alternatives.iter())
-        .map(|alternative| alternative.package.clone())
-        .collect();
-    host.prefetch(&names);
-}
-
-#[derive(Default)]
-struct State {
-    packages: BTreeMap<String, HostPackage>,
-    seen: BTreeSet<String>,
-    missing: Vec<MissingDependency>,
-}
-
-impl State {
-    fn visit_group(
-        &mut self,
-        dependency: &Dependency,
-        required_by: &str,
-        host: &dyn HostIndex,
-        architecture: &str,
-        profiles: &BTreeSet<String>,
-    ) -> Result<()> {
-        let applicable: Vec<_> = dependency
-            .alternatives
-            .iter()
-            .filter(|alternative| applies_to(alternative, architecture, profiles))
-            .collect();
-        if applicable.is_empty() {
-            return Ok(());
-        }
-        let mut selected = None;
-        for alternative in &applicable {
-            if let Some(package) =
-                host.package(&alternative.package, alternative.constraint.as_ref())?
-            {
-                selected = Some(package);
-                break;
-            }
-        }
-        let Some(package) = selected else {
-            let package = dependency
-                .alternatives
-                .iter()
-                .filter(|alternative| applies_to(alternative, architecture, profiles))
-                .map(|alternative| alternative.package.as_str())
-                .collect::<Vec<_>>()
-                .join(" | ");
-            self.missing.push(MissingDependency {
-                required_by: required_by.to_string(),
-                package,
-            });
-            return Ok(());
-        };
-        self.visit_package(package, host, architecture, profiles)
-    }
-
-    fn visit_package(
-        &mut self,
-        package: HostPackage,
-        host: &dyn HostIndex,
-        architecture: &str,
-        profiles: &BTreeSet<String>,
-    ) -> Result<()> {
-        if !self.seen.insert(package.name.clone()) {
-            return Ok(());
-        }
-        let name = package.name.clone();
-        let dependencies = package.depends.clone();
-        prefetch_dependencies(host, &dependencies);
-        self.packages.insert(name.clone(), package);
-        for dependency in dependencies {
-            self.visit_group(&dependency, &name, host, architecture, profiles)?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn empty_test_plan() -> StorePlan {
-    StorePlan {
-        metadata: PackageMetadata {
-            name: "app".into(),
-            version: "1".into(),
-            depends: Vec::new(),
-        },
-        packages: Vec::new(),
-        entries: Vec::new(),
-        missing: Vec::new(),
-        package_lifecycle: Vec::new(),
-        owners: std::collections::BTreeMap::new(),
-        hardlinks: std::collections::BTreeMap::new(),
-    }
-}
-
-#[cfg(test)]
-mod tests;

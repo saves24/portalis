@@ -16,6 +16,9 @@ use crate::portalisd::protocol::{
 };
 
 pub fn socket_path(paths: &Paths) -> std::path::PathBuf {
+    if paths.is_user() {
+        return paths.state_dir().join("portalisd").join("portalisd.sock");
+    }
     paths.under_path(Path::new(SOCKET_PATH))
 }
 

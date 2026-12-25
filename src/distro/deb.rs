@@ -1,10 +1,9 @@
 //! Reading the ar store and control archive of a Debian package.
 
 use anyhow::{bail, Context, Result};
-use std::io::Read;
-use std::os::unix::process::CommandExt;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Member names a `.deb` may carry its payload under.
 pub(crate) const DATA_MEMBERS: [&str; 5] = [
@@ -91,54 +90,26 @@ pub(crate) fn data_member(archive: &Path, work: &Path) -> Result<Option<PathBuf>
     Ok(Some(payload))
 }
 
-fn compression(path: &Path) -> Result<Option<&'static str>> {
+fn decompressor(path: &Path) -> Result<Option<std::process::Child>> {
     let mut file =
         std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut magic = [0u8; 6];
     let read = file.read(&mut magic)?;
-    let magic = &magic[..read];
-    if magic.starts_with(&[0x1f, 0x8b]) {
-        return Ok(Some("gzip"));
+    if read == 0 {
+        return Ok(None);
     }
-    if magic.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
-        return Ok(Some("xz"));
-    }
-    if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        return Ok(Some("zstd"));
-    }
-    if magic.starts_with(b"BZh")
-        && magic
-            .get(3)
-            .is_some_and(|level| matches!(*level, b'1'..=b'9'))
-    {
-        return Ok(Some("bzip2"));
-    }
-    Ok(None)
-}
-
-fn decompressor(path: &Path) -> Result<Option<std::process::Child>> {
-    let Some(program) = compression(path)? else {
+    file.seek(SeekFrom::Start(0))?;
+    let Some(program) = crate::archive::decompressor(&magic[..read]) else {
         return Ok(None);
     };
-    let Some(program) = crate::util::trusted_program(program) else {
-        bail!("the decompressor {program} is not available in a system path");
-    };
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut command = Command::new(program);
-    command
-        .env_clear()
-        .arg("-dc")
-        .stdin(Stdio::from(file))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Safety: the closure only changes this child between fork and exec.
-    unsafe {
-        command.pre_exec(crate::util::apply_limits);
-    }
-    crate::util::require_single_threaded()?;
-    let child = command
-        .spawn()
-        .with_context(|| format!("starting a decompressor for {}", path.display()))?;
+    let child = crate::archive::spawn_decompressor(
+        program,
+        Stdio::from(file),
+        Stdio::piped(),
+        Stdio::null(),
+        None,
+    )
+    .with_context(|| format!("starting a decompressor for {}", path.display()))?;
     Ok(Some(child))
 }
 

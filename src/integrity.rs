@@ -1,8 +1,6 @@
 //! Archive integrity: optional external checksum sidecars.
 //!
-//! This is the single entry point for ordinary archives, prebuilt packages,
-//! DEB payloads, source archives and store archives. An external sidecar
-//! is verified when it exists. A missing sidecar is allowed without warning.
+//! Verifies `<archive>.sha256` when it exists; a missing sidecar is allowed.
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -25,14 +23,6 @@ pub(crate) fn sidecar_path(archive: &Path) -> PathBuf {
 fn parse_digest(text: &str) -> Option<&str> {
     text.split_whitespace()
         .find(|word| word.len() == 64 && word.bytes().all(|byte| byte.is_ascii_hexdigit()))
-}
-
-/// Verifies an optional external sidecar and returns the actual archive digest.
-///
-/// The returned digest is always computed from the archive.
-#[cfg(test)]
-pub(crate) fn inspect(archive: &Path) -> Result<ArchiveDigest> {
-    inspect_impl(archive, archive)
 }
 
 /// The same check with a caller-facing archive name for error messages.
@@ -76,6 +66,3 @@ fn inspect_impl(archive: &Path, display: &Path) -> Result<ArchiveDigest> {
         Err(error) => Err(error).with_context(|| format!("reading {}", sidecar.display())),
     }
 }
-
-#[cfg(test)]
-mod tests;

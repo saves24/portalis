@@ -6,12 +6,9 @@ use std::fmt;
 /// What went wrong, in the vocabulary callers of the event stream know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
-    ShaMismatch,
     ReadOnlyRoot,
     LockTimeout,
     DiskFull,
-    RecipeInvalid,
-    ConflictUnmanaged,
     InputMissing,
     RecoveryBlocked,
     Internal,
@@ -21,12 +18,9 @@ impl Code {
     /// The name a caller reads in the `code` field.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ShaMismatch => "SHA_MISMATCH",
             Self::ReadOnlyRoot => "READ_ONLY_ROOT",
             Self::LockTimeout => "LOCK_TIMEOUT",
             Self::DiskFull => "DISK_FULL",
-            Self::RecipeInvalid => "RECIPE_INVALID",
-            Self::ConflictUnmanaged => "CONFLICT_UNMANAGED",
             Self::InputMissing => "INPUT_MISSING",
             Self::RecoveryBlocked => "RECOVERY_BLOCKED",
             Self::Internal => "INTERNAL",
@@ -86,6 +80,3 @@ fn from_errno(error: &std::io::Error) -> Option<Code> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests;

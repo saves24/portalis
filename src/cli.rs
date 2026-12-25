@@ -24,26 +24,38 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
+    /// Manage Portalis profile and stores
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ProfileCommand {
     /// Install one or more packages into application stores
     Install {
-        /// Archive paths
         #[arg(value_name = "ARCHIVE", required = true)]
         targets: Vec<String>,
     },
     /// Upgrade one or more application stores from archives
     Upgrade {
-        /// Archive paths
         #[arg(value_name = "ARCHIVE", required = true)]
         targets: Vec<String>,
     },
     /// Remove an application store by software name
     Remove {
-        /// Software name or all
         #[arg(value_name = "NAME")]
         name: String,
     },
     /// List application stores
+    #[command(alias = "list")]
     Ls,
+    /// Show the installed application for a software name
+    Which {
+        #[arg(value_name = "SOFTWARE")]
+        query: String,
+    },
     /// Roll back a software store to an older version
     Rollback {
         #[arg(value_name = "SOFTWARE")]
@@ -56,26 +68,23 @@ pub(crate) enum Commands {
         #[arg(long)]
         yes: bool,
     },
-    /// Show the installed application for a software name
-    Which {
-        #[arg(value_name = "SOFTWARE")]
-        query: String,
-    },
     /// Report health of the Portalis data layout
     Doctor,
     /// Show the current store unit configuration and status
     Config,
-}
-
-/// Name and version taken from the command line; they only apply to a bare ELF.
-#[derive(Default)]
-pub(crate) struct InstallNames {
-    pub(crate) name: Option<String>,
-    pub(crate) version: Option<String>,
-}
-
-impl InstallNames {
-    pub(crate) fn any(&self) -> bool {
-        self.name.is_some() || self.version.is_some()
-    }
+    /// List profile generations
+    Generations,
+    /// Use the previous generation or a specific generation
+    Use {
+        #[arg(value_name = "GENERATION")]
+        generation: Option<u64>,
+    },
+    /// Delete old profile generations
+    Wipe {
+        /// Number of recent old generations to keep
+        #[arg(value_name = "KEEP", default_value_t = 1)]
+        keep: usize,
+    },
+    /// Repair the current profile generation tree
+    Repair,
 }

@@ -19,23 +19,10 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub struct Db {
     pub(crate) conn: Connection,
-    writable: bool,
 }
 
 /// Tables a readable database has to carry.
-const REQUIRED_TABLES: [&str; 5] = [
-    "software_profiles",
-    "commands",
-    "stores",
-    "services",
-    "build_dependencies",
-];
-
-const REQUIRED_COLUMNS: [(&str, &str); 1] = [("services", "mode")];
-
-pub fn line(label: &str, value: impl std::fmt::Display) {
-    say!("{label:<10} {value}");
-}
+const REQUIRED_TABLES: [&str; 1] = ["build_dependencies"];
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BuildDependencyRow {

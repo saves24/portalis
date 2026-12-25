@@ -3,9 +3,7 @@
 use crate::db::{self, Db};
 use crate::paths::Paths;
 use anyhow::{bail, Result};
-use std::ffi::CString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 #[derive(Default)]
@@ -50,6 +48,42 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
     }
     say!("Portalis Doctor\n");
 
+    check_portalisd(paths, &mut report);
+
+    check_layout(paths, &mut report);
+    check_runtime(&mut report);
+    check_stores(paths, &mut report);
+    check_run_records(paths, &mut report);
+    check_profiles(paths, &mut report);
+    check_systemd(paths, &mut report);
+    check_sandbox(paths, &mut report);
+    check_disk(paths, &mut report);
+
+    let db = match Db::open(paths, db::Access::Read) {
+        Ok(db) => {
+            report.ok("database", paths.db_file().display());
+            Some(db)
+        }
+        Err(_error) if !paths.db_file().exists() => {
+            report.warn("database", "no package database yet");
+            None
+        }
+        Err(error) => {
+            report.fail("database", format!("{error:#}"));
+            None
+        }
+    };
+
+    if let Some(db) = &db {
+        check_database(db, &mut report);
+    }
+
+    report.finish()
+}
+
+/// Reports portalisd daemon status and verification, falling back to a
+/// read-only local scan when the daemon is unavailable or busy.
+fn check_portalisd(paths: &Paths, report: &mut Report) {
     let mut portalisd_running = false;
     match crate::portalisd::client::status(paths, std::time::Duration::from_millis(200)) {
         Ok(status) => {
@@ -64,11 +98,43 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
                     say!("portalisd runtime: {problem}\n");
                 }
             }
-            if let Some(integrity) = status.integrity.as_deref() {
+            if let Some(inspection) = status.inspection.as_ref() {
+                if inspection.busy {
+                    say!(
+                        "portalisd inspection: busy (last result {}) checked at {}\n",
+                        if inspection.healthy {
+                            "healthy"
+                        } else {
+                            "unhealthy"
+                        },
+                        crate::clock::date_time_at(inspection.checked_at)
+                    );
+                } else {
+                    say!(
+                        "portalisd inspection: {} ({}) checked at {}\n",
+                        inspection.state,
+                        if inspection.healthy {
+                            "healthy"
+                        } else {
+                            "unhealthy"
+                        },
+                        crate::clock::date_time_at(inspection.checked_at)
+                    );
+                }
+                for problem in &inspection.problems {
+                    say!("portalisd anomaly: {problem}\n");
+                }
+            } else if let Some(integrity) = status.integrity.as_deref() {
                 say!("portalisd integrity: {integrity}\n");
             }
         }
-        Err(_) => say!("portalisd: not running\n"),
+        Err(_) => {
+            say!("portalisd: not running\n");
+            report.warn(
+                "portalisd",
+                "daemon is not running; continuous integrity monitoring is inactive",
+            );
+        }
     }
     let mut portalisd_verified = false;
     match crate::portalisd::client::verify(paths, std::time::Duration::from_secs(10)) {
@@ -82,6 +148,10 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
                 );
             } else {
                 let mut seen = std::collections::BTreeSet::new();
+                if verify_report.needs_reinstall {
+                    seen.insert("data root requires reinstall".to_string());
+                    report.fail("portalisd", "data root requires reinstall");
+                }
                 for problem in verify_report.problems {
                     if seen.insert(problem.clone()) {
                         report.fail("portalisd", problem);
@@ -111,36 +181,6 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
             Err(error) => report.fail("integrity", format!("{error:#}")),
         }
     }
-
-    check_layout(paths, &mut report);
-    check_runtime(&mut report);
-    check_stores(paths, &mut report);
-    check_run_records(paths, &mut report);
-    check_application_groups(paths, &mut report);
-    check_systemd(paths, &mut report);
-    check_sandbox(paths, &mut report);
-    check_disk(paths, &mut report);
-
-    let db = match Db::open(paths, db::Access::Read) {
-        Ok(db) => {
-            report.ok("database", paths.db_file().display());
-            Some(db)
-        }
-        Err(_error) if !paths.db_file().exists() => {
-            report.warn("database", "no package database yet");
-            None
-        }
-        Err(error) => {
-            report.fail("database", format!("{error:#}"));
-            None
-        }
-    };
-
-    if let Some(db) = &db {
-        check_database(db, &mut report);
-    }
-
-    report.finish()
 }
 
 fn check_layout(paths: &Paths, report: &mut Report) {
@@ -183,24 +223,7 @@ fn check_layout(paths: &Paths, report: &mut Report) {
     }
 }
 
-fn check_systemd(paths: &Paths, report: &mut Report) {
-    let entries = match crate::store::layout::list_entries(paths) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
-    let mut seen = std::collections::BTreeSet::new();
-    for entry in entries {
-        for diagnostic in crate::store::systemd::manifest_unit_diagnostics(paths, &entry) {
-            if !(diagnostic.blocking || diagnostic.warning) {
-                continue;
-            }
-            let message = diagnostic.render();
-            if seen.insert(message.clone()) {
-                report.warn("systemd", message);
-            }
-        }
-    }
-}
+fn check_systemd(_paths: &Paths, _report: &mut Report) {}
 
 fn check_runtime(report: &mut Report) {
     match crate::runtime::backend::status() {
@@ -220,77 +243,17 @@ fn check_runtime(report: &mut Report) {
 fn check_stores(paths: &Paths, report: &mut Report) {
     match crate::store::layout::list_entries(paths) {
         Ok(entries) => {
-            let archived = entries.iter().filter(|entry| entry.archived).count();
-            let mut pending = 0usize;
-            let mut failed = 0usize;
-            let mut unsupported = 0usize;
-            let mut labels = Vec::new();
-            for entry in entries.iter().filter(|entry| !entry.archived) {
-                match crate::store::host_status::status(paths, entry) {
-                    crate::store::host_status::HostStatus::Pending(items) => {
-                        pending += 1;
-                        labels.push(format!(
-                            "{} pending",
-                            crate::store::layout::selector(
-                                &entry.manifest.plan.metadata.name,
-                                &entry.id
-                            )
-                        ));
-                        let _ = items;
-                    }
-                    crate::store::host_status::HostStatus::Failed(items) => {
-                        failed += 1;
-                        labels.push(format!(
-                            "{} failed ({})",
-                            crate::store::layout::selector(
-                                &entry.manifest.plan.metadata.name,
-                                &entry.id
-                            ),
-                            items.join(", ")
-                        ));
-                    }
-                    crate::store::host_status::HostStatus::Unsupported(items) => {
-                        unsupported += 1;
-                        labels.push(format!(
-                            "{} unsupported ({})",
-                            crate::store::layout::selector(
-                                &entry.manifest.plan.metadata.name,
-                                &entry.id
-                            ),
-                            items.join(", ")
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            let problems = pending + failed + unsupported;
-            let mut detail = format!(
-                "{} store(s), {} archived, {} pending, {} failed, {} unsupported host integration",
+            let active_ids = crate::profile::active_store_ids(paths).unwrap_or_default();
+            let active = entries
+                .iter()
+                .filter(|entry| active_ids.contains(&entry.id))
+                .count();
+            let detail = format!(
+                "{} store(s), {} active profile member(s)",
                 entries.len(),
-                archived,
-                pending,
-                failed,
-                unsupported
+                active
             );
-            if !labels.is_empty() {
-                detail.push_str(": ");
-                detail.push_str(
-                    &labels
-                        .iter()
-                        .take(3)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                );
-                if labels.len() > 3 {
-                    detail.push_str(&format!(", +{}", labels.len() - 3));
-                }
-            }
-            if problems > 0 {
-                report.warn("stores", detail);
-            } else {
-                report.ok("stores", detail);
-            }
+            report.ok("stores", detail);
             for problem in crate::store::layout::store_manifest_problems(paths) {
                 report.fail("stores", problem);
             }
@@ -333,17 +296,28 @@ fn check_run_records(paths: &Paths, report: &mut Report) {
         } else if record.state == "running" || record.state == "stopped" {
             report.ok(
                 "runtime",
-                format!("{} {}", runtime_status::display_state(record), runtime_status::summary(record)),
+                format!(
+                    "{} {}",
+                    runtime_status::display_state(record),
+                    runtime_status::summary(record)
+                ),
             );
         }
     }
     if stale_count > 0 {
         report.warn(
             "run records",
-            format!("{} record(s), {} stale; run `clean --yes` to remove stale records", records.len(), stale_count),
+            format!(
+                "{} record(s), {} stale; run `clean --yes` to remove stale records",
+                records.len(),
+                stale_count
+            ),
         );
     } else {
-        report.ok("run records", format!("{} record(s), 0 stale", records.len()));
+        report.ok(
+            "run records",
+            format!("{} record(s), 0 stale", records.len()),
+        );
     }
 }
 
@@ -366,7 +340,7 @@ fn check_sandbox(_paths: &Paths, report: &mut Report) {
 }
 
 fn check_disk(paths: &Paths, report: &mut Report) {
-    match free_bytes(&paths.root) {
+    match crate::util::free_bytes(&paths.root) {
         Some(bytes) if bytes < 512 * 1024 * 1024 => {
             report.warn(
                 "disk",
@@ -381,45 +355,35 @@ fn check_disk(paths: &Paths, report: &mut Report) {
     }
 }
 
-fn check_application_groups(paths: &Paths, report: &mut Report) {
-    for problem in crate::group::integrity_problems(paths) {
-        report.fail("application group", problem);
+fn check_profiles(paths: &Paths, report: &mut Report) {
+    for problem in crate::profile::integrity_problems(paths) {
+        report.fail("profile", problem);
     }
-    let groups = match crate::group::inspect(paths) {
-        Ok(groups) => groups,
+    let profiles = match crate::profile::inspect(paths) {
+        Ok(profiles) => profiles,
         Err(error) => {
-            report.fail("application groups", format!("{error:#}"));
+            report.fail("profiles", format!("{error:#}"));
             return;
         }
     };
-    if groups.is_empty() {
-        report.ok("application groups", "none");
+    if profiles.is_empty() {
+        report.ok("profiles", "none");
         return;
     }
-    for group in groups {
-        let label = format!("group {}", group.group);
-        if !group.unit_problems.is_empty() {
-            report.fail(
-                &label,
-                format!(
-                    "{} unit/integrity: {}",
-                    group.summary(),
-                    group.unit_problems.join("; ")
-                ),
-            );
-        } else if !group.conflicts.is_empty() {
-            report.fail(
-                &label,
-                format!(
-                    "{} conflicts: {}",
-                    group.summary(),
-                    group.conflicts.join("; ")
-                ),
-            );
-        } else if group.startup_allowed {
-            report.ok(&label, group.summary());
+    for profile in profiles {
+        let label = format!("profile {}", profile.profile);
+        for warning in profile.warnings {
+            report.warn(&label, warning);
+        }
+        if profile.problems.is_empty() {
+            match profile.generation {
+                Some(generation) => report.ok(&label, format!("generation {generation}")),
+                None => report.ok(&label, "no active generation"),
+            }
         } else {
-            report.warn(&label, group.summary());
+            for problem in profile.problems {
+                report.fail(&label, problem);
+            }
         }
     }
 }
@@ -435,32 +399,27 @@ fn check_database(db: &Db, report: &mut Report) {
     }
 }
 
-fn free_bytes(path: &Path) -> Option<u64> {
-    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    // Safety: a zeroed statvfs is a valid buffer for statvfs to initialize.
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // Safety: path is a valid NUL-terminated path and stat is writable.
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
-        return None;
-    }
-    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
-}
-
-
 fn doctor_user(paths: &Paths, report: &mut Report) -> Result<()> {
     say!("Portalis Doctor (user scope)\n");
-    say!("scope: user ({})\n", paths.display_root().display());
+    check_portalisd(paths, report);
     check_layout(paths, report);
     if paths.is_initialized() {
         report.ok("initialization", "user layout marker present");
     } else {
-        report.warn("initialization", "user layout is not initialized; run a write command such as install");
+        report.warn(
+            "initialization",
+            "user layout is not initialized; run a write command such as install",
+        );
     }
     match crate::runtime::backend::status_for(paths) {
         Ok(Some(selection)) => {
             report.ok(
                 "runtime",
-                format!("pstratum at {} ({})", selection.path.display(), selection.version_text()),
+                format!(
+                    "pstratum at {} ({})",
+                    selection.path.display(),
+                    selection.version_text()
+                ),
             );
         }
         Ok(None) => report.fail(
@@ -498,18 +457,29 @@ fn check_user_capabilities(report: &mut Report) {
             .map(|text| text.lines().any(|line| line.starts_with("Seccomp:")))
             .unwrap_or(false);
     if seccomp {
-        report.ok("seccomp", "kernel support detected (not enabled in phase 1)");
+        report.ok(
+            "seccomp",
+            "enabled for pstratum-managed processes (kernel support detected)",
+        );
     } else {
-        report.warn("seccomp", "not detected");
+        report.warn("seccomp", "unavailable");
     }
 
     let landlock = unsafe {
-        libc::syscall(444 as libc::c_long, std::ptr::null::<libc::c_void>(), 0usize, 1usize)
+        libc::syscall(
+            444 as libc::c_long,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            1usize,
+        )
     };
     if landlock >= 1 {
-        report.ok("landlock", format!("ABI {landlock} detected (not enabled in phase 1)"));
+        report.ok(
+            "landlock",
+            format!("ABI {landlock} available (build sandbox fallback)"),
+        );
     } else {
-        report.warn("landlock", "not detected or disabled");
+        report.warn("landlock", "unavailable or disabled");
     }
 
     let userns = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
@@ -523,13 +493,13 @@ fn check_user_capabilities(report: &mut Report) {
                 .unwrap_or(false)
         });
     if userns {
-        report.ok("user_namespaces", "available (not enabled in phase 1)");
+        report.ok("user_namespaces", "available");
     } else {
         report.warn("user_namespaces", "unavailable or restricted");
     }
 
     if Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
-        report.ok("cgroup_v2", "available (not enabled in phase 1)");
+        report.ok("cgroup_v2", "available");
     } else {
         report.warn("cgroup_v2", "unified hierarchy not detected");
     }

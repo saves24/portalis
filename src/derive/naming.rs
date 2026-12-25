@@ -24,8 +24,7 @@ pub(super) fn source_marker(relative: &str) -> Option<&'static str> {
     }
 }
 
-/// Prefer the strongest build-system signal when a source tree ships several
-/// build-system files at once.
+/// Ranks build-system markers by strength.
 pub(super) fn marker_rank(marker: &str) -> u8 {
     match marker {
         "configure" | "configure.ac" => 6,
@@ -40,7 +39,7 @@ pub(super) fn marker_rank(marker: &str) -> u8 {
     }
 }
 
-/// Refuses text that cannot sit on a single recipe line.
+/// Errors if `value` contains control characters.
 pub(super) fn one_line(label: &str, value: &str) -> Result<()> {
     if value.chars().any(|c| c.is_control()) {
         bail!("{label} carries a control character, so it cannot go into a recipe");
@@ -61,8 +60,7 @@ pub(super) fn suffix_of(file_name: &str) -> Option<&'static str> {
         .copied()
 }
 
-/// Strips the platform tail of a downloaded program name, for example
-/// `-linux-amd64`, `-linux-arm64`, or `-x86_64-unknown-linux-gnu`.
+/// Strips platform tails (`-linux-amd64`, `-x86_64-unknown-linux-gnu`, etc.).
 pub(super) fn strip_platform_suffix(stem: &str) -> &str {
     let mut rest = stem;
     for suffix in ["-gnu", "-musl"] {
@@ -80,8 +78,7 @@ pub(super) fn strip_platform_suffix(stem: &str) -> &str {
     head.strip_suffix("-unknown").unwrap_or(head)
 }
 
-/// Reads a package name, and a version when the file name carries one, from a
-/// bare program name.
+/// Extracts a package name and optional version from a bare program name.
 pub(crate) fn raw_binary_identity(file_name: &str) -> Option<(String, Option<String>)> {
     let stem = strip_platform_suffix(file_name.trim_end_matches(".exe"));
     if stem.is_empty() {
@@ -101,17 +98,13 @@ pub(crate) fn raw_binary_identity(file_name: &str) -> Option<(String, Option<Str
     plain(&name).then_some((name, None))
 }
 
-/// `thing-1.2.0-x86_64` becomes `("thing", "1.2.0")`; a trailing release
-/// number stays with the version.
+/// Splits a stem like `thing-1.2.0-x86_64` into `("thing", "1.2.0")`.
 pub(crate) fn split_name(stem: &str) -> Option<(String, String)> {
     let mut parts: Vec<&str> = stem.split('-').filter(|part| !part.is_empty()).collect();
     if parts.len() > 1 && crate::ARCH_SEGMENTS.contains(parts.last()?) {
         parts.pop();
     }
-    // The version starts at the first component that begins with a digit; a
-    // trailing release number stays with it: thing-1.2.0-1-x86_64. When the
-    // first component itself begins with a digit, the next numeric component
-    // begins the version.
+    // The version starts at the first component beginning with a digit.
     let mut version_at = parts
         .iter()
         .position(|part| part.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
@@ -130,9 +123,7 @@ pub(crate) fn split_name(stem: &str) -> Option<(String, String)> {
     Some((name, version))
 }
 
-/// A source archive downloaded from a branch often has no version component:
-/// `thing-main.tar.gz` or `thing.tar.gz`. Keep the repository name and use the
-/// documented `0` placeholder until a recipe or release supplies the version.
+/// Extracts the package name from a stem, stripping branch suffixes like `-main`.
 pub(crate) fn source_name(stem: &str) -> Option<String> {
     let name = ["-main", "-master", "-develop", "-trunk", "-HEAD"]
         .iter()
@@ -152,8 +143,7 @@ pub(crate) fn split_deb_name(stem: &str) -> Option<(String, String)> {
     Some((name.to_string(), version.to_string()))
 }
 
-/// dpkg versions may carry an epoch (`1:1.0.0.87`); the store path should not
-/// contain a colon, and the epoch rarely distinguishes two builds.
+/// Strips a dpkg version epoch (`1:1.0.0.87` -> `1.0.0.87`).
 pub(super) fn strip_epoch(version: &str) -> String {
     match version.split_once(':') {
         Some((epoch, rest)) if !epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()) => {

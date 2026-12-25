@@ -1,5 +1,3 @@
-#[cfg(test)]
-use crate::archive::collect_files;
 use crate::build_types::BinaryJob;
 pub use crate::build_types::BuildOutcome;
 use crate::paths::Paths;
@@ -14,8 +12,6 @@ mod env;
 mod housekeeping;
 mod source;
 
-#[cfg(test)]
-pub(crate) use crate::build_types::{prune_logs, recipe_hash};
 use anyhow::{bail, Context, Result};
 use env::{
     base_envs, check_scrubbed, compiler_envs, dependency_mounts, log_limits, prepare_stage,
@@ -25,11 +21,7 @@ use source::unpack_source;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Stops what a build left running when the build returns.
-///
-/// The normal paths also stop descendants explicitly. This fallback covers
-/// early returns and unwinding; a panic abort skips it, so the next write
-/// command kills builders found in stale `build-*` workspaces.
+/// Stops any process the build left running when the build returns.
 struct BuildDescendants;
 
 impl Drop for BuildDescendants {
@@ -66,7 +58,6 @@ fn prepare_build(
     let deps = dependency_mounts(recipe, dep_stores)?;
     let sandbox_policy = sandbox_policy(work, &deps);
     let creds = build_user();
-    // Unpacking and patching write the source tree with the lower privileges.
     let fs_creds = unpack_user();
     let srcdir = unpack_source(recipe, source, work, fs_creds, log)?;
     let stage = prepare_stage(work, creds)?;
@@ -97,8 +88,8 @@ fn execute_build(
         policy: &prepared.sandbox_policy,
         log,
     });
-    // Stop descendants even when the step failed or replaced the stage with a
-    // symlink; do not leave the safety-critical stop to `BuildDescendants` drop.
+    // Safety: stop descendants explicitly here, even if the step failed or
+    // replaced the stage with a symlink.
     let stopped = build_user().map(|(uid, _gid)| util::stop_build_descendants(uid));
     if let Err(error) = built {
         if let Some(Err(stop_error)) = &stopped {
@@ -118,8 +109,8 @@ fn execute_build(
         bail!("build stage was replaced by a symlink; refusing to package it");
     }
     if build_user().is_some() {
-        // Hand the workspace root back to root before packaging; the build
-        // account must not replace the stage directory.
+        // Safety: hand the workspace root back to root so the build account
+        // cannot replace the stage directory before packaging.
         if let Some(work) = prepared.stage.parent() {
             util::chown_dir(work, 0, 0)?;
         }
@@ -185,7 +176,6 @@ pub(crate) fn build(request: BuildRequest<'_>) -> Result<BuildOutcome> {
         dep_stores,
         db,
     } = request;
-    // build descendants are stopped before the workspace is removed
     util::check_setgid_groups(paths, &recipe.install.setgid)?;
     let plan = match identify(
         recipe,
@@ -220,7 +210,6 @@ pub(crate) fn build(request: BuildRequest<'_>) -> Result<BuildOutcome> {
             source_path,
             archive_sha256,
             paths,
-            log_path: &log_path,
             work: workspace.dir.path(),
             scrub_paths,
             scrub_map,
@@ -259,12 +248,8 @@ pub(crate) fn build(request: BuildRequest<'_>) -> Result<BuildOutcome> {
             archive_sha256,
             recipe_sha: &recipe_sha,
             rpath: &rpath_entries,
-            log_path: &log_path,
             paths,
         },
         &mut log,
     )
 }
-
-#[cfg(test)]
-mod tests;

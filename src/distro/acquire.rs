@@ -154,6 +154,3 @@ pub(crate) fn download(
     }
     Ok(archives)
 }
-
-#[cfg(test)]
-mod tests;

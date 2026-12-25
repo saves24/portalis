@@ -53,10 +53,11 @@ pub(crate) fn decompressor(magic: &[u8]) -> Option<&'static str> {
 }
 
 /// Starts the decompressor as `creds`, with the build ceilings in place.
-fn start_decompressor(
+pub(crate) fn spawn_decompressor(
     program: &str,
-    source: &std::fs::File,
-    out: Stdio,
+    stdin: Stdio,
+    stdout: Stdio,
+    stderr: Stdio,
     creds: Option<(u32, u32)>,
 ) -> Result<std::process::Child> {
     use std::os::unix::process::CommandExt as _;
@@ -68,9 +69,9 @@ fn start_decompressor(
     command
         .env_clear()
         .arg("-dc")
-        .stdin(Stdio::from(source.try_clone()?))
-        .stdout(out)
-        .stderr(Stdio::null());
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(stderr);
     // Safety: the closure runs in the child between fork and exec; the
     // identity and resource calls only touch this process.
     unsafe {
@@ -96,6 +97,22 @@ fn start_decompressor(
             program.display()
         )
     })
+}
+
+/// Starts the decompressor reading `source` into `out`.
+fn start_decompressor(
+    program: &str,
+    source: &std::fs::File,
+    out: Stdio,
+    creds: Option<(u32, u32)>,
+) -> Result<std::process::Child> {
+    spawn_decompressor(
+        program,
+        Stdio::from(source.try_clone()?),
+        out,
+        Stdio::null(),
+        creds,
+    )
 }
 
 /// Waits for the decompressor, stopping it once `deadline` passes.
@@ -218,19 +235,6 @@ fn through_decompressor<R>(
     }
 }
 
-/// Free bytes on the filesystem holding `path`, or None when it cannot be read.
-fn free_bytes(path: &Path) -> Option<u64> {
-    let target = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
-    // Safety: a zeroed stat is a valid buffer for the call that fills it in.
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // Safety: both pointers refer to live, correctly sized values, and statvfs
-    // only writes into the struct it is handed.
-    if unsafe { libc::statvfs(target.as_ptr(), &mut stat) } != 0 {
-        return None;
-    }
-    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
-}
-
 /// Copies `stream` into `out`, refusing more than `limit` bytes or a run longer
 /// than `deadline`.
 pub(crate) fn copy_bounded<R: std::io::Read>(
@@ -286,7 +290,7 @@ pub(crate) fn decompress_to(
     let mut bounded = DeadlineReader::new(&mut stream, fd, deadline);
     let room = dest
         .parent()
-        .and_then(free_bytes)
+        .and_then(crate::util::free_bytes)
         .map(|free| free / 2)
         .unwrap_or(u64::MAX);
     let copied = copy_bounded(

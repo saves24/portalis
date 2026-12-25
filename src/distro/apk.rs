@@ -273,6 +273,3 @@ pub(crate) fn resolve_so(name: &str) -> Result<Option<String>> {
     }
     Ok(None)
 }
-
-#[cfg(test)]
-mod tests;

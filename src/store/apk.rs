@@ -19,6 +19,7 @@ pub(crate) fn install(
     archive_sha256: &str,
     host: &dyn HostIndex,
     mode: &super::lifecycle::LifecycleMode,
+    _lock: &crate::util::WriteLock,
 ) -> Result<Installed> {
     let input = crate::distro::copy_package(archive, "package.apk")?;
     let archive = input.archive.as_path();
@@ -65,6 +66,7 @@ pub(crate) fn install(
             Ok(())
         },
         mode,
+        _lock,
     )
 }
 

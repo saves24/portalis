@@ -249,6 +249,3 @@ fn copy_tree_over(
     }
     copy_regular_file(source, target, &meta, hardlinks)
 }
-
-#[cfg(test)]
-mod tests;

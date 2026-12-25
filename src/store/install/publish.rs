@@ -7,66 +7,25 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::layout;
-use super::entries::{
-    active_command_launchers, archived_command_launchers, ensure_store_destination_absent,
-    find_host_entry, logical_path, read_optional_entry, restore_entry,
-};
+use super::entries::{ensure_store_destination_absent, find_host_entry};
 use super::state::{preserve_store_state, write_config_baseline};
 use super::Installed;
 use crate::paths::Paths;
 use crate::store::plan::StorePlan;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct LauncherBackup {
-    pub(super) path: String,
-    pub(super) before: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct PublishJournal {
     pub(super) committed: bool,
+    #[serde(default)]
+    pub(super) profile_synced: bool,
     pub(super) id: String,
     pub(super) name: String,
-    pub(super) qualified: Option<Vec<u8>>,
-    pub(super) activate_bare: bool,
-    pub(super) bare: Option<Vec<u8>>,
-    #[serde(default)]
-    pub(super) bare_path: Option<String>,
-    #[serde(default)]
-    pub(super) active_path: Option<String>,
-    #[serde(default)]
-    pub(super) archived_path: Option<String>,
-    #[serde(default)]
-    pub(super) archived_id: Option<String>,
-    #[serde(default)]
-    pub(super) archived_qualified: Option<Vec<u8>>,
-    #[serde(default)]
-    pub(super) archived_manifest: Option<Vec<u8>>,
-    #[serde(default)]
-    pub(super) launcher_backups: Vec<LauncherBackup>,
 }
 
 const PUBLISH_PREFIX: &str = ".publish-tx-";
 const PUBLISH_JOURNAL: &str = "journal.json";
 const PUBLISH_JOURNAL_TEMP: &str = "journal.json.tmp";
 static PUBLISH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-fn launcher_backups_for(paths: &Paths, paths_to_backup: &[PathBuf]) -> Result<Vec<LauncherBackup>> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut backups = Vec::new();
-    for path in paths_to_backup {
-        let logical = logical_path(paths, path);
-        if !seen.insert(logical.clone()) {
-            continue;
-        }
-        let before = read_optional_entry(path)?;
-        backups.push(LauncherBackup {
-            path: logical,
-            before,
-        });
-    }
-    Ok(backups)
-}
 
 fn validate_user_scope_plan(
     paths: &Paths,
@@ -139,21 +98,8 @@ pub(crate) fn publish_store(
     archive_sha256: String,
     plan: StorePlan,
     entry: Option<String>,
+    _lock: &crate::util::WriteLock,
 ) -> Result<Installed> {
-    publish_store_layers(paths, staging, id, archive_sha256, plan, entry, Vec::new())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn publish_store_layers(
-    paths: &Paths,
-    staging: &tempfile::TempDir,
-    id: String,
-    archive_sha256: String,
-    mut plan: StorePlan,
-    entry: Option<String>,
-    dependency_layers: Vec<layout::DependencyLayer>,
-) -> Result<Installed> {
-    layout::validate_dependency_layers(paths, Some(&id), &dependency_layers)?;
     let cas_root = layout::cas(paths);
     if cas_root.is_dir() {
         crate::util::sync_filesystem(&cas_root)
@@ -164,15 +110,6 @@ pub(crate) fn publish_store_layers(
     let host_entry = find_host_entry(&plan);
     let detected = crate::store::detect::inspect(&plan);
     validate_user_scope_plan(paths, &plan, &detected)?;
-    let detected_services = detected.services.clone();
-    let detected_sysusers = detected.sysusers.clone();
-    let detected_tmpfiles = detected.tmpfiles.clone();
-    let mut active_commands = detected.commands.clone();
-    if active_commands.is_empty() {
-        if let Some(entry) = &entry {
-            active_commands.push(entry.clone());
-        }
-    }
     let payload = staging.path().join("root");
     fs::set_permissions(&payload, fs::Permissions::from_mode(0o755))
         .with_context(|| format!("setting permissions on {}", payload.display()))?;
@@ -197,100 +134,32 @@ pub(crate) fn publish_store_layers(
     }
     let all_entries = layout::list_entries(paths)?;
     if let Some(same) = all_entries.iter().find(|entry| entry.id == id) {
-        let state = if same.archived { "archived" } else { "active" };
         bail!(
-            "store {} already exists ({state}); refusing to create a duplicate",
+            "store {} already exists (active); refusing to create a duplicate",
             layout::selector(&name, &same.id)
         );
     }
-    let existing: Vec<_> = all_entries
-        .iter()
-        .filter(|entry| !entry.archived && entry.manifest.plan.metadata.name == name)
-        .cloned()
-        .collect();
-    if existing.len() > 1 {
-        bail!("more than one active store for {name}; refusing to replace them");
-    }
-    let previous = existing.first().cloned();
-    let archive = if let Some(previous) = &previous {
-        let Some(previous_name) = previous.path.file_name() else {
-            bail!("active store path has no directory name");
-        };
-        let archive = layout::archive_store_path(paths, &name, &previous_name.to_string_lossy());
-        ensure_store_destination_absent(&archive)?;
-        if let Some(parent) = archive.parent() {
-            layout::ensure_archive_parent(paths, parent)?;
-        }
-        Some(archive)
-    } else {
-        None
-    };
-    let active_launchers =
-        active_command_launchers(paths, &plan, &name, &id, &active_commands, &all_entries)?;
-    let active_bare_paths: Vec<PathBuf> = active_launchers
-        .iter()
-        .filter(|spec| spec.activate_bare)
-        .filter_map(|spec| spec.bare.clone())
-        .collect();
-    let (archived_launchers, archived_removals, mut touched) = match &previous {
-        Some(previous) => archived_command_launchers(paths, previous, &active_bare_paths)?,
-        None => (Vec::new(), Vec::new(), Vec::new()),
-    };
-    for spec in &active_launchers {
-        touched.push(spec.qualified.clone());
-        if spec.activate_bare {
-            if let Some(bare) = &spec.bare {
-                touched.push(bare.clone());
-            }
-        }
-    }
-    touched.extend(archived_launchers.iter().map(|spec| spec.qualified.clone()));
-    touched.extend(archived_removals.iter().cloned());
-    let launcher_backups = launcher_backups_for(paths, &touched)?;
+    let previous = crate::profile::active_store_id(paths, &name)?.and_then(|previous_id| {
+        all_entries
+            .iter()
+            .find(|entry| entry.id == previous_id)
+            .cloned()
+    });
     let record = PublishJournal {
         committed: false,
+        profile_synced: false,
         id: id.clone(),
         name: name.clone(),
-        qualified: None,
-        activate_bare: false,
-        bare: None,
-        bare_path: None,
-        active_path: previous
-            .as_ref()
-            .map(|entry| logical_path(paths, &entry.path)),
-        archived_path: archive.as_ref().map(|path| logical_path(paths, path)),
-        archived_id: previous.as_ref().map(|entry| entry.id.clone()),
-        archived_qualified: None,
-        archived_manifest: previous
-            .as_ref()
-            .map(|entry| fs::read(entry.path.join("manifest.json")))
-            .transpose()
-            .context("reading the previous store manifest")?,
-        launcher_backups,
     };
-    if let Some(previous) = previous.as_ref() {
-        crate::file_capability::ensure_tree_absent(
-            &previous.path,
-            &format!("existing store {} before replacement", previous.id),
-        )?;
-    }
     let transaction = create_publish_transaction(paths, &record)?;
     if let Some(previous) = previous.as_ref() {
         if let Err(error) = preserve_store_state(paths, previous, &payload) {
             return Err(fail_publish(paths, &transaction, &record, error));
         }
     }
-    let prepared_accounts =
-        match crate::store::accounts::prepare_store_accounts(paths, &id, &payload, &detected) {
-            Ok(accounts) => accounts,
-            Err(error) => return Err(fail_publish(paths, &transaction, &record, error)),
-        };
     if let Err(error) =
-        crate::store::lifecycle::reconcile_plan(&mut plan, &payload, Some(&cas_root))
+        crate::store::permissions::validate_plan_permissions_scope(&plan, paths.is_user())
     {
-        return Err(fail_publish(paths, &transaction, &record, error));
-    }
-    if let Err(error) = crate::store::permissions::validate_plan_permissions_scope(&plan, paths.is_user()) {
         return Err(fail_publish(paths, &transaction, &record, error));
     }
     if let Err(error) = crate::file_capability::ensure_tree_absent(
@@ -302,10 +171,7 @@ pub(crate) fn publish_store_layers(
     if let Err(error) = crate::store::root::validate_store_tree(&payload) {
         return Err(fail_publish(paths, &transaction, &record, error));
     }
-    if let Err(error) = layout::validate_dependency_layers(paths, Some(&id), &dependency_layers) {
-        return Err(fail_publish(paths, &transaction, &record, error));
-    }
-    if let Err(error) = layout::write_manifest_at_with_host_layers(
+    if let Err(error) = layout::write_manifest_at_with_host_payload(
         &payload.join("manifest.json"),
         &id,
         archive_sha256,
@@ -313,7 +179,7 @@ pub(crate) fn publish_store_layers(
         host_entry.clone(),
         &plan,
         false,
-        dependency_layers,
+        false,
     ) {
         return Err(fail_publish(paths, &transaction, &record, error));
     }
@@ -321,37 +187,6 @@ pub(crate) fn publish_store_layers(
     {
         return Err(fail_publish(paths, &transaction, &record, error));
     }
-    if !crate::store::launcher::runtime_available(paths)
-        && previous.is_some()
-        && record
-            .launcher_backups
-            .iter()
-            .any(|backup| backup.before.is_some())
-    {
-        return Err(fail_publish(
-            paths,
-            &transaction,
-            &record,
-            anyhow::anyhow!(
-                "no store runtime is available; refusing to publish {name} because existing command launchers would become stale"
-            ),
-        ));
-    }
-    if let Some(previous) = previous.as_ref() {
-        let archive = archive.as_ref().expect("archive path for previous store");
-        if let Err(error) = fs::rename(&previous.path, archive) {
-            return Err(fail_publish(
-                paths,
-                &transaction,
-                &record,
-                anyhow::anyhow!("archiving {}: {error}", previous.path.display()),
-            ));
-        }
-        if let Err(error) = layout::mark_active(paths, &previous.id, false) {
-            return Err(fail_publish(paths, &transaction, &record, error));
-        }
-    }
-
     if let Err(error) = std::fs::rename(&payload, &destination) {
         return Err(fail_publish(
             paths,
@@ -369,121 +204,32 @@ pub(crate) fn publish_store_layers(
     if let Err(error) = crate::util::sync_dir(&layout::stores(paths)) {
         return Err(fail_publish(paths, &transaction, &record, error.into()));
     }
-    let runtime_available = crate::store::launcher::runtime_available(paths);
-    let forward = (|| -> Result<()> {
-        if runtime_available {
-            if let (Some(previous), Some(archive)) = (previous.as_ref(), archive.as_ref()) {
-                if !archived_launchers.is_empty() || !archived_removals.is_empty() {
-                    crate::store::host_integration::write_launchers(
-                        paths,
-                        &previous.id,
-                        archive,
-                        &previous.manifest.plan.metadata.name,
-                        &archived_launchers,
-                        &archived_removals,
-                    )?;
-                }
-                crate::store::host_integration::release_launcher_ownership(
-                    paths,
-                    &previous.id,
-                    &active_bare_paths,
-                )?;
-            }
-            if !active_launchers.is_empty() {
-                crate::store::host_integration::write_launchers(
-                    paths,
-                    &id,
-                    &destination,
-                    &name,
-                    &active_launchers,
-                    &[],
-                )?;
-            }
-        } else if !active_launchers.is_empty() {
-            crate::util::warn(format_args!(
-                "no store runtime is available; {} was published without runnable command launchers",
-                layout::selector(&name, &id)
-            ));
-        }
-        Ok(())
-    })();
-    if let Err(error) = forward {
-        return Err(fail_publish(paths, &transaction, &record, error));
-    }
-    if let Err(error) = layout::mark_active(paths, &id, true) {
-        return Err(fail_publish(paths, &transaction, &record, error));
-    }
     commit_publish(paths, &transaction, &record)?;
-    let mut host_integration_incomplete = false;
-    if let Err(error) = crate::store::accounts::apply_store_accounts(paths, &prepared_accounts) {
+    let selector = layout::selector(&name, &id);
+    crate::profile::sync_after_store_change_with(paths, &[(name.clone(), id.clone())], _lock)
+        .with_context(|| {
+            format!(
+                "store {} was published, but profile activation failed",
+                selector
+            )
+        })?;
+    if let Err(error) = mark_profile_synced(paths, &transaction, &record) {
         crate::util::warn(format_args!(
-            "host service account integration was not completed: {error:#}"
+            "the publication journal {} was kept: {error:#}",
+            transaction.display()
         ));
-        host_integration_incomplete = true;
     }
-    if let Err(error) = crate::store::host_integration::integrate_systemd_units(
-        paths,
-        &id,
-        &destination,
-        &name,
-        &detected_services,
-    ) {
-        crate::util::warn(format_args!(
-            "host service integration was not completed: {error:#}"
-        ));
-        host_integration_incomplete = true;
-    }
-    if let Err(error) = crate::store::host_integration::integrate_systemd_configs(
-        paths,
-        &id,
-        &destination,
-        &name,
-        &detected_sysusers,
-        "/usr/local/lib/sysusers.d",
-    ) {
-        crate::util::warn(format_args!(
-            "host sysusers integration was not completed: {error:#}"
-        ));
-        host_integration_incomplete = true;
-    }
-    if let Err(error) = crate::store::host_integration::integrate_systemd_configs(
-        paths,
-        &id,
-        &destination,
-        &name,
-        &detected_tmpfiles,
-        "/usr/local/lib/tmpfiles.d",
-    ) {
-        crate::util::warn(format_args!(
-            "host tmpfiles integration was not completed: {error:#}"
-        ));
-        host_integration_incomplete = true;
-    }
-    if let (Some(previous), Some(archive)) = (previous.as_ref(), archive.as_ref()) {
-        if host_integration_incomplete {
-            crate::util::warn(format_args!(
-                "host integration for archived {} was retained because the new store integration is incomplete",
-                layout::selector(&name, &previous.id)
-            ));
-        } else if let Err(error) = crate::store::host_integration::release_archived_host_integration(
-            paths,
-            &previous.id,
-            &previous.path,
-            archive,
-        ) {
-            crate::util::warn(format_args!(
-                "host integration cleanup for archived {} was not completed: {error:#}",
-                layout::selector(&name, &previous.id)
-            ));
-        }
-    }
-    crate::group::sync_after_store_change(paths);
-    Ok(Installed {
-        id,
-        plan,
-        entry,
-        runtime_available,
-    })
+    Ok(Installed { id, plan, entry })
+}
+
+fn mark_profile_synced(_paths: &Paths, transaction: &Path, record: &PublishJournal) -> Result<()> {
+    let synced = PublishJournal {
+        committed: true,
+        profile_synced: true,
+        ..record.clone()
+    };
+    write_publish_journal(transaction, &synced)?;
+    remove_publish_transaction(transaction)
 }
 
 fn valid_publish_id(id: &str) -> bool {
@@ -566,33 +312,6 @@ fn validate_publish_journal(record: &PublishJournal) -> Result<()> {
             record.name
         );
     }
-    if record.bare.is_some() && !record.activate_bare {
-        bail!("publication journal has an inconsistent bare-launcher record");
-    }
-    if record.active_path.is_some() != record.archived_path.is_some() {
-        bail!("publication journal has an incomplete archive record");
-    }
-    for path in [
-        &record.bare_path,
-        &record.active_path,
-        &record.archived_path,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !path.starts_with('/') || path.contains('\0') || path.contains('\n') {
-            bail!("publication journal has an invalid path: {path:?}");
-        }
-    }
-    for backup in &record.launcher_backups {
-        if !backup.path.starts_with('/') || backup.path.contains('\0') || backup.path.contains('\n')
-        {
-            bail!(
-                "publication journal has an invalid launcher path: {:?}",
-                backup.path
-            );
-        }
-    }
     Ok(())
 }
 
@@ -639,47 +358,7 @@ fn rollback_publish(paths: &Paths, transaction: &Path, record: &PublishJournal) 
     if legacy.exists() {
         remove_path_if_present(&legacy)?;
     }
-    if let (Some(active), Some(archived)) = (&record.active_path, &record.archived_path) {
-        let active = paths.under_path(Path::new(active));
-        let archived = paths.under_path(Path::new(archived));
-        if let Some(parent) = active.parent() {
-            layout::ensure_store_parent(paths, parent)?;
-        }
-        if archived.exists() {
-            fs::rename(&archived, &active)
-                .with_context(|| format!("restoring active store {}", active.display()))?;
-        }
-    }
     crate::util::sync_dir(&layout::stores(paths))?;
-    if let (Some(archived_id), Some(archived)) = (&record.archived_id, &record.archived_path) {
-        let archived = paths.under_path(Path::new(archived));
-        let qualified =
-            layout::qualified_launcher(paths, &record.name, layout::short_id(archived_id));
-        restore_entry(&qualified, record.archived_qualified.as_deref())?;
-        if let Some(bytes) = &record.archived_manifest {
-            let manifest: crate::store::layout::Manifest =
-                serde_json::from_slice(bytes).context("parsing the archived manifest snapshot")?;
-            layout::write_manifest(paths, archived_id, &manifest)?;
-        }
-        let _ = archived;
-    }
-    let qualified = layout::qualified_launcher(paths, &record.name, layout::short_id(&record.id));
-    restore_entry(&qualified, record.qualified.as_deref())?;
-    if record.activate_bare {
-        let bare = record
-            .bare_path
-            .as_deref()
-            .map(Path::new)
-            .map(|path| paths.under_path(path))
-            .unwrap_or_else(|| layout::bare_launcher(paths, &record.name));
-        restore_entry(&bare, record.bare.as_deref())?;
-    }
-    for backup in &record.launcher_backups {
-        restore_entry(
-            &paths.under_path(Path::new(&backup.path)),
-            backup.before.as_deref(),
-        )?;
-    }
     remove_publish_transaction(transaction)
 }
 
@@ -701,6 +380,7 @@ fn fail_publish(
 fn commit_publish(paths: &Paths, transaction: &Path, record: &PublishJournal) -> Result<()> {
     let committed = PublishJournal {
         committed: true,
+        profile_synced: false,
         ..record.clone()
     };
     if let Err(error) = write_publish_journal(transaction, &committed) {
@@ -709,12 +389,6 @@ fn commit_publish(paths: &Paths, transaction: &Path, record: &PublishJournal) ->
             transaction,
             record,
             anyhow::anyhow!("committing store publication: {error:#}"),
-        ));
-    }
-    if let Err(error) = remove_publish_transaction(transaction) {
-        crate::util::warn(format_args!(
-            "the publication journal {} was kept: {error:#}",
-            transaction.display()
         ));
     }
     Ok(())
@@ -800,26 +474,53 @@ fn recover_publish_transaction(paths: &Paths, transaction: &Path) -> Result<()> 
         }
     };
     validate_publish_journal(&record)?;
-    let result = if record.committed {
-        remove_publish_transaction(transaction)
+    if record.committed {
+        if record.profile_synced {
+            remove_publish_transaction(transaction)
+        } else {
+            Ok(())
+        }
     } else {
         rollback_publish(paths, transaction, &record)
+    }
+}
+
+/// Reconciles transactions that committed the store publication but failed
+/// before profile activation succeeded.
+pub(crate) fn reconcile_pending_profile(
+    paths: &Paths,
+    lock: &crate::util::WriteLock,
+) -> Result<()> {
+    let stores = layout::stores(paths);
+    let entries = match fs::read_dir(&stores) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", stores.display())),
     };
-    if result.is_ok() {
-        let qualified =
-            layout::qualified_launcher(paths, &record.name, layout::short_id(&record.id));
-        let _ = crate::store::remove::cleanup_launcher_temporaries(&qualified);
-        if record.activate_bare {
-            let _ = crate::store::remove::cleanup_launcher_temporaries(&layout::bare_launcher(
-                paths,
-                &record.name,
-            ));
-        }
-        for backup in &record.launcher_backups {
-            let _ = crate::store::remove::cleanup_launcher_temporaries(
-                &paths.under_path(Path::new(&backup.path)),
-            );
+    let mut transactions = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with(PUBLISH_PREFIX) {
+            transactions.push(entry.path());
         }
     }
-    result
+    transactions.sort();
+    for transaction in transactions {
+        let Ok(record) = read_publish_journal(&transaction) else {
+            continue;
+        };
+        if !record.committed || record.profile_synced {
+            continue;
+        }
+        crate::profile::sync_after_store_change_with(
+            paths,
+            &[(record.name.clone(), record.id.clone())],
+            lock,
+        )?;
+        mark_profile_synced(paths, &transaction, &record)?;
+    }
+    Ok(())
 }

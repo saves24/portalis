@@ -11,6 +11,9 @@ use crate::paths::Paths;
 use crate::portalisd::protocol::RuntimeStatus;
 
 pub fn inspect(paths: &Paths) -> RuntimeStatus {
+    if paths.is_user() {
+        return inspect_user(paths);
+    }
     let pstratum = paths.pstratum();
     match std::fs::symlink_metadata(&pstratum) {
         Ok(metadata) => {
@@ -58,6 +61,33 @@ pub fn inspect(paths: &Paths) -> RuntimeStatus {
         version: None,
         ok: false,
         problem: Some("pstratum is missing".into()),
+    }
+}
+
+fn inspect_user(paths: &Paths) -> RuntimeStatus {
+    let pstratum = paths.pstratum();
+    match crate::runtime::backend::status_for(paths) {
+        Ok(Some(selection)) => RuntimeStatus {
+            backend: "pstratum".into(),
+            path: selection.path.to_string_lossy().to_string(),
+            version: selection.version,
+            ok: true,
+            problem: None,
+        },
+        Ok(None) => RuntimeStatus {
+            backend: "none".into(),
+            path: pstratum.to_string_lossy().to_string(),
+            version: None,
+            ok: false,
+            problem: Some("pstratum is missing".into()),
+        },
+        Err(error) => RuntimeStatus {
+            backend: "pstratum".into(),
+            path: pstratum.to_string_lossy().to_string(),
+            version: None,
+            ok: false,
+            problem: Some(format!("{error:#}")),
+        },
     }
 }
 

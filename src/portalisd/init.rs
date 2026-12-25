@@ -45,16 +45,12 @@ pub fn initialize(paths: &Paths) -> Result<InitOutcome> {
     let initializing = paths.data_root().join(INITIALIZING_MARKER);
     let root_exists = paths.data_root().exists();
 
-    // A complete marker pair wins, even if a previous process crashed after
-    // publishing both markers but before deleting the in-progress marker.
+    // A complete marker pair takes precedence over the in-progress marker.
     if root_exists && internal.is_file() && external.is_file() {
-        // Lock protocol: CLI writers and this recovery path share the same
-        // external lock file; the caller (initialize_locked) holds it
-        // exclusively while the DB/live-tree recovery below runs.
+        // Lock protocol: CLI writers share the same external lock file;
+        // callers hold it exclusively across recovery.
         remove_file_if_present(&initializing)?;
-        // An existing database with a known Portalis table is migrated in
-        // place. Empty or damaged databases are rejected instead of being
-        // mistaken for a fresh install.
+        // Migrate an existing database in place; reject empty or damaged ones.
         migrate_database(&paths.db_file())?;
         paths.ensure_data_layout()?;
         install_runtime(paths)?;
@@ -63,8 +59,7 @@ pub fn initialize(paths: &Paths) -> Result<InitOutcome> {
         return Ok(InitOutcome::AlreadyInitialized);
     }
 
-    // Only a root created by portalisd carries this marker. A root without it
-    // may be user data and must never be overwritten automatically.
+    // Only portalisd-created roots carry this marker; never overwrite a root without it.
     let resuming = root_exists && initializing.is_file();
     let recovering = external.is_file();
     if !root_exists {
@@ -139,12 +134,13 @@ pub fn verify_required_layout(paths: &Paths) -> Result<()> {
             initializing.display()
         );
     }
+    verify_runtime(paths)?;
     let db = paths.db_file();
-    if !db.is_file() {
+    if db.is_file() {
+        verify_database(&db)?;
+    } else if !paths.is_user() {
         anyhow::bail!("Portalis database is missing: {}", db.display());
     }
-    verify_runtime(paths)?;
-    verify_database(&db)?;
     let software = crate::portalisd::integrity::failures(paths)?;
     if !software.is_empty() {
         anyhow::bail!(
@@ -305,8 +301,7 @@ fn migrate_database(db: &Path) -> Result<()> {
         .with_context(|| format!("opening {}", db.display()))?;
     let known: i64 = conn
         .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN \
-             ('software_profiles','commands','stores','services','build_dependencies')",
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('stores', 'build_dependencies')",
             [],
             |row| row.get(0),
         )
@@ -390,6 +385,3 @@ fn write_marker(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

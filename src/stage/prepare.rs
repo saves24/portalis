@@ -22,7 +22,16 @@ fn source_handle(recipe: &Recipe, source_path: &Path) -> Result<(fs::File, Strin
     use std::io::{Read, Seek, SeekFrom, Write};
     let mut input = std::fs::File::open(source_path)
         .with_context(|| format!("opening {}", source_path.display()))?;
-    crate::util::ensure_free_space(&std::env::temp_dir())?;
+    let temp_dir = std::env::temp_dir();
+    let source_size = std::fs::metadata(source_path)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    crate::util::ensure_free_space_for(
+        &temp_dir,
+        source_size
+            .saturating_add(16 * 1024 * 1024)
+            .max(8 * 1024 * 1024),
+    )?;
     // Copy and hash the private source copy in one pass.
     let mut source = tempfile::tempfile().with_context(|| "creating a private source copy")?;
     let mut hasher = Sha256::new();
@@ -202,7 +211,6 @@ pub(crate) fn identify(
             return Ok(Identified::Reuse(Box::new(BuildOutcome {
                 store_path: planned_store,
                 manifest,
-                log_path,
             })));
         }
     }
@@ -217,10 +225,7 @@ pub(crate) fn identify(
     }))
 }
 
-/// Many real-world tar packages put the filesystem tree under one directory.
-/// A package manager should install that tree, not reject the archive because
-/// of a wrapper directory. The wrapper is only removed when it is the sole
-/// top-level directory and is not a filesystem root name.
+/// Unwrap a sole top-level directory from a staged archive, skipping filesystem root names.
 fn unwrap_single_directory(stage: &Path) -> Result<()> {
     let Some(name) = store::wrapper_directory(stage)? else {
         return Ok(());
@@ -276,7 +281,6 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
         recipe_sha,
         archive_sha256,
         paths,
-        log_path,
         work,
         scrub_paths,
         scrub_map,
@@ -285,10 +289,7 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
     let stage = work.join("stage");
     fs::create_dir_all(&stage)?;
     let source_size = fs::metadata(source_path)?.len();
-    let headroom = source_size
-        .saturating_mul(2)
-        .saturating_add(32 * 1024 * 1024)
-        .max(64 * 1024 * 1024);
+    let headroom = source_size.saturating_add(32 * 1024 * 1024);
     crate::util::ensure_free_space_for(&stage, headroom)?;
     if fs::symlink_metadata(&stage)?.file_type().is_symlink() {
         bail!("binary stage is a symlink; refusing to unpack into it");
@@ -314,30 +315,43 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
         bail!("binary stage became a symlink; refusing to package it");
     }
     unwrap_single_directory(&stage)?;
-    let analysis = crate::archive_analysis::analyze_stage(&stage, &recipe.package.name)?;
-    for warning in &analysis.warnings {
-        writeln!(log, "analysis warning: {warning}")?;
-        crate::util::warn(format_args!("{warning}"));
+    let analysis = match crate::archive_analysis::analyze_stage(&stage, &recipe.package.name) {
+        Ok(analysis) => Some(analysis),
+        Err(error) => {
+            let warning = format!(
+                "layout analysis failed ({error:#}); installing the archive as-is; the software may be incompatible or may not run"
+            );
+            writeln!(log, "analysis warning: {warning}")?;
+            crate::util::warn(format_args!("{warning}"));
+            None
+        }
+    };
+    if let Some(analysis) = &analysis {
+        for warning in &analysis.warnings {
+            writeln!(log, "analysis warning: {warning}")?;
+            crate::util::warn(format_args!("{warning}"));
+        }
+        writeln!(
+            log,
+            "layout {:?}\ncommands {}\nprimary {}\nunits {}\nconfig {}\ndata {}\n",
+            analysis.layout,
+            analysis.commands.len(),
+            analysis.primary.as_deref().unwrap_or("none"),
+            analysis.units.len(),
+            analysis.config_paths.len(),
+            analysis.data_paths.len()
+        )?;
+        crate::archive_analysis::apply_layout(&stage, analysis)?;
     }
-    writeln!(
-        log,
-        "layout {:?}\ncommands {}\nprimary {}\nunits {}\nconfig {}\ndata {}\n",
-        analysis.layout,
-        analysis.commands.len(),
-        analysis.primary.as_deref().unwrap_or("none"),
-        analysis.units.len(),
-        analysis.config_paths.len(),
-        analysis.data_paths.len()
-    )?;
-    crate::archive_analysis::apply_layout(&stage, &analysis)?;
     // rewrite absolute link targets into the tree, keep the rest
     close_absolute_links_at(&stage, &paths.target_root())?;
     validate_tree_links(&stage, true)?;
     if let Some(name) = store::wrapper_directory(&stage)? {
-        bail!(
-            "the archive is wrapped in a single directory ({name}); \
-             repack it so the archive root is the filesystem root"
+        let warning = format!(
+            "the archive is wrapped in a single directory ({name}); the command entry may be missing and the software may not run"
         );
+        writeln!(log, "analysis warning: {warning}")?;
+        crate::util::warn(format_args!("{warning}"));
     }
     if scrub_paths {
         let report = scrub_stage(&stage, scrub_map)?;
@@ -368,7 +382,6 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
     Ok(BuildOutcome {
         store_path,
         manifest,
-        log_path: log_path.to_path_buf(),
     })
 }
 
@@ -381,7 +394,6 @@ pub(crate) struct SealInputs<'a> {
     pub(crate) archive_sha256: &'a str,
     pub(crate) recipe_sha: &'a str,
     pub(crate) rpath: &'a [String],
-    pub(crate) log_path: &'a Path,
     pub(crate) paths: &'a Paths,
 }
 
@@ -427,6 +439,5 @@ pub(crate) fn seal(inputs: SealInputs<'_>, log: &mut fs::File) -> Result<BuildOu
     Ok(BuildOutcome {
         store_path: inputs.store_path.to_path_buf(),
         manifest,
-        log_path: inputs.log_path.to_path_buf(),
     })
 }

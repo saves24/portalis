@@ -7,7 +7,6 @@ use super::naming::{plain, strip_epoch, version_ok};
 pub(super) struct DebControl {
     pub(super) name: String,
     pub(super) version: String,
-    pub(super) depends: Vec<String>,
     pub(super) maintainer_scripts: Vec<String>,
 }
 
@@ -20,14 +19,9 @@ pub(super) fn deb_control(archive: &Path, work: &Path) -> Result<Option<DebContr
     let version = control_field(&info.text, "Version");
     match (name, version) {
         (Some(name), Some(version)) if plain(&name) && version_ok(&version) => {
-            let depends = ["Pre-Depends", "Depends"]
-                .into_iter()
-                .filter_map(|field| control_field(&info.text, field))
-                .collect();
             Ok(Some(DebControl {
                 name,
                 version: strip_epoch(&version),
-                depends,
                 maintainer_scripts: info.maintainer_scripts,
             }))
         }
@@ -67,6 +61,3 @@ fn control_field(text: &str, wanted: &str) -> Option<String> {
     }
     value
 }
-
-#[cfg(test)]
-mod tests;

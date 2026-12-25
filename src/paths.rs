@@ -27,12 +27,6 @@ pub const RUNTIME_PSTRATUM_SOURCE: &str = "/usr/lib/portalis/pstratum";
 pub const HOST_DEPS_DIR: &str = "/portalis/db/host-deps";
 pub const RECOVERY_DIR: &str = "/portalis/db/state/recovery";
 pub const BUILDS_DIR: &str = "/portalis/db/builds";
-/// Persistent metadata for Application Groups (snapshots, group /var).
-pub const APPGROUPS_DIR: &str = "/portalis/app_groups";
-/// Volatile per-group runtime state (socket, state file, broker namespace data).
-pub const GROUP_RUNTIME_DIR: &str = "/run/portalis-groups";
-/// Group launcher scripts installed beside the store launchers.
-pub const GROUP_LAUNCHER_ROOT: &str = "/usr/local/lib/portalis/group-launchers";
 pub const STORE_ETC_DIR: &str = "/portalis/db/store-etc";
 /// Prefix of operation journal files kept below [`RECOVERY_DIR`].
 pub const OPERATION_JOURNAL_PREFIX: &str = "operation-journal-";
@@ -80,11 +74,8 @@ fn ensure_directory(path: &Path) -> Result<()> {
                 match std::fs::create_dir(&current) {
                     Ok(()) => {
                         use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(
-                            &current,
-                            std::fs::Permissions::from_mode(0o755),
-                        )
-                        .with_context(|| format!("securing {}", current.display()))?;
+                        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o755))
+                            .with_context(|| format!("securing {}", current.display()))?;
                     }
                     Err(create) if create.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(create) => {
@@ -152,11 +143,6 @@ impl Paths {
         Ok(user_scoped(&home))
     }
 
-    /// Builds the user-scope path set for an explicit home directory.
-    pub(crate) fn user_with_home(home: impl Into<PathBuf>) -> Self {
-        user_scoped(&home.into())
-    }
-
     pub fn new() -> Self {
         Self::detect().unwrap_or_else(|_| Self::system_at(PathBuf::from("/")))
     }
@@ -192,17 +178,6 @@ impl Paths {
         self
     }
 
-    pub(crate) fn config_etc(&self) -> PathBuf {
-        if self.is_user() {
-            return self.user_config_root.clone().expect("user config root");
-        }
-        if self.config_root == Path::new("/") {
-            PathBuf::from(ETC_DIR)
-        } else {
-            self.config_root.join(ETC_DIR.trim_start_matches('/'))
-        }
-    }
-
     /// Prepends the configured root to an absolute path inside it.
     pub fn under_path(&self, p: &std::path::Path) -> PathBuf {
         if self.is_user() {
@@ -221,13 +196,21 @@ impl Paths {
                     .join(rest);
             }
             if let Some(rest) = text.strip_prefix("/portalis/") {
-                return self.user_data_root.clone().expect("user data root").join(rest);
+                return self
+                    .user_data_root
+                    .clone()
+                    .expect("user data root")
+                    .join(rest);
             }
             if text == ETC_DIR {
                 return self.user_config_root.clone().expect("user config root");
             }
             if let Some(rest) = text.strip_prefix("/etc/portalis/") {
-                return self.user_config_root.clone().expect("user config root").join(rest);
+                return self
+                    .user_config_root
+                    .clone()
+                    .expect("user config root")
+                    .join(rest);
             }
             for root in [
                 "/usr/local/bin",
@@ -243,27 +226,12 @@ impl Paths {
                 }
                 let prefix = format!("{root}/");
                 if let Some(rest) = text.strip_prefix(&prefix) {
-                    return self.user_bin_root.clone().expect("user bin root").join(rest);
+                    return self
+                        .user_bin_root
+                        .clone()
+                        .expect("user bin root")
+                        .join(rest);
                 }
-            }
-            if text == GROUP_LAUNCHER_ROOT {
-                return self
-                    .user_data_root
-                    .clone()
-                    .expect("user data root")
-                    .join("lib")
-                    .join("portalis")
-                    .join("group-launchers");
-            }
-            if let Some(rest) = text.strip_prefix("/usr/local/lib/portalis/group-launchers/") {
-                return self
-                    .user_data_root
-                    .clone()
-                    .expect("user data root")
-                    .join("lib")
-                    .join("portalis")
-                    .join("group-launchers")
-                    .join(rest);
             }
             if text == "/usr/local/lib/portalis/launchers" {
                 return self
@@ -282,17 +250,6 @@ impl Paths {
                     .join("lib")
                     .join("portalis")
                     .join("launchers")
-                    .join(rest);
-            }
-            if text == GROUP_RUNTIME_DIR {
-                return self.user_state_root.clone().expect("user state root").join("groups");
-            }
-            if let Some(rest) = text.strip_prefix("/run/portalis-groups/") {
-                return self
-                    .user_state_root
-                    .clone()
-                    .expect("user state root")
-                    .join("groups")
                     .join(rest);
             }
             if text == "/" {
@@ -415,10 +372,6 @@ impl Paths {
         self.under(ARCHIVE_CONFIGS_DIR)
     }
 
-    pub fn archive_stores(&self) -> PathBuf {
-        self.under(ARCHIVE_STORES_DIR)
-    }
-
     pub fn runtime_dir(&self) -> PathBuf {
         self.under(RUNTIME_DIR)
     }
@@ -431,8 +384,7 @@ impl Paths {
         self.under(RUNTIME_PSTRATUM_VERSION)
     }
 
-    /// Distribution copy installed beside the CLI, outside /portalis so it can
-    /// heal a deleted runtime directory.
+    /// Distribution copy of pstratum installed beside the CLI.
     pub fn pstratum_source(&self) -> PathBuf {
         if self.is_user() {
             if let Some(value) = std::env::var_os("PORTALIS_PSTRATUM").filter(|v| !v.is_empty()) {
@@ -464,12 +416,6 @@ impl Paths {
     /// that they own the layout.
     pub fn cross_process_lock_file(&self) -> PathBuf {
         self.etc().join("write.lock")
-    }
-
-    /// Persistent queue of store switches that were deferred because a
-    /// process still holds the previous active store open.
-    pub fn pending_switches(&self) -> PathBuf {
-        self.state_dir().join("pending-switches.json")
     }
 
     pub fn backup_root(&self) -> PathBuf {
@@ -529,7 +475,6 @@ impl Paths {
             self.archive_root(),
             self.archive_software(),
             self.archive_configs(),
-            self.archive_stores(),
             self.runtime_dir(),
             self.host_deps_dir(),
             self.journals_dir(),
@@ -553,7 +498,6 @@ impl Paths {
             (self.archive_root(), 0o751),
             (self.archive_software(), 0o750),
             (self.archive_configs(), 0o700),
-            (self.archive_stores(), 0o750),
             (self.runtime_dir(), 0o711),
             (self.host_deps_dir(), 0o700),
             (self.journals_dir(), 0o750),
@@ -617,16 +561,16 @@ impl Paths {
     }
 
     pub fn ensure_layout(&self) -> Result<()> {
-        if !self.is_user()
-            && std::env::var_os("PORTALIS_ROOT").is_some()
-            && !is_root()
-        {
+        if !self.is_user() && std::env::var_os("PORTALIS_ROOT").is_some() && !is_root() {
             bail!("PORTALIS_ROOT is only available to root for write commands");
         }
         self.validate()?;
         for dir in [self.etc(), self.store(), self.store_etc()] {
             ensure_directory(&dir)?;
         }
+        // Builds stage setuid binaries inside the store; keep it owner-only
+        // so ordinary users cannot execute them.
+        close_directory(&self.store(), 0o700)?;
         self.ensure_data_layout()?;
         close_directory(&self.etc(), 0o750)?;
         Ok(())
@@ -646,18 +590,3 @@ fn root_from(value: Option<std::ffi::OsString>) -> PathBuf {
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| PathBuf::from("/"))
 }
-
-/// Identity of a live path without following its final component: the parent
-/// directory's device/inode plus the file name. A bind mount can expose the same
-/// directory under more than one absolute path, while `canonicalize` may still
-/// return different spellings for the two views.
-pub(crate) fn location_id(path: &Path) -> Option<(u64, u64, std::ffi::OsString)> {
-    use std::os::unix::fs::MetadataExt;
-    let parent = path.parent()?;
-    let name = path.file_name()?.to_os_string();
-    let meta = std::fs::metadata(parent).ok()?;
-    Some((meta.dev(), meta.ino(), name))
-}
-
-#[cfg(test)]
-mod tests;

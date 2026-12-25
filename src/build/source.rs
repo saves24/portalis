@@ -1,5 +1,4 @@
-//! Unpacking the source archive and describing the paths the build must not
-//! leak.
+//! Unpacks the source archive.
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::Write;

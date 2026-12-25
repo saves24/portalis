@@ -1,12 +1,12 @@
 //! The install command: resolving the target, building it and applying it.
 
 use crate::build;
-use crate::cli::InstallNames;
 use crate::db;
 use crate::json;
 use crate::paths::Paths;
 use crate::resolve::resolve_target;
 use crate::util;
+use crate::util::WriteLock;
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 
@@ -30,7 +30,7 @@ struct ResolvedInstall {
     archive_copy: Option<crate::distro::PackageCopy>,
 }
 
-fn resolve_install(paths: &Paths, target: &str, names: &InstallNames) -> Result<ResolvedInstall> {
+fn resolve_install(paths: &Paths, target: &str) -> Result<ResolvedInstall> {
     let archive_input = std::path::Path::new(target);
     let (archive_sha256, archive_copy) = if archive_input.is_file() {
         if crate::elf::is_elf(archive_input) {
@@ -52,7 +52,7 @@ fn resolve_install(paths: &Paths, target: &str, names: &InstallNames) -> Result<
         .map(|copy| copy.archive.as_path())
         .unwrap_or(archive_input);
     let (name, derived, automatic) = if archive_copy.is_some() {
-        crate::resolve::resolve_target_from(paths, target, content, names)?
+        crate::resolve::resolve_target_from(paths, target, content)?
     } else {
         resolve_target(paths, target)?
     };
@@ -98,10 +98,11 @@ fn dependency_stores(
     paths: &Paths,
     recipe: &crate::recipe::Recipe,
     db: &db::Db,
+    _lock: &crate::util::WriteLock,
 ) -> Result<Vec<std::path::PathBuf>> {
     let mut dep_stores = Vec::new();
     for dep in &recipe.package.depends {
-        let row = store::ensure_build_dependency(paths, db, dep)?;
+        let row = store::ensure_build_dependency(paths, db, dep, _lock)?;
         dep_stores.push(std::path::PathBuf::from(row.store_path));
     }
     Ok(dep_stores)
@@ -195,24 +196,34 @@ fn run_batch(
 }
 
 /// Routes an install between a source build and a prebuilt store archive.
-pub(crate) fn install_dispatch(targets: Vec<String>, paths: &Paths, db: &mut db::Db) -> Result<()> {
+pub(crate) fn install_dispatch(
+    targets: Vec<String>,
+    paths: &Paths,
+    db: &mut db::Db,
+    _lock: &WriteLock,
+) -> Result<()> {
     let preflight = preflight_failures(&targets);
     run_batch(targets, preflight, |target| {
         if is_store_archive(std::path::Path::new(target)) {
-            install_store_archive(paths, target)
+            install_store_archive(paths, target, _lock)
         } else {
-            install_source_store(paths, db, target.to_string())
+            install_source_store(paths, db, target.to_string(), _lock)
         }
     })
 }
 
-pub(crate) fn upgrade_dispatch(targets: Vec<String>, paths: &Paths, db: &mut db::Db) -> Result<()> {
+pub(crate) fn upgrade_dispatch(
+    targets: Vec<String>,
+    paths: &Paths,
+    db: &mut db::Db,
+    _lock: &WriteLock,
+) -> Result<()> {
     let preflight = preflight_failures(&targets);
     run_batch(targets, preflight, |target| {
         if is_store_archive(std::path::Path::new(target)) {
-            upgrade_store_archive(paths, target)
+            upgrade_store_archive(paths, target, _lock)
         } else {
-            upgrade_source_store(paths, db, target.to_string())
+            upgrade_source_store(paths, db, target.to_string(), _lock)
         }
     })
 }

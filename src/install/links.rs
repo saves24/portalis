@@ -1,18 +1,10 @@
 //! Moving live entries and relinking them after a failed remove.
 
-use crate::links::{live_path, safe_symlink};
 use anyhow::{Context, Result};
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-
-pub(super) fn warn_missing_backup(path: &str, backup: &Path) {
-    crate::util::warn(format_args!(
-        "{path} was taken over but its backup {} is missing; the path stays empty",
-        backup.display()
-    ));
-}
 
 /// Moves a file; when `rename` fails, copies or links it to the destination and
 /// removes the source.
@@ -97,39 +89,3 @@ pub(super) fn move_file(from: &Path, to: &Path) -> Result<()> {
 }
 
 static MOVE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Recreates the links an interrupted remove already deleted. Paths that now hold
-/// a restored original or a user file are left untouched.
-pub(super) fn relink_after_failed_remove(
-    target_root: &Path,
-    files: &[(String, String, String, u32)],
-    store_only: bool,
-) -> (usize, usize) {
-    if store_only {
-        return (0, 0);
-    }
-    let mut relinked = 0usize;
-    let mut skipped = 0usize;
-    for (path, _sha, link_target, _mode) in files {
-        let live = live_path(target_root, path);
-        if fs::symlink_metadata(&live).is_ok() {
-            skipped += 1;
-            continue;
-        }
-        if let Err(error) = crate::links::ensure_live_dir(target_root, path) {
-            crate::util::warn(format_args!("cannot recreate {}: {error}", path));
-            skipped += 1;
-            continue;
-        }
-        match crate::policy::validate_link_target(target_root, path, link_target, None, None)
-            .and_then(|()| safe_symlink(target_root, path, link_target))
-        {
-            Ok(()) => relinked += 1,
-            Err(error) => {
-                crate::util::warn(format_args!("cannot relink {path}: {error:#}"));
-                skipped += 1;
-            }
-        }
-    }
-    (relinked, skipped)
-}

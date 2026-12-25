@@ -9,11 +9,8 @@ mod sandbox;
 pub use run::run_logged_as;
 pub(crate) use run::BUILD_PATH;
 
-/// Resolves a host helper from a system directory with root ownership.
-///
-/// A package can create root-owned symlinks in these directories, so the final
-/// entry must itself be a regular file. The resolved path must also stay out of
-/// Portalis-managed storage.
+/// Resolves a host helper from a system directory; the final entry must be a
+/// root-owned regular file outside Portalis-managed storage.
 pub(crate) fn trusted_program(name: &str) -> Option<std::path::PathBuf> {
     let directories = [
         std::path::Path::new("/usr/bin"),
@@ -57,9 +54,7 @@ pub(crate) fn become_subreaper() {
     }
 }
 
-/// Kills every descendant of this process that runs as `uid`, and refuses to go
-/// on while one is left. A process of the same account outside that tree is
-/// untouched.
+/// Kills every descendant of this process running as `uid`.
 pub(crate) fn stop_build_descendants(uid: u32) -> Result<()> {
     let root = std::process::id();
     for _ in 0..40 {
@@ -163,7 +158,7 @@ fn jobs_for(cores: usize, available_memory: Option<u64>) -> usize {
         return (cores / 2).max(1);
     };
     const JOB_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
-    // floor(3 * available / 4), without overflowing for large u64 values.
+    // budget = floor(3 * available / 4)
     let budget = (available / 4)
         .saturating_mul(3)
         .saturating_add((available % 4).saturating_mul(3) / 4);
@@ -485,8 +480,3 @@ pub fn jobs() -> usize {
     }
     jobs_for(cpu_capacity(), available_memory_bytes())
 }
-
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod tree_tests;

@@ -9,13 +9,6 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-/// True when this store's files stay in the store and get no live links.
-pub(crate) fn store_only(store: &Path) -> bool {
-    fs::symlink_metadata(store.join(STORE_ONLY_MARKER))
-        .map(|meta| meta.file_type().is_file())
-        .unwrap_or(false)
-}
-
 /// Marks a finished store as store-only.
 pub(crate) fn mark_store_only(store: &Path) -> Result<()> {
     let marker = store.join(STORE_ONLY_MARKER);

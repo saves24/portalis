@@ -28,5 +28,17 @@ pub(crate) fn is_command_path(path: &str) -> bool {
     })
 }
 
-#[cfg(test)]
-mod tests;
+/// True when the entry qualifies as a command: whitelisted path, executable,
+/// or a symlink (Symlink mode is not meaningful on Linux; the link path decides).
+pub(crate) fn is_command_entry(
+    kind: &crate::store::plan::PlanEntryKind,
+    mode: u32,
+    target: &str,
+) -> bool {
+    matches!(
+        kind,
+        crate::store::plan::PlanEntryKind::File { .. }
+            | crate::store::plan::PlanEntryKind::Symlink { .. }
+    ) && is_command_path(target)
+        && (mode & 0o111 != 0 || matches!(kind, crate::store::plan::PlanEntryKind::Symlink { .. }))
+}

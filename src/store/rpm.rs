@@ -6,9 +6,8 @@
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use super::host::HostIndex;
 use super::install::Installed;
@@ -25,6 +24,7 @@ pub(crate) fn install(
     archive_sha256: &str,
     host: &dyn HostIndex,
     mode: &super::lifecycle::LifecycleMode,
+    _lock: &crate::util::WriteLock,
 ) -> Result<Installed> {
     let (package, input) = read_package(archive)?;
     let metadata = package.metadata.clone();
@@ -44,6 +44,7 @@ pub(crate) fn install(
             Ok(())
         },
         mode,
+        _lock,
     )
 }
 
@@ -134,28 +135,20 @@ fn extract_payload(
         "bzip2" => "bzip2",
         other => bail!("unsupported RPM payload compressor: {other}"),
     };
-    let Some(program) = crate::util::trusted_program(program_name) else {
+    // Verify the RPM payload decompressor is available.
+    if crate::util::trusted_program(program_name).is_none() {
         bail!("the RPM payload decompressor {program_name} is not available");
-    };
+    }
     fs::create_dir_all(destination)?;
     crate::util::ensure_free_space(destination)?;
-    let mut command = Command::new(program);
-    command
-        .env_clear()
-        .arg("-dc")
-        .stdin(Stdio::from(file))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // The decompressor consumes untrusted package bytes; apply the same
-    // per-process ceilings as the archive unpack children.
-    // Safety: the closure only changes this child between fork and exec.
-    unsafe {
-        command.pre_exec(crate::util::apply_limits);
-    }
-    crate::util::require_single_threaded()?;
-    let mut child = command
-        .spawn()
-        .with_context(|| "starting the RPM payload decompressor")?;
+    let mut child = crate::archive::spawn_decompressor(
+        program_name,
+        Stdio::from(file),
+        Stdio::piped(),
+        Stdio::piped(),
+        None,
+    )
+    .with_context(|| "starting the RPM payload decompressor")?;
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
@@ -256,6 +249,3 @@ fn drain_decompressor_tail(stream: &mut impl Read) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

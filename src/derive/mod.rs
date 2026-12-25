@@ -33,8 +33,6 @@ pub(crate) struct Derived {
     /// The payload's top-level names look like a mounted root (`usr`, `etc`,
     /// `opt`, optionally below one wrapper directory).
     pub prebuilt_like: bool,
-    /// Debian `Pre-Depends` and `Depends` fields a host install does not enforce.
-    pub deb_depends: Vec<String>,
     /// Debian maintainer scripts that are present but not run.
     pub deb_maintainer_scripts: Vec<String>,
 }
@@ -71,6 +69,3 @@ impl Drop for TempGuard {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

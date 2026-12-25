@@ -6,15 +6,21 @@ use super::{layout, runtime_status};
 use crate::paths::Paths;
 
 pub(crate) fn list(paths: &Paths) -> Result<()> {
-    let entries: Vec<_> = layout::list_active_entries(paths)?
-        .into_iter()
-        .filter(|entry| !entry.archived)
-        .collect();
+    let entries = layout::list_active_entries(paths)?;
     if entries.is_empty() {
         say!("no stores");
         return Ok(());
     }
-    say!("{:<24} {:<16} {:<12} ENTRY", "SOFTWARE", "VERSION", "HOST");
+    say!("{:<24} {:<16} {:<12} ENTRY", "SOFTWARE", "VERSION", "STATE");
+    let active_ids = match crate::profile::active_store_ids(paths) {
+        Ok(ids) => ids,
+        Err(error) => {
+            crate::util::warn(format_args!(
+                "could not read active profile members: {error:#}"
+            ));
+            std::collections::BTreeSet::new()
+        }
+    };
     let run_records = match runtime_status::run_records(paths) {
         Ok(records) => Some(records),
         Err(error) => {
@@ -24,12 +30,16 @@ pub(crate) fn list(paths: &Paths) -> Result<()> {
     };
     for entry in entries {
         let name = &entry.manifest.plan.metadata.name;
-        let host = super::host_status::status(paths, &entry).label();
+        let state = if active_ids.contains(&entry.id) {
+            "active"
+        } else {
+            "inactive"
+        };
         say!(
             "{:<24} {:<16} {:<12} {}",
             layout::printable(name),
             layout::printable(&entry.manifest.plan.metadata.version),
-            host,
+            state,
             layout::printable(&{
                 let commands = layout::launcher_commands(&entry.manifest);
                 match commands.len() {

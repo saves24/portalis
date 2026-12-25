@@ -1,5 +1,6 @@
 //! Reading tar headers: blocks, checksums, numbers and the pax records that
 //! carry long names.
+use crate::pax::next_pax_record;
 use anyhow::{bail, Result};
 use std::io::Read;
 
@@ -152,32 +153,37 @@ pub(super) fn pax_records(body: &[u8]) -> Result<Vec<(String, String)>> {
     let mut offset = 0usize;
     while offset < bytes.len() {
         // a record is `<length> <key>=<value>\n`; the length counts the record
-        let Some(space) = bytes[offset..].iter().position(|byte| *byte == b' ') else {
-            bail!("pax record has no length field");
-        };
-        let space = offset + space;
-        let length: usize = std::str::from_utf8(&bytes[offset..space])
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .ok_or_else(|| anyhow::anyhow!("pax record has a non-numeric length"))?;
-        let end = offset
-            .checked_add(length)
-            .ok_or_else(|| anyhow::anyhow!("pax record length is out of range"))?;
-        if length == 0 || space >= end || end > bytes.len() {
-            bail!("pax record length is out of range");
-        }
-        let record = &bytes[space + 1..end];
-        let record = record.strip_suffix(&b"\n"[..]).unwrap_or(record);
-        let Some(equals) = record.iter().position(|byte| *byte == b'=') else {
-            bail!("pax record holds no value");
-        };
-        let (name, value) = record.split_at(equals);
-        let value = &value[1..];
-        if name.is_empty() {
+        let record = next_pax_record(bytes, &mut offset).ok_or_else(|| {
+            let Some(space) = bytes[offset..].iter().position(|byte| *byte == b' ') else {
+                return anyhow::anyhow!("pax record has no length field");
+            };
+            let length: Result<usize, _> = std::str::from_utf8(&bytes[offset..offset + space])
+                .map_err(|_| anyhow::anyhow!("pax record has a non-numeric length"))
+                .and_then(|text| {
+                    text.parse()
+                        .map_err(|_| anyhow::anyhow!("pax record has a non-numeric length"))
+                });
+            match length {
+                Ok(length)
+                    if length != 0
+                        && length.checked_add(offset).is_some()
+                        && offset + length <= bytes.len()
+                        && offset + space < offset + length =>
+                {
+                    anyhow::anyhow!("pax record length is out of range")
+                }
+                _ => anyhow::anyhow!("pax record length is out of range"),
+            }
+        })?;
+        if !record.has_separator || record.key.is_empty() {
+            if record.key.is_empty() && !record.has_separator {
+                bail!("pax record holds no value");
+            }
             bail!("pax record holds an empty key");
         }
+        let name = record.key;
+        let value = record.value;
         if crate::file_capability::is_security_capability_key(name) {
-            offset += length;
             continue;
         }
         let name = String::from_utf8(name.to_vec())
@@ -185,7 +191,6 @@ pub(super) fn pax_records(body: &[u8]) -> Result<Vec<(String, String)>> {
         let value = String::from_utf8(value.to_vec())
             .map_err(|_| anyhow::anyhow!("pax record value is not valid UTF-8"))?;
         records.push((name, value));
-        offset += length;
     }
     Ok(records)
 }

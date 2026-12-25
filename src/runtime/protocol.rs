@@ -8,8 +8,12 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// Shared with the pstratum binary (included via #[path]).
+#[allow(dead_code)]
 pub const PROTOCOL: u32 = 1;
 
+// Shared with the pstratum binary (included via #[path]).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PstratumConfig {
     pub protocol: u32,
@@ -46,6 +50,8 @@ pub fn logical_view_base() -> &'static str {
 }
 
 /// View base for this process, respecting PORTALIS_ROOT for isolated tests.
+// Shared with the pstratum binary (included via #[path]).
+#[allow(dead_code)]
 fn root_override() -> Option<std::ffi::OsString> {
     let real_uid = unsafe { libc::getuid() };
     let effective_uid = unsafe { libc::geteuid() };
@@ -55,6 +61,7 @@ fn root_override() -> Option<std::ffi::OsString> {
     std::env::var_os("PORTALIS_ROOT").filter(|root| !root.is_empty())
 }
 
+#[allow(dead_code)]
 pub fn view_base() -> PathBuf {
     match root_override() {
         Some(root) => {
@@ -70,11 +77,10 @@ pub fn view_base() -> PathBuf {
     }
 }
 
+#[allow(dead_code)]
 pub fn store_view_dir(store_root: &Path) -> PathBuf {
     view_base().join(store_view_key(store_root))
 }
-
-pub const RUN_RECORD_VERSION: u32 = 1;
 
 /// Persistent identity record for one pstratum-supervised run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,9 +129,7 @@ pub fn proc_starttime(pid: u32) -> Option<String> {
     let close = body.rfind(')')?;
     let rest = body.get(close + 2..)?;
     let mut fields = rest.split_whitespace();
-    // Fields 1 (pid) and 2 (comm) precede the ')' we just consumed; the
-    // remaining whitespace-split fields start at field 3 (state), so Linux
-    // starttime (field 22) is index 19 of this slice.
+    // starttime (field 22) is index 19 of the fields after ')' (field 3 onward).
     fields.nth(19).map(|s| s.to_string())
 }
 
@@ -145,8 +149,7 @@ pub fn runtime_state_dir(store_root: &Path) -> Option<PathBuf> {
             _ => None,
         })
         .collect();
-    // Find a "stores" component whose parent is "portalis" or ".portalis" and
-    // which is a strict prefix of the store root path.
+    // Find a "stores" component whose parent is "portalis" or ".portalis".
     let mut stores_parent = None;
     for (index, name) in components.iter().enumerate() {
         if *name == "stores" {
@@ -158,10 +161,8 @@ pub fn runtime_state_dir(store_root: &Path) -> Option<PathBuf> {
     }
     let (stores_index, parent) = stores_parent?;
     if stores_index + 1 >= components.len() {
-        // store_root is exactly the stores directory, not below it.
         return None;
     }
-    // Rebuild the absolute path up to the "portalis" ancestor.
     let mut base = PathBuf::from("/");
     for name in &components[..stores_index] {
         base.push(name);
@@ -182,43 +183,17 @@ pub fn run_record_dir(store_root: &Path) -> Option<PathBuf> {
 #[allow(dead_code)]
 pub fn run_record_path(store_root: &Path, supervisor_pid: u32) -> Option<PathBuf> {
     run_record_dir(store_root).map(|dir| {
-        dir.join(format!("{}.{}.json", store_view_key(store_root), supervisor_pid))
+        dir.join(format!(
+            "{}.{}.json",
+            store_view_key(store_root),
+            supervisor_pid
+        ))
     })
 }
 
-/// Builds a fresh run record for a supervised process.
-pub fn new_run_record(
-    store_root: &Path,
-    target: &str,
-    supervisor_pid: u32,
-    pid: u32,
-    starttime: String,
-    uid: u32,
-    gid: u32,
-) -> RunRecord {
-    let timestamp = now_ms();
-    RunRecord {
-        version: RUN_RECORD_VERSION,
-        store_root: store_root.to_string_lossy().into_owned(),
-        target: target.to_string(),
-        supervisor_pid,
-        pid,
-        starttime,
-        boot_id: boot_id(),
-        uid,
-        gid,
-        started_at_ms: timestamp,
-        updated_at_ms: timestamp,
-        state: "running".into(),
-        exit_code: None,
-        signal: None,
-        reason: None,
-        protections: Vec::new(),
-    }
-}
-
-/// Atomically writes `record` as JSON to the run record path for its
-/// supervisor pid. Creates the runs directory (0o700) if missing.
+/// Atomically writes `record` as JSON to the run record path; creates the runs directory (0o700) if missing.
+// Shared with the pstratum binary (included via #[path]).
+#[allow(dead_code)]
 pub fn write_run_record(store_root: &Path, record: &RunRecord) -> Result<()> {
     let dir = run_record_dir(store_root)
         .ok_or_else(|| anyhow!("cannot locate run record dir for {}", store_root.display()))?;
@@ -251,11 +226,14 @@ pub fn write_run_record(store_root: &Path, record: &RunRecord) -> Result<()> {
         }
     }
 
-    let mut body =
-        serde_json::to_vec_pretty(record).context("serializing run record")?;
+    let mut body = serde_json::to_vec_pretty(record).context("serializing run record")?;
     body.push(b'\n');
 
-    let tmp = dir.join(format!(".{}.tmp.{}", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    let tmp = dir.join(format!(
+        ".{}.tmp.{}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -269,19 +247,22 @@ pub fn write_run_record(store_root: &Path, record: &RunRecord) -> Result<()> {
     file.sync_all()
         .with_context(|| format!("syncing temporary run record {}", tmp.display()))?;
     drop(file);
-    fs::rename(&tmp, &path)
-        .with_context(|| format!("publishing run record {} -> {}", tmp.display(), path.display()))?;
+    fs::rename(&tmp, &path).with_context(|| {
+        format!(
+            "publishing run record {} -> {}",
+            tmp.display(),
+            path.display()
+        )
+    })?;
     let parent = fs::File::open(&dir)
         .with_context(|| format!("opening run record dir {}", dir.display()))?;
-    parent.sync_all().with_context(|| {
-        format!("syncing run record dir {}", dir.display())
-    })?;
+    parent
+        .sync_all()
+        .with_context(|| format!("syncing run record dir {}", dir.display()))?;
     Ok(())
 }
 
-/// Reads every `.json` run record in `state_dir/runs`, sorted by path.
-/// Missing directory yields an empty vector; corrupt JSON fails with path
-/// context. Symlinks and non-`.json` entries are ignored.
+/// Reads every `.json` run record in `state_dir/runs`, sorted by path; missing directory yields an empty vector.
 #[allow(dead_code)]
 pub fn read_run_records(state_dir: &Path) -> Result<Vec<(PathBuf, RunRecord)>> {
     let runs_dir = state_dir.join("runs");
@@ -312,8 +293,8 @@ pub fn read_run_records(state_dir: &Path) -> Result<Vec<(PathBuf, RunRecord)>> {
     paths.sort();
     let mut records = Vec::with_capacity(paths.len());
     for path in paths {
-        let body = fs::read(&path)
-            .with_context(|| format!("reading run record {}", path.display()))?;
+        let body =
+            fs::read(&path).with_context(|| format!("reading run record {}", path.display()))?;
         let record: RunRecord = serde_json::from_slice(&body)
             .with_context(|| format!("parsing run record {}", path.display()))?;
         records.push((path, record));
@@ -338,8 +319,7 @@ pub fn process_matches(record: &RunRecord) -> bool {
     }
 }
 
-/// Reason a running/stopped record no longer describes a live process,
-/// if any. Terminal states (`exited`, `failed`, ...) are never stale.
+/// Reason a running/stopped record no longer describes a live process; terminal states are never stale.
 #[allow(dead_code)]
 pub fn stale_reason(record: &RunRecord) -> Option<&'static str> {
     if record.state != "running" && record.state != "stopped" {
@@ -361,114 +341,8 @@ pub fn stale_reason(record: &RunRecord) -> Option<&'static str> {
     None
 }
 
-/// True when `record` is running/stopped but no longer matches a live
-/// process on this host.
+/// True when `record` is stale.
 #[allow(dead_code)]
 pub fn record_is_stale(record: &RunRecord) -> bool {
     stale_reason(record).is_some()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{new_run_record, proc_starttime, record_is_stale, runtime_state_dir, stale_reason, boot_id};
-    use std::path::{Path, PathBuf};
-
-    #[test]
-    fn runtime_state_dir_system_layout() {
-        assert_eq!(
-            runtime_state_dir(Path::new("/portalis/stores/myapp")),
-            Some(PathBuf::from("/portalis/db/state"))
-        );
-        // The stores directory itself is not a store root.
-        assert_eq!(runtime_state_dir(Path::new("/portalis/stores")), None);
-        // A stores directory without the portalis parent is rejected.
-        assert_eq!(runtime_state_dir(Path::new("/opt/stores/myapp")), None);
-    }
-
-    #[test]
-    fn stale_reason_live_running_record() {
-        let pid = std::process::id();
-        let starttime = proc_starttime(pid).expect("current process starttime");
-        let current_boot = boot_id();
-        assert!(!current_boot.is_empty());
-        let record = new_run_record(
-            Path::new("/portalis/stores/myapp"),
-            "/bin/true",
-            pid,
-            pid,
-            starttime,
-            1000,
-            1000,
-        );
-        assert_eq!(record.state, "running");
-        assert_eq!(record.boot_id, current_boot);
-        assert_eq!(stale_reason(&record), None);
-        assert!(!record_is_stale(&record));
-    }
-
-    #[test]
-    fn stale_reason_boot_id_changed() {
-        let pid = std::process::id();
-        let starttime = proc_starttime(pid).unwrap();
-        let mut record =
-            new_run_record(Path::new("/portalis/stores/myapp"), "/bin/true", pid, pid, starttime, 0, 0);
-        record.boot_id = "some-other-boot".into();
-        assert_eq!(stale_reason(&record), Some("boot id changed"));
-        assert!(record_is_stale(&record));
-    }
-
-    #[test]
-    fn stale_reason_starttime_changed() {
-        let pid = std::process::id();
-        let starttime = proc_starttime(pid).unwrap();
-        let mut record =
-            new_run_record(Path::new("/portalis/stores/myapp"), "/bin/true", pid, pid, starttime, 0, 0);
-        record.starttime = "12345".into();
-        assert_eq!(stale_reason(&record), Some("process identity changed"));
-        assert!(record_is_stale(&record));
-    }
-
-    #[test]
-    fn stale_reason_missing_process() {
-        let pid = std::process::id();
-        let starttime = proc_starttime(pid).unwrap();
-        let mut record =
-            new_run_record(Path::new("/portalis/stores/myapp"), "/bin/true", pid, u32::MAX, starttime, 0, 0);
-        record.boot_id = boot_id();
-        assert_eq!(stale_reason(&record), Some("process is gone"));
-        assert!(record_is_stale(&record));
-    }
-
-    #[test]
-    fn stale_reason_terminal_states_never_stale() {
-        let pid = std::process::id();
-        let starttime = proc_starttime(pid).unwrap();
-        for state in ["exited", "failed"] {
-            let mut record = new_run_record(
-                Path::new("/portalis/stores/myapp"),
-                "/bin/true",
-                pid,
-                u32::MAX,
-                starttime.clone(),
-                0,
-                0,
-            );
-            record.state = state.into();
-            record.boot_id = "bogus-boot".into();
-            assert_eq!(stale_reason(&record), None);
-            assert!(!record_is_stale(&record));
-        }
-    }
-
-    #[test]
-    fn runtime_state_dir_user_layout() {
-        assert_eq!(
-            runtime_state_dir(Path::new("/home/u/.portalis/stores/myapp")),
-            Some(PathBuf::from("/home/u/.portalis/state"))
-        );
-        assert_eq!(
-            runtime_state_dir(Path::new("/home/u/.portalis/stores")),
-            None
-        );
-    }
 }

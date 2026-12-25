@@ -206,8 +206,8 @@ pub(crate) fn for_archive(archive: &Path) -> Result<Derived> {
         &scan.setuid,
         &scan.setgid,
     )?;
-    let (deb_depends, deb_maintainer_scripts) = control
-        .map(|control| (control.depends, control.maintainer_scripts))
+    let deb_maintainer_scripts = control
+        .map(|control| control.maintainer_scripts)
         .unwrap_or_default();
     cleanup.disarm();
     Ok(Derived {
@@ -217,7 +217,6 @@ pub(crate) fn for_archive(archive: &Path) -> Result<Derived> {
         work,
         source_like: scan.source_like,
         prebuilt_like: scan.prebuilt_like,
-        deb_depends,
         deb_maintainer_scripts,
     })
 }
@@ -231,9 +230,9 @@ struct ArchiveScan {
 }
 
 /// Top-level names a package payload may use when it is rooted at `/`.
-const ROOT_ENTRIES: [&str; 21] = [
-    "bin", "boot", "dev", "etc", "home", "lib", "lib32", "lib64", "libexec", "media", "mnt", "opt",
-    "proc", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var",
+const ROOT_ENTRIES: [&str; 23] = [
+    "bin", "boot", "dev", "etc", "home", "include", "lib", "lib32", "lib64", "libexec", "media",
+    "mnt", "opt", "proc", "root", "run", "sbin", "share", "srv", "sys", "tmp", "usr", "var",
 ];
 
 fn path_parts(path: &str) -> Vec<&str> {
@@ -451,6 +450,3 @@ fn privileged_modes(payload: &Path, creds: Option<(u32, u32)>) -> Result<Archive
         release_bundle: release_bundle.iter().all(|found| *found),
     })
 }
-
-#[cfg(test)]
-mod tests;

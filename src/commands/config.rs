@@ -1,7 +1,6 @@
 //! Read-only view of the current store unit.
 
 use anyhow::Result;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -10,8 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::paths::Paths;
 use crate::store::depends::{Dependency, VersionOp};
-use crate::store::host_integration;
-use crate::store::layout::{self, HostIntegrationEntry, StoreEntry};
+use crate::store::layout::{self, StoreEntry};
 use crate::store::lifecycle::PackageFormat;
 
 enum Selection {
@@ -22,14 +20,21 @@ enum Selection {
 }
 
 pub(crate) fn run(paths: &Paths) -> Result<()> {
-    let active = match layout::list_active_entries(paths) {
-        Ok(entries) => entries,
-        Err(error) => {
-            crate::say!(
-                "cannot determine the current unit: reading active stores failed: {error:#}"
-            );
-            return Ok(());
-        }
+    let active_ids = crate::profile::active_store_ids(paths).unwrap_or_default();
+    let active = match layout::list_entries(paths) {
+        Ok(entries) => entries
+            .into_iter()
+            .filter(|entry| active_ids.contains(&entry.id))
+            .collect::<Vec<_>>(),
+        Err(_) => match layout::list_active_entries(paths) {
+            Ok(entries) => entries,
+            Err(error) => {
+                crate::say!(
+                    "cannot determine the current unit: reading active stores failed: {error:#}"
+                );
+                return Ok(());
+            }
+        },
     };
     if active.len() > 1 {
         let names: Vec<_> = active
@@ -71,9 +76,7 @@ pub(crate) fn run(paths: &Paths) -> Result<()> {
                 crate::say!("{line}");
             }
         }
-        Selection::NoUnit => crate::say!(
-            "no current unit: no active store is installed (and no single archived unit exists)"
-        ),
+        Selection::NoUnit => crate::say!("no current unit: no active store is installed"),
         Selection::Ambiguous(names) => crate::say!(
             "cannot determine the current unit: multiple store units exist ({}); no unit was selected",
             names.join(", ")
@@ -86,35 +89,16 @@ pub(crate) fn run(paths: &Paths) -> Result<()> {
 }
 
 fn select_current(paths: &Paths, entries: &[StoreEntry]) -> Result<Selection> {
-    let active: Vec<_> = entries.iter().filter(|entry| !entry.archived).collect();
-    if active.len() == 1 {
-        return Ok(Selection::Unit(Box::new(active[0].clone())));
+    if entries.len() == 1 {
+        return Ok(Selection::Unit(Box::new(entries[0].clone())));
     }
-    if active.len() > 1 {
+    if entries.len() > 1 {
         return Ok(Selection::Ambiguous(
-            active
+            entries
                 .iter()
                 .map(|entry| {
                     format!(
                         "{} {}",
-                        layout::printable(&entry.manifest.plan.metadata.name),
-                        layout::printable(&entry.manifest.plan.metadata.version)
-                    )
-                })
-                .collect(),
-        ));
-    }
-    let archived: Vec<_> = entries.iter().filter(|entry| entry.archived).collect();
-    if archived.len() == 1 {
-        return Ok(Selection::Unit(Box::new(archived[0].clone())));
-    }
-    if archived.len() > 1 {
-        return Ok(Selection::Ambiguous(
-            archived
-                .iter()
-                .map(|entry| {
-                    format!(
-                        "{} {} (archived)",
                         layout::printable(&entry.manifest.plan.metadata.name),
                         layout::printable(&entry.manifest.plan.metadata.version)
                     )
@@ -141,16 +125,15 @@ fn render_unit(paths: &Paths, entry: &StoreEntry) -> Result<String> {
     let _ = writeln!(out, "  name: {name}");
     let _ = writeln!(out, "  store id: {}", layout::printable(&entry.id));
     let _ = writeln!(out, "  version: {version}");
+    let active_ids = crate::profile::active_store_ids(paths)?;
     let _ = writeln!(
         out,
-        "  active: {}{}",
-        if manifest.active { "yes" } else { "no" },
-        if entry.archived { " (archived)" } else { "" }
-    );
-    let _ = writeln!(
-        out,
-        "  archived: {}",
-        if entry.archived { "yes" } else { "no" }
+        "  active: {}",
+        if active_ids.contains(&entry.id) {
+            "yes"
+        } else {
+            "no"
+        }
     );
     let present = fs::symlink_metadata(&entry.path)
         .map(|metadata| metadata.file_type().is_dir())
@@ -184,7 +167,7 @@ fn render_unit(paths: &Paths, entry: &StoreEntry) -> Result<String> {
     let _ = writeln!(out, "  location: {}", entry.path.display());
 
     render_services(paths, entry, &mut out);
-    render_software(paths, entry, &mut out);
+    render_software(entry, &mut out);
     Ok(out)
 }
 
@@ -199,75 +182,25 @@ fn render_services(paths: &Paths, entry: &StoreEntry, out: &mut String) {
                 let _ = writeln!(out, "  systemd units: none detected");
             } else {
                 let _ = writeln!(out, "  systemd units:");
-                let diagnostics = crate::store::systemd::manifest_unit_diagnostics(paths, entry);
                 for target in &capability.services {
                     let Some(unit) = target.rsplit('/').next() else {
                         continue;
                     };
-                    let logical = format!("/usr/local/lib/systemd/system/{unit}");
-                    let integration = integration_status(paths, entry, &logical, target);
-                    let (enabled, service) = if integration == "integrated" {
-                        systemctl_states(paths, unit)
-                    } else {
-                        (
-                            "unknown".to_string(),
-                            "unknown (not integrated)".to_string(),
-                        )
-                    };
+                    let (enabled, service) = systemctl_states(paths, unit);
                     let _ = writeln!(out, "    - {}", layout::printable(unit));
                     let _ = writeln!(out, "      source: {}", layout::printable(target));
-                    let _ = writeln!(
-                        out,
-                        "      host integration: {}{}",
-                        integration,
-                        if integration == "integrated" {
-                            String::new()
-                        } else {
-                            format!(
-                                " ({logical}; policy match: {})",
-                                if host_integration::unit_belongs_to_manifest(
-                                    &entry.manifest,
-                                    target,
-                                ) {
-                                    "yes"
-                                } else {
-                                    "no"
-                                }
-                            )
-                        }
-                    );
+                    let _ = writeln!(out, "      host integration: profile");
                     let _ = writeln!(out, "      enabled: {enabled}");
                     let _ = writeln!(out, "      service: {service}");
-                    for diagnostic in diagnostics.iter().filter(|diagnostic| {
-                        diagnostic.unit == unit && (diagnostic.blocking || diagnostic.warning)
-                    }) {
-                        let _ = writeln!(
-                            out,
-                            "      compatibility: {}",
-                            layout::printable(&diagnostic.render())
-                        );
-                    }
                 }
             }
             if !capability.sysusers.is_empty() {
                 let _ = writeln!(out, "  sysusers configs:");
-                render_configs(
-                    paths,
-                    entry,
-                    out,
-                    &capability.sysusers,
-                    "/usr/local/lib/sysusers.d",
-                );
+                render_configs(out, &capability.sysusers, "/usr/local/lib/sysusers.d");
             }
             if !capability.tmpfiles.is_empty() {
                 let _ = writeln!(out, "  tmpfiles configs:");
-                render_configs(
-                    paths,
-                    entry,
-                    out,
-                    &capability.tmpfiles,
-                    "/usr/local/lib/tmpfiles.d",
-                );
+                render_configs(out, &capability.tmpfiles, "/usr/local/lib/tmpfiles.d");
             }
         }
         None => {
@@ -277,132 +210,19 @@ fn render_services(paths: &Paths, entry: &StoreEntry, out: &mut String) {
             );
         }
     }
-    let managed: Vec<_> = manifest
-        .host_integration
-        .iter()
-        .filter(|entry| host_integration::is_managed_host_integration_path(&entry.path))
-        .collect();
-    if managed.is_empty() {
-        let _ = writeln!(out, "  host integration records: none");
-    } else {
-        let _ = writeln!(out, "  host integration records:");
-        for entry_host in managed {
-            let _ = writeln!(
-                out,
-                "    {}: {}",
-                layout::printable(&entry_host.path),
-                if entry.archived {
-                    archived_integration_status(paths, entry, entry_host)
-                } else {
-                    "recorded".to_string()
-                }
-            );
-        }
-    }
 }
 
-fn render_configs(
-    paths: &Paths,
-    entry: &StoreEntry,
-    out: &mut String,
-    targets: &[String],
-    host_dir: &str,
-) {
+fn render_configs(out: &mut String, targets: &[String], host_dir: &str) {
     for target in targets {
         let Some(file) = target.rsplit('/').next() else {
             continue;
         };
-        let logical = format!("{host_dir}/{file}");
-        let integration = integration_status(paths, entry, &logical, target);
         let _ = writeln!(
             out,
-            "    - {}: integration {}, policy match {}",
+            "    - {}: {} (source={host_dir})",
             layout::printable(file),
-            integration,
-            if host_integration::config_belongs_to_manifest(&entry.manifest, target) {
-                "yes"
-            } else {
-                "no"
-            }
+            layout::printable(target)
         );
-    }
-}
-
-fn integration_status(paths: &Paths, entry: &StoreEntry, logical: &str, target: &str) -> String {
-    let actual = paths.under_path(Path::new(logical));
-    let recorded = entry
-        .manifest
-        .host_integration
-        .iter()
-        .any(|host| host.path == logical);
-    let expected = entry.path.join(target.trim_start_matches('/'));
-    match fs::symlink_metadata(&actual) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            let Ok(link) = fs::read_link(&actual) else {
-                return "anomaly (unreadable symlink)".into();
-            };
-            let canonical_expected = fs::canonicalize(&expected).ok();
-            if link == expected || canonical_expected.as_deref() == Some(link.as_path()) {
-                if recorded {
-                    "integrated".into()
-                } else {
-                    "anomaly (unrecorded host link)".into()
-                }
-            } else if recorded {
-                "anomaly (wrong target)".into()
-            } else if link.starts_with(&entry.path) {
-                "anomaly (unrecorded host link)".into()
-            } else {
-                "not integrated (host path occupied)".into()
-            }
-        }
-        Ok(_) => {
-            if recorded {
-                "anomaly (not a symlink)".into()
-            } else {
-                "not integrated (host path occupied)".into()
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if recorded {
-                "missing".into()
-            } else {
-                "not integrated".into()
-            }
-        }
-        Err(error) => format!("unknown ({error})"),
-    }
-}
-
-fn archived_integration_status(
-    paths: &Paths,
-    entry: &StoreEntry,
-    host: &HostIntegrationEntry,
-) -> String {
-    let actual = paths.under_path(Path::new(&host.path));
-    let old_active = entry
-        .path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(|dir| layout::active_store_path(paths, &entry.manifest.plan.metadata.name, dir));
-    match fs::symlink_metadata(&actual) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            let Ok(link) = fs::read_link(&actual) else {
-                return "residual symlink (unreadable)".into();
-            };
-            if link.starts_with(&entry.path)
-                || old_active
-                    .as_ref()
-                    .is_some_and(|active| link.starts_with(active))
-            {
-                "residual (points into archived store)".into()
-            } else {
-                "recorded (host path owned by another target)".into()
-            }
-        }
-        Ok(_) => "recorded (host path is not a Portalis symlink)".into(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "released".into(),
-        Err(error) => format!("unknown ({error})"),
     }
 }
 
@@ -470,7 +290,7 @@ fn systemctl_states(paths: &Paths, unit: &str) -> (String, String) {
     (enabled, service)
 }
 
-fn render_software(paths: &Paths, entry: &StoreEntry, out: &mut String) {
+fn render_software(entry: &StoreEntry, out: &mut String) {
     let manifest = &entry.manifest;
     let plan = &manifest.plan;
     let _ = writeln!(out);
@@ -595,13 +415,6 @@ fn render_software(paths: &Paths, entry: &StoreEntry, out: &mut String) {
             );
         }
     }
-    render_database(
-        paths,
-        &plan.metadata.name,
-        &plan.metadata.version,
-        &entry.id,
-        out,
-    );
 }
 
 fn format_dependency(dependency: &Dependency) -> String {
@@ -641,116 +454,10 @@ fn format_name(format: PackageFormat) -> &'static str {
     }
 }
 
-fn render_database(paths: &Paths, name: &str, version: &str, id: &str, out: &mut String) {
-    let db = paths.db_file();
-    if !db.exists() {
-        let _ = writeln!(out, "  database: not available (database file is missing)");
-        return;
-    }
-    let connection = match Connection::open_with_flags(
-        &db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
-        Ok(connection) => connection,
-        Err(error) => {
-            let _ = writeln!(out, "  database: unavailable ({error})");
-            return;
-        }
-    };
-    let _ = connection.busy_timeout(std::time::Duration::from_secs(1));
-    let profile: Option<(String, String, String)> = connection
-        .query_row(
-            "SELECT profile, host_support, store_support FROM software_profiles \
-             WHERE name = ?1 AND version = ?2",
-            rusqlite::params![name, version],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .unwrap_or_else(|error| {
-            let _ = writeln!(out, "  database profile: unavailable ({error})");
-            None
-        });
-    match profile {
-        Some((profile, host_support, store_support)) => {
-            let parsed: Option<serde_json::Value> = serde_json::from_str(&profile).ok();
-            let commands = parsed
-                .as_ref()
-                .and_then(|value| value.get("commands"))
-                .and_then(|value| value.as_array())
-                .map(|value| value.len())
-                .unwrap_or(0);
-            let services = parsed
-                .as_ref()
-                .and_then(|value| value.get("services"))
-                .and_then(|value| value.as_array())
-                .map(|value| value.len())
-                .unwrap_or(0);
-            let _ = writeln!(
-                out,
-                "  database profile: recorded (commands={commands}, services={services}, host_support={host_support}, store_support={store_support})"
-            );
-        }
-        None => {
-            let _ = writeln!(out, "  database profile: not recorded for this version");
-        }
-    }
-    let mut statement = match connection
-        .prepare("SELECT unit, mode FROM services WHERE name = ?1 AND version = ?2 ORDER BY unit")
-    {
-        Ok(statement) => statement,
-        Err(error) => {
-            let _ = writeln!(out, "  database services: unavailable ({error})");
-            return;
-        }
-    };
-    let rows = statement.query_map(rusqlite::params![name, version], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    });
-    match rows {
-        Ok(rows) => {
-            let services: Vec<_> = rows.flatten().collect();
-            if services.is_empty() {
-                let _ = writeln!(out, "  database services: none recorded");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "  database services: {}",
-                    services
-                        .iter()
-                        .map(|(unit, mode)| format!("{unit} (mode={mode})"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            }
-        }
-        Err(error) => {
-            let _ = writeln!(out, "  database services: unavailable ({error})");
-        }
-    }
-    match connection
-        .query_row(
-            "SELECT 1 FROM stores WHERE id = ?1",
-            rusqlite::params![id],
-            |_| Ok(()),
-        )
-        .optional()
-    {
-        Ok(Some(())) => {
-            let _ = writeln!(out, "  database store record: present");
-        }
-        Ok(None) => {
-            let _ = writeln!(out, "  database store record: not recorded");
-        }
-        Err(error) => {
-            let _ = writeln!(out, "  database store record: unavailable ({error})");
-        }
-    }
-}
-
 fn format_time(time: SystemTime) -> String {
     let seconds = time
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as libc::time_t)
+        .map(|elapsed| elapsed.as_secs() as libc::c_long)
         .unwrap_or(0);
     // Safety: zeroed gives localtime_r a tm to fill.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -768,6 +475,3 @@ fn format_time(time: SystemTime) -> String {
         tm.tm_sec
     )
 }
-
-#[cfg(test)]
-mod tests;

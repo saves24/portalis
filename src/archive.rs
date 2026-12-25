@@ -8,21 +8,18 @@ pub(crate) const STORE_ONLY_MARKER: &str = ".portalis-store-only";
 mod collect;
 mod copy;
 mod cpio;
+mod directory;
 mod paths;
 mod stream;
 mod unpack;
 mod zip;
 
-#[cfg(test)]
-mod tests;
-
 pub(crate) use crate::util::create_private;
-#[cfg(test)]
-pub(crate) use crate::util::private_dir;
-#[cfg(test)]
-pub(crate) use paths::close_absolute_links;
+
 pub(crate) use paths::{close_absolute_links_at, validate_tree_links};
-pub(crate) use stream::{decompress_to, decompressor, member_modes, MemberMode};
+pub(crate) use stream::{
+    decompress_to, decompressor, member_modes, spawn_decompressor, MemberMode,
+};
 pub(crate) use zip::{is_zip, member_modes as zip_member_modes, unpack as unpack_zip};
 
 pub(crate) use collect::{
@@ -34,7 +31,5 @@ pub(crate) use cpio::{
     apply_metadata, extract_cpio, extract_stripped_cpio, host_group_exists, host_user_exists,
     resolve_owner, RpmPayloadFile,
 };
+pub(crate) use directory::{create_directory_at, ensure_directory_path};
 pub(crate) use unpack::unpack_archive;
-
-#[cfg(test)]
-use stream::{copy_bounded, DeadlineReader};

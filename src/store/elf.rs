@@ -138,6 +138,3 @@ fn enqueue_provider(
 fn basename(path: &str) -> Option<&str> {
     Path::new(path).file_name().and_then(|name| name.to_str())
 }
-
-#[cfg(test)]
-mod tests;

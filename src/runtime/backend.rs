@@ -11,21 +11,12 @@ use crate::paths::Paths;
 pub(crate) struct RuntimeSelection {
     pub(crate) path: PathBuf,
     pub(crate) version: Option<String>,
-    pub(crate) root_override: Option<PathBuf>,
 }
 
 impl RuntimeSelection {
     pub(crate) fn version_text(&self) -> String {
         self.version.clone().unwrap_or_else(|| "unknown".into())
     }
-}
-
-/// The immutable description of one launcher invocation.
-pub(crate) struct LaunchSpec<'a> {
-    pub(crate) store: &'a str,
-    pub(crate) pkg: &'a str,
-    pub(crate) root: &'a Path,
-    pub(crate) target: &'a str,
 }
 
 pub(crate) fn select() -> Result<Option<RuntimeSelection>> {
@@ -53,15 +44,16 @@ pub(crate) fn select_for(paths: &Paths) -> Result<Option<RuntimeSelection>> {
                             candidate.display()
                         );
                     }
+                    let version = pstratum_version_for(paths, &candidate);
                     return Ok(Some(RuntimeSelection {
                         path: candidate,
-                        version: None,
-                        root_override: paths.pstratum_root_override(),
+                        version,
                     }));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(error).with_context(|| format!("inspecting {}", candidate.display()))
+                    return Err(error)
+                        .with_context(|| format!("inspecting {}", candidate.display()))
                 }
             }
         }
@@ -77,7 +69,6 @@ pub(crate) fn select_for(paths: &Paths) -> Result<Option<RuntimeSelection>> {
             return Ok(Some(RuntimeSelection {
                 path: pstratum,
                 version: Some(version),
-                root_override: None,
             }));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -89,13 +80,7 @@ pub(crate) fn select_for(paths: &Paths) -> Result<Option<RuntimeSelection>> {
     Ok(None)
 }
 
-/// Whether any runtime can be selected, including a damaged pstratum. A damaged
-/// pstratum is reported independently and must not look like a normal no-runtime
-/// file-install mode.
-pub(crate) fn available() -> bool {
-    available_for(&Paths::new())
-}
-
+/// Whether any runtime file exists, including a damaged pstratum.
 pub(crate) fn available_for(paths: &Paths) -> bool {
     if paths.is_user() {
         return std::fs::symlink_metadata(paths.pstratum()).is_ok()
@@ -104,26 +89,43 @@ pub(crate) fn available_for(paths: &Paths) -> bool {
     std::fs::symlink_metadata(paths.pstratum()).is_ok()
 }
 
-#[cfg(test)]
-pub(crate) fn install_test_runtime(paths: &Paths) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let directory = paths.runtime_dir();
-    std::fs::create_dir_all(&directory)?;
-    let bytes = b"test pstratum runtime\n";
-    let binary = paths.pstratum();
-    std::fs::write(&binary, bytes)?;
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))?;
-    let digest = format!("{:x}", sha2::Sha256::digest(bytes));
-    std::fs::write(paths.pstratum_version(), format!("test\n{digest}\n"))?;
-    Ok(())
-}
-
 pub(crate) fn status() -> Result<Option<RuntimeSelection>> {
     select()
 }
 
 pub(crate) fn status_for(paths: &Paths) -> Result<Option<RuntimeSelection>> {
     select_for(paths)
+}
+
+fn marker_version(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let version = text.lines().next()?.trim();
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+fn pstratum_version_for(paths: &Paths, candidate: &Path) -> Option<String> {
+    if candidate == paths.pstratum() {
+        if let Some(version) = marker_version(&paths.pstratum_version()) {
+            return Some(version);
+        }
+    }
+    if let Some(version) = candidate
+        .parent()
+        .and_then(|parent| marker_version(&parent.join("pstratum.version")))
+    {
+        return Some(version);
+    }
+    let output = std::process::Command::new(candidate)
+        .arg("--version-probe")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next_back()
+        .map(str::to_string)
 }
 
 fn read_pstratum_marker(paths: &Paths) -> Option<(String, String)> {

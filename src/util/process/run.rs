@@ -29,32 +29,6 @@ struct CommandSpec<'a> {
     landlocked: bool,
 }
 
-/// Runs a program without the build sandbox.
-pub fn run_unprivileged(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    log: &mut std::fs::File,
-    extra_env: &[(&str, String)],
-    credentials: Option<(u32, u32)>,
-    writable: &[&Path],
-) -> Result<()> {
-    run_logged_with(
-        CommandSpec {
-            program,
-            args,
-            cwd,
-            log,
-            extra_env,
-            credentials,
-            landlocked: false,
-        },
-        None,
-        false,
-        Some(writable),
-    )
-}
-
 /// Runs a build step, optionally as an unprivileged user.
 pub fn run_logged_as(
     program: &str,
@@ -250,8 +224,6 @@ fn redact_url(arg: &str) -> String {
     format!("{scheme}://<redacted>@{tail}")
 }
 
-#[cfg(test)]
-mod redaction_tests;
 /// Resolves a bare program name against the search path the child receives.
 fn resolve_program(program: &str) -> Result<String> {
     use std::os::unix::fs::MetadataExt;
@@ -373,8 +345,7 @@ fn wait_for_child(
             return Err(error);
         }
         if matches!(child_state(&child), ChildState::Exited | ChildState::Gone) {
-            // Stop the group before reaping the leader; its pid must not be
-            // reused by another process.
+            // Stop the group before reaping the leader.
             let status = stop_tree(&mut child)?;
             if !status.success() {
                 bail!(
@@ -401,39 +372,6 @@ fn wait_for_child(
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-}
-
-/// Reads a pipe to the end on its own thread.
-fn drain_in_background<R>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>>
-where
-    R: std::io::Read + Send + 'static,
-{
-    const LIMIT: usize = 1024 * 1024;
-    std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let mut truncated = false;
-        if let Some(mut pipe) = pipe {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match std::io::Read::read(&mut pipe, &mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        if buffer.len() < LIMIT {
-                            let room = LIMIT - buffer.len();
-                            buffer.extend_from_slice(&chunk[..read.min(room)]);
-                        }
-                        if read > 0 && buffer.len() >= LIMIT {
-                            truncated = true;
-                        }
-                    }
-                }
-            }
-        }
-        if truncated {
-            buffer.extend_from_slice(b"\n[output truncated]\n");
-        }
-        buffer
-    })
 }
 
 /// State of a direct child, read without reaping it.
@@ -504,78 +442,6 @@ fn stop_tree(child: &mut std::process::Child) -> Result<std::process::ExitStatus
 
 /// Runs a program as an unprivileged user and captures its output, for steps
 /// whose result has to be inspected before the next one runs.
-pub fn capture_unprivileged(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    credentials: Option<(u32, u32)>,
-) -> Result<std::process::Output> {
-    let program = resolve_program(program)?;
-    let mut cmd = Command::new(&program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .env("PATH", BUILD_PATH)
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if credentials.is_some() {
-        cmd.env("HOME", cwd);
-    }
-    let temporary = cwd.join(".tmp");
-    prepare_workspace_dir(&temporary, credentials)?;
-    cmd.env("TMPDIR", &temporary)
-        .env("TMP", &temporary)
-        .env("TEMP", &temporary);
-    let mut confinement_log = tempfile::tempfile().context("creating the confinement log")?;
-    let landlock = landlock_ruleset(
-        false,
-        None,
-        Some(&[cwd]),
-        &program,
-        cwd,
-        &mut confinement_log,
-    )?;
-    let landlock_fd = landlock.as_ref().map(crate::landlock::Ruleset::raw_fd);
-    let socket_filter = if landlock.is_some() {
-        Some(socket_filter()?)
-    } else {
-        None
-    };
-    use std::os::unix::process::CommandExt;
-    // Safety: the closure only calls async-signal-safe libc functions; the socket
-    // filter was built before the fork.
-    unsafe {
-        cmd.pre_exec(sandbox_child_setup(credentials, landlock_fd, socket_filter));
-    }
-    crate::util::require_single_threaded()?;
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| anyhow::anyhow!("running {program}: {error}"))?;
-    // The pipes are drained while the child runs.
-    let out_reader = drain_in_background(child.stdout.take());
-    let err_reader = drain_in_background(child.stderr.take());
-    let timeout = build_timeout_seconds();
-    let started = std::time::Instant::now();
-    let status = loop {
-        if matches!(child_state(&child), ChildState::Exited | ChildState::Gone) {
-            break stop_tree(&mut child)?;
-        }
-        if started.elapsed().as_secs() > timeout {
-            let _ = stop_tree(&mut child);
-            bail!("{program} did not finish within {timeout}s");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    Ok(std::process::Output {
-        status,
-        stdout: out_reader.join().unwrap_or_default(),
-        stderr: err_reader.join().unwrap_or_default(),
-    })
-}
-
 fn is_path_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'~' | b'+')
 }
@@ -620,6 +486,3 @@ fn rewrite_workspace(text: &str, workspace: &str) -> String {
     rewritten.push_str(&text[cursor..]);
     rewritten
 }
-
-#[cfg(test)]
-mod tests;

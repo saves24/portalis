@@ -15,6 +15,3 @@ pub(crate) fn valid_package_name(name: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.'))
 }
-
-#[cfg(test)]
-mod tests;

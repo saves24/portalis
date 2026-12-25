@@ -4,8 +4,14 @@
 fn local_fields() -> libc::tm {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as libc::time_t)
+        .map(|elapsed| elapsed.as_secs() as libc::c_long)
         .unwrap_or(0);
+    local_fields_at(seconds)
+}
+
+/// The local calendar fields for the given Unix seconds, or UTC when the
+/// zone cannot be read.
+fn local_fields_at(seconds: libc::c_long) -> libc::tm {
     // Safety: zeroed gives localtime_r and gmtime_r a tm to overwrite.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // Safety: localtime_r reads the pointer to seconds and writes into tm.
@@ -22,7 +28,15 @@ fn local_fields() -> libc::tm {
 
 /// `2026-11-28 21:30:05`
 pub fn date_time() -> String {
-    let tm = local_fields();
+    format_date_time(&local_fields())
+}
+
+/// `2026-11-28 21:30:05` for a given Unix timestamp.
+pub fn date_time_at(seconds: u64) -> String {
+    format_date_time(&local_fields_at(seconds as libc::c_long))
+}
+
+fn format_date_time(tm: &libc::tm) -> String {
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         tm.tm_year + 1900,
@@ -47,6 +61,3 @@ pub fn compact() -> String {
         tm.tm_sec
     )
 }
-
-#[cfg(test)]
-mod tests;

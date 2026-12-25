@@ -7,7 +7,7 @@ use crate::paths::Paths;
 /// Replays interrupted store mutation records under the caller's lock.
 pub fn recover_under_init_lock(paths: &Paths) -> Result<usize> {
     crate::store::remove::recover_pending(paths)?;
-    let cleaned = crate::group::recover(paths)?;
+    let cleaned = crate::profile::recover(paths)?;
     Ok(cleaned)
 }
 
@@ -17,5 +17,8 @@ pub fn recover(paths: &Paths) -> Result<usize> {
         return Ok(0);
     }
     let _lock = crate::util::lock_state(paths)?;
-    recover_under_init_lock(paths)
+    let cleaned = recover_under_init_lock(paths)?;
+    crate::store::install::reconcile_pending_profile(paths, &_lock)?;
+    crate::profile::reconcile(paths, &_lock)?;
+    Ok(cleaned)
 }

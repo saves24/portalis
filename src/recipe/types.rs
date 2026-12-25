@@ -13,9 +13,6 @@ pub struct Recipe {
 pub struct PackageInfo {
     pub name: String,
     pub version: String,
-    // Prose only: excluded from the recipe hash.
-    #[serde(default, skip_serializing)]
-    pub description: String,
     #[serde(default)]
     pub depends: Vec<String>,
 }

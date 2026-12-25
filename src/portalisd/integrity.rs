@@ -4,10 +4,10 @@ use crate::paths::Paths;
 use anyhow::Result;
 
 /// Returns human-readable integrity problems for installed stores and
-/// Application Groups. A broken group never hides store findings.
+/// Profiles. A broken profile never hides store findings.
 pub fn problems(paths: &Paths) -> Result<Vec<String>> {
     let mut problems = crate::store::verify::inspect(paths)?;
-    problems.extend(crate::group::integrity_problems(paths));
+    problems.extend(crate::profile::integrity_problems(paths));
     Ok(problems)
 }
 
@@ -34,7 +34,7 @@ impl IntegrityFindings {
 
 pub fn findings(paths: &Paths) -> Result<IntegrityFindings> {
     let mut report = IntegrityFindings::default();
-    for message in problems(paths)? {
+    for message in crate::store::verify::inspect_cached(paths)? {
         if message.starts_with("unverified:") {
             report.unverified.push(message);
         } else if message.starts_with("manifest-missing:") {

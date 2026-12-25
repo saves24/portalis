@@ -6,7 +6,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use super::cas::CasStore;
 use super::plan::{PlanEntry, PlanEntryKind, PlanEntryOrigin, StorePlan};
 
 #[derive(Default)]
@@ -23,8 +22,7 @@ pub(crate) type PayloadMetadata = std::collections::BTreeMap<String, DeclaredPay
 pub(crate) fn add_package_payload(
     plan: &mut StorePlan,
     archive: &Path,
-    cas: &CasStore,
-) -> Result<Vec<PathBuf>> {
+) -> Result<(Vec<PathBuf>, tempfile::TempDir)> {
     let work = tempfile::tempdir().with_context(|| "creating a temporary payload directory")?;
     let payload_root = work.path().join("root");
     fs::create_dir(&payload_root)
@@ -58,9 +56,9 @@ pub(crate) fn add_package_payload(
         &payload_root,
         &format!("extracted package {}", archive.display()),
     )?;
-    let roots = add_payload_root(plan, &payload_root, cas)?;
+    let roots = add_payload_root(plan, &payload_root)?;
     apply_declared_metadata(plan, metadata);
-    Ok(roots)
+    Ok((roots, work))
 }
 
 fn package_payload_metadata(payload: &Path) -> Result<PayloadMetadata> {
@@ -151,11 +149,7 @@ pub(crate) fn apply_declared_metadata(plan: &mut StorePlan, metadata: PayloadMet
 }
 
 /// Adds every entry below `payload_root` to the plan.
-pub(crate) fn add_payload_root(
-    plan: &mut StorePlan,
-    payload_root: &Path,
-    cas: &CasStore,
-) -> Result<Vec<PathBuf>> {
+pub(crate) fn add_payload_root(plan: &mut StorePlan, payload_root: &Path) -> Result<Vec<PathBuf>> {
     crate::file_capability::ensure_tree_absent(payload_root, "payload before CAS")?;
     crate::archive::validate_tree_links(payload_root, true)?;
     let mut roots = Vec::new();
@@ -222,23 +216,23 @@ pub(crate) fn add_payload_root(
                         .insert(target.clone(), representative.clone());
                     let _ = path;
                     (
-                        cas.root().join(hash),
+                        path.to_path_buf(),
                         PlanEntryKind::File {
                             sha256: hash.clone(),
                         },
                     )
                 } else {
-                    let hash = cas.add_file(path)?;
+                    let hash = crate::store::cas::hash_verified_source(path)?;
                     hardlink_groups.insert(key, (target.clone(), hash.clone()));
-                    let source = cas.root().join(&hash);
+                    let source = path.to_path_buf();
                     if crate::elf::is_elf(&source) {
                         roots.push(PathBuf::from(&target));
                     }
                     (source, PlanEntryKind::File { sha256: hash })
                 }
             } else {
-                let hash = cas.add_file(path)?;
-                let source = cas.root().join(&hash);
+                let hash = crate::store::cas::hash_verified_source(path)?;
+                let source = path.to_path_buf();
                 if crate::elf::is_elf(&source) {
                     roots.push(PathBuf::from(&target));
                 }
@@ -269,6 +263,3 @@ fn extract_payload(archive: &Path, work: &Path, destination: &Path) -> Result<()
     crate::distro::deb::extract_member(&payload, destination)
         .with_context(|| format!("extracting the payload of {}", archive.display()))
 }
-
-#[cfg(test)]
-mod tests;

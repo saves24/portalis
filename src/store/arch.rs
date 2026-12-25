@@ -30,6 +30,7 @@ pub(crate) fn install(
     archive_sha256: &str,
     host: &dyn HostIndex,
     mode: &super::lifecycle::LifecycleMode,
+    _lock: &crate::util::WriteLock,
 ) -> Result<Installed> {
     let package = read_package(archive)?;
     let metadata = package.0.clone();
@@ -57,6 +58,7 @@ pub(crate) fn install(
             Ok(())
         },
         mode,
+        _lock,
     )
 }
 

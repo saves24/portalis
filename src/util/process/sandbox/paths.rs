@@ -46,8 +46,7 @@ fn host_read_paths() -> Vec<std::path::PathBuf> {
         "/proc/meminfo",
         "/proc/version",
     ] {
-        // The device node exists even when the process has no controlling
-        // terminal; O_PATH can still fail there, so omit an unopenable tty.
+        // Omit an unopenable /dev/tty.
         if path == "/dev/tty" && std::fs::OpenOptions::new().read(true).open(path).is_err() {
             continue;
         }

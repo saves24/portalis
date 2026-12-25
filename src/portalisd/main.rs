@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 use portalis::paths::Paths;
 use portalis::portalisd::client::socket_path;
 use portalis::portalisd::init::{initialize_locked, recover_missing_root, verify_required_layout};
-use portalis::portalisd::lock::ReadLock;
+use portalis::portalisd::lock::{InitLock, ReadLock};
 use portalis::portalisd::protocol::{
-    decode_header, decode_request, encode_response, Request, Response, RuntimeStatus, Status,
-    VerifyReport, HEADER_LEN,
+    decode_header, decode_request, encode_response, InspectionStatus, Request, Response,
+    RuntimeStatus, Status, VerifyReport, HEADER_LEN,
 };
-use portalis::portalisd::{pending, recovery, state, switches};
+use portalis::portalisd::{pending, recovery, state};
+
+const MONITOR_INTERVAL: Duration = Duration::from_secs(60);
 
 fn main() {
     if let Err(error) = run() {
@@ -24,9 +26,6 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
-        bail!("portalisd must be run as root");
-    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
         bail!("portalisd is an internal daemon and takes no arguments");
@@ -36,13 +35,21 @@ fn run() -> Result<()> {
 
     let paths = Paths::new();
     paths.validate()?;
-    let outcome = initialize_locked(&paths)?;
-    println!("portalisd: {}", outcome.as_str());
-    if outcome.as_str() == "attention-required" {
-        bail!("Portalis data root needs manual attention; refusing to serve or modify it");
-    }
-    if outcome.as_str() == "already-initialized" {
-        verify_required_layout(&paths)?;
+    if paths.is_user() {
+        let _lock = InitLock::acquire(&paths)?;
+        paths.initialize_user_scope()?;
+    } else {
+        if unsafe { libc::geteuid() } != 0 {
+            bail!("portalisd system scope requires root");
+        }
+        let outcome = initialize_locked(&paths)?;
+        println!("portalisd: {}", outcome.as_str());
+        if outcome.as_str() == "attention-required" {
+            bail!("Portalis data root needs manual attention; refusing to serve or modify it");
+        }
+        if outcome.as_str() == "already-initialized" {
+            verify_required_layout(&paths)?;
+        }
     }
     serve(&paths)
 }
@@ -57,7 +64,7 @@ fn set_dumpable(enabled: bool) -> Result<()> {
     Ok(())
 }
 
-fn acquire_daemon_lock(parent: &std::path::Path) -> Result<std::fs::File> {
+fn acquire_daemon_lock(parent: &std::path::Path, is_user: bool) -> Result<std::fs::File> {
     let path = parent.join("portalisd.lock");
     let file = fs::OpenOptions::new()
         .create(true)
@@ -67,6 +74,22 @@ fn acquire_daemon_lock(parent: &std::path::Path) -> Result<std::fs::File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
+    if is_user {
+        let owner_uid = unsafe { libc::geteuid() };
+        let meta = fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
+        if meta.uid() != owner_uid {
+            bail!(
+                "portalisd lock must be owned by uid {owner_uid}: {}",
+                path.display()
+            );
+        }
+        if meta.mode() & 0o022 != 0 {
+            bail!(
+                "portalisd lock must not be writable by group or other: {}",
+                path.display()
+            );
+        }
+    }
     // Safety: flock only inspects the valid file descriptor; the lock is
     // released when the daemon exits or closes the descriptor.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -87,7 +110,23 @@ fn serve(paths: &Paths) -> Result<()> {
     let parent = socket
         .parent()
         .context("portalisd socket has no parent directory")?;
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let is_user = paths.is_user();
+    if is_user {
+        match fs::symlink_metadata(parent) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                    .with_context(|| format!("securing {}", parent.display()))?;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", parent.display()))
+            }
+        }
+    } else {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
     let parent_meta =
         fs::symlink_metadata(parent).with_context(|| format!("reading {}", parent.display()))?;
     if !parent_meta.is_dir() || parent_meta.file_type().is_symlink() {
@@ -96,15 +135,33 @@ fn serve(paths: &Paths) -> Result<()> {
             parent.display()
         );
     }
-    if parent_meta.uid() != 0 {
-        bail!(
-            "portalisd socket parent must be owned by root: {}",
-            parent.display()
-        );
+    if is_user {
+        let owner_uid = unsafe { libc::geteuid() };
+        if parent_meta.uid() != owner_uid {
+            bail!(
+                "portalisd socket parent must be owned by uid {owner_uid}: {}",
+                parent.display()
+            );
+        }
+        if parent_meta.mode() & 0o022 != 0 {
+            bail!(
+                "portalisd socket parent must not be writable by group or other: {}",
+                parent.display()
+            );
+        }
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting permissions on {}", parent.display()))?;
+    } else {
+        if parent_meta.uid() != 0 {
+            bail!(
+                "portalisd socket parent must be owned by root: {}",
+                parent.display()
+            );
+        }
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o750))
+            .with_context(|| format!("setting permissions on {}", parent.display()))?;
     }
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o750))
-        .with_context(|| format!("setting permissions on {}", parent.display()))?;
-    let _daemon_lock = acquire_daemon_lock(parent)?;
+    let _daemon_lock = acquire_daemon_lock(parent, is_user)?;
 
     match fs::symlink_metadata(&socket) {
         Ok(metadata) if metadata.file_type().is_socket() => {
@@ -118,47 +175,58 @@ fn serve(paths: &Paths) -> Result<()> {
         }
     }
 
-    if let Err(error) = switches::apply_pending(paths) {
-        eprintln!("portalisd: deferred switch apply failed: {error:#}");
-    }
     if let Err(error) = state::refresh(paths) {
         eprintln!("portalisd: initial integrity state failed: {error:#}");
+        if let Err(write_error) = state::record_failure(paths, &error) {
+            eprintln!("portalisd: failed to record integrity failure state: {write_error:#}");
+        }
     }
 
-    let maintenance_paths = paths.clone();
+    let monitor_paths = paths.clone();
     std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-        match recover_missing_root(&maintenance_paths) {
-            Ok(Some(outcome)) => {
-                println!("portalisd: maintenance {}", outcome.as_str());
-            }
-            Ok(None) => {}
-            Err(error) => eprintln!("portalisd: maintenance failed: {error:#}"),
-        }
-        let recovered = match recovery::recover(&maintenance_paths) {
-            Ok(restored) if restored > 0 => {
-                println!("portalisd: recovered {restored} interrupted path(s)");
-                true
-            }
-            Ok(_) => true,
-            Err(error) => {
-                eprintln!("portalisd: journal recovery failed: {error:#}");
-                false
-            }
-        };
-        if !recovered {
+        std::thread::sleep(MONITOR_INTERVAL);
+        if !monitor_paths.data_root().is_dir() {
             continue;
         }
-        match switches::apply_pending(&maintenance_paths) {
-            Ok(remaining) if remaining > 0 => {
-                println!("portalisd: {remaining} deferred switch(es) still pending");
-            }
-            Ok(_) => {}
-            Err(error) => eprintln!("portalisd: deferred switch apply failed: {error:#}"),
+        let mut result = state::refresh(&monitor_paths);
+        if matches!(&result, Ok(record) if record.busy) {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            result = state::refresh(&monitor_paths);
         }
-        match state::refresh(&maintenance_paths) {
+        match result {
+            Ok(record) if record.busy => println!("portalisd: integrity monitor busy"),
             Ok(record) => println!("portalisd: integrity state {}", record.state),
-            Err(error) => eprintln!("portalisd: integrity state failed: {error:#}"),
+            Err(error) => {
+                eprintln!("portalisd: integrity monitor failed: {error:#}");
+                if let Err(write_error) = state::record_failure(&monitor_paths, &error) {
+                    eprintln!(
+                        "portalisd: failed to record integrity failure state: {write_error:#}"
+                    );
+                }
+            }
+        }
+    });
+
+    let maintenance_paths = paths.clone();
+    std::thread::spawn(move || {
+        // Stagger wake-up to avoid colliding with the integrity monitor's lock.
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            match recover_missing_root(&maintenance_paths) {
+                Ok(Some(outcome)) => {
+                    println!("portalisd: maintenance {}", outcome.as_str());
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("portalisd: maintenance failed: {error:#}"),
+            }
+            match recovery::recover(&maintenance_paths) {
+                Ok(restored) if restored > 0 => {
+                    println!("portalisd: recovered {restored} interrupted path(s)");
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("portalisd: journal recovery failed: {error:#}"),
+            }
         }
     });
 
@@ -166,6 +234,29 @@ fn serve(paths: &Paths) -> Result<()> {
         UnixListener::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
         .with_context(|| format!("setting permissions on {}", socket.display()))?;
+    if paths.is_user() {
+        let owner_uid = unsafe { libc::geteuid() };
+        let socket_meta = fs::symlink_metadata(&socket)
+            .with_context(|| format!("reading {}", socket.display()))?;
+        if !socket_meta.file_type().is_socket() {
+            bail!(
+                "portalisd socket path is not a socket: {}",
+                socket.display()
+            );
+        }
+        if socket_meta.uid() != owner_uid {
+            bail!(
+                "portalisd socket must be owned by uid {owner_uid}: {}",
+                socket.display()
+            );
+        }
+        if socket_meta.mode() & 0o022 != 0 {
+            bail!(
+                "portalisd socket must not be writable by group or other: {}",
+                socket.display()
+            );
+        }
+    }
     println!("portalisd: listening on {}", socket.display());
 
     for stream in listener.incoming() {
@@ -217,7 +308,15 @@ fn read_exact_deadline(
 
 fn handle(mut stream: UnixStream, paths: &Paths) -> Result<()> {
     let uid = peer_uid(&stream)?;
-    if uid != 0 {
+    if paths.is_user() {
+        if uid != unsafe { libc::geteuid() } {
+            let response = Response::Error {
+                message: "portalisd only accepts requests from its owner".into(),
+            };
+            write_response(&mut stream, &response)?;
+            return Ok(());
+        }
+    } else if uid != 0 {
         let response = Response::Error {
             message: "portalisd only accepts root requests".into(),
         };
@@ -246,12 +345,8 @@ fn handle(mut stream: UnixStream, paths: &Paths) -> Result<()> {
     let response = match request {
         Request::Status => {
             let read = ReadLock::try_acquire(paths)?;
-            let (runtime, integrity) = if read.is_some() {
-                (
-                    Some(portalis::portalisd::runtime::inspect(paths)),
-                    state::read_state(paths),
-                )
-            } else {
+            let busy = read.is_none();
+            let (runtime, integrity) = if busy {
                 (
                     Some(RuntimeStatus {
                         backend: "busy".into(),
@@ -262,6 +357,22 @@ fn handle(mut stream: UnixStream, paths: &Paths) -> Result<()> {
                     }),
                     Some("busy".into()),
                 )
+            } else {
+                (
+                    Some(portalis::portalisd::runtime::inspect(paths)),
+                    state::read_state(paths),
+                )
+            };
+            let inspection = match state::read_record(paths) {
+                Some(record) => Some(record.inspection(busy)),
+                None if busy => Some(InspectionStatus {
+                    state: "busy".into(),
+                    checked_at: 0,
+                    healthy: false,
+                    busy: true,
+                    problems: Vec::new(),
+                }),
+                None => None,
             };
             Response::Status(Status {
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -270,6 +381,7 @@ fn handle(mut stream: UnixStream, paths: &Paths) -> Result<()> {
                 needs_reinstall: paths.data_root().join("needs-reinstall").is_file(),
                 runtime,
                 integrity,
+                inspection,
             })
         }
         Request::Verify => {

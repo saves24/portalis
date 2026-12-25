@@ -5,6 +5,7 @@
 
 use crate::paths::Paths;
 use crate::portalisd::lock::ReadLock;
+use crate::portalisd::protocol::InspectionStatus;
 use crate::portalisd::{integrity, pending};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -35,7 +36,30 @@ pub struct IntegrityState {
     pub interrupted: Vec<String>,
     pub pending_journals: usize,
     #[serde(default)]
-    pub pending_switches: usize,
+    pub healthy: Option<bool>,
+    #[serde(default)]
+    pub busy: bool,
+}
+
+impl IntegrityState {
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.unwrap_or(self.state == "trusted")
+    }
+
+    pub fn inspection(&self, busy_override: bool) -> InspectionStatus {
+        let busy = self.busy || busy_override;
+        InspectionStatus {
+            state: if busy {
+                "busy".into()
+            } else {
+                self.state.clone()
+            },
+            checked_at: self.checked_at,
+            healthy: self.is_healthy(),
+            busy,
+            problems: self.problems.clone(),
+        }
+    }
 }
 
 pub fn refresh(paths: &Paths) -> Result<IntegrityState> {
@@ -44,18 +68,14 @@ pub fn refresh(paths: &Paths) -> Result<IntegrityState> {
     }
     let _read = match ReadLock::try_acquire(paths)? {
         Some(lock) => lock,
-        None => return Ok(busy_record()),
+        None => return mark_busy(paths),
     };
+    let stamp = lock_stamp(paths);
+    drop(_read);
     let findings = integrity::findings(paths)?;
     let pending = pending::inspect(paths)?;
-    let pending_switches = crate::store::pending_switch::count(paths)?;
     let mut problems = findings.messages();
     problems.extend(pending.messages());
-    if pending_switches > 0 {
-        problems.push(format!(
-            "pending: {pending_switches} deferred store switch(es)"
-        ));
-    }
     let state = if paths.data_root().join("needs-reinstall").is_file() || findings.has_failures() {
         "integrity-failure"
     } else if pending.journals > 0
@@ -63,13 +83,18 @@ pub fn refresh(paths: &Paths) -> Result<IntegrityState> {
         || !pending.problems.is_empty()
     {
         "interrupted"
-    } else if pending_switches > 0 {
-        "pending"
     } else if !findings.unverified.is_empty() || !findings.manifest_missing.is_empty() {
         "unverified"
     } else {
         "trusted"
     };
+    let _guard = match ReadLock::try_acquire(paths)? {
+        Some(lock) => lock,
+        None => return mark_busy(paths),
+    };
+    if lock_stamp(paths) != stamp {
+        return mark_busy(paths);
+    }
     let record = IntegrityState {
         state: state.into(),
         checked_at: SystemTime::now()
@@ -82,33 +107,78 @@ pub fn refresh(paths: &Paths) -> Result<IntegrityState> {
         manifest_missing: findings.manifest_missing,
         interrupted: pending.interrupted,
         pending_journals: pending.journals,
-        pending_switches,
+        healthy: Some(state == "trusted"),
+        busy: false,
     };
     write(paths, &record)?;
     Ok(record)
 }
 
-fn busy_record() -> IntegrityState {
-    IntegrityState {
-        state: "busy".into(),
+pub fn record_failure(paths: &Paths, error: &anyhow::Error) -> Result<IntegrityState> {
+    let message = format!("integrity scan failed: {error:#}");
+    let record = IntegrityState {
+        state: "integrity-failure".into(),
         checked_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0),
-        problems: vec!["busy: a write transaction is in progress".into()],
-        failures: Vec::new(),
+        problems: vec![message.clone()],
+        failures: vec![message],
         unverified: Vec::new(),
         manifest_missing: Vec::new(),
         interrupted: Vec::new(),
         pending_journals: 0,
-        pending_switches: 0,
-    }
+        healthy: Some(false),
+        busy: false,
+    };
+    write(paths, &record)?;
+    Ok(record)
+}
+
+fn lock_stamp(paths: &Paths) -> Option<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(paths.cross_process_lock_file()).ok()?;
+    Some((meta.mtime(), meta.mtime_nsec()))
+}
+
+fn mark_busy(paths: &Paths) -> Result<IntegrityState> {
+    let record = match read_record(paths) {
+        Some(mut record) => {
+            record.busy = true;
+            record
+        }
+        None => IntegrityState {
+            state: "busy".into(),
+            checked_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0),
+            problems: Vec::new(),
+            failures: Vec::new(),
+            unverified: Vec::new(),
+            manifest_missing: Vec::new(),
+            interrupted: Vec::new(),
+            pending_journals: 0,
+            healthy: Some(false),
+            busy: true,
+        },
+    };
+    write(paths, &record)?;
+    Ok(record)
+}
+
+pub fn read_record(paths: &Paths) -> Option<IntegrityState> {
+    let text = fs::read_to_string(state_path(paths)).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 pub fn read_state(paths: &Paths) -> Option<String> {
-    let text = fs::read_to_string(state_path(paths)).ok()?;
-    let record: IntegrityState = serde_json::from_str(&text).ok()?;
-    Some(record.state)
+    let record = read_record(paths)?;
+    Some(if record.busy {
+        "busy".into()
+    } else {
+        record.state
+    })
 }
 
 fn state_path(paths: &Paths) -> std::path::PathBuf {

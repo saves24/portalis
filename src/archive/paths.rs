@@ -47,11 +47,6 @@ fn parts_of(path: &Path) -> Result<Vec<Part>> {
 /// Rewrites an absolute symlink target into the relative equivalent when it
 /// resolves inside this tree. A target outside the tree is kept as written and
 /// policy validation decides whether it is allowed.
-#[cfg(test)]
-pub(crate) fn close_absolute_links(root: &Path) -> Result<()> {
-    close_absolute_links_at(root, Path::new("/"))
-}
-
 pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result<()> {
     let stage_root = format!("{BUILD_ROOT}/stage");
     for entry in walkdir::WalkDir::new(root)
@@ -209,9 +204,14 @@ pub(super) fn resolve_within(root: &Path, link: &Path, allow_absolute: bool) -> 
                     candidate.push(part);
                 }
                 candidate.push(&name);
-                let is_link = std::fs::symlink_metadata(&candidate)
-                    .map(|meta| meta.file_type().is_symlink())
-                    .unwrap_or(false);
+                let is_link = match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) => meta.file_type().is_symlink(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("reading {}", candidate.display()))
+                    }
+                };
                 if !is_link {
                     resolved.push(name);
                     continue;

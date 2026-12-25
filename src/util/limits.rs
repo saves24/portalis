@@ -36,10 +36,8 @@ const MIN_OPEN_FILES: u64 = 4096;
 /// Floor for the process-count ceiling.
 const MIN_PROCESSES: u64 = 32;
 
-/// The ceilings a build gets when the configuration says nothing: half of what
-/// this machine offers.
+/// Default ceilings for a build: half of host resources.
 pub fn default_limits(work: &Path) -> Limits {
-    // CPU time is not capped.
     let cpu_seconds = 0;
     let mut limits = Limits {
         cpu_seconds,
@@ -48,7 +46,7 @@ pub fn default_limits(work: &Path) -> Limits {
     if let Some(total) = mem_total_bytes() {
         limits.address_space = total / LIMIT_DIVISOR;
     }
-    if let Some(free) = free_bytes(work) {
+    if let Some(free) = super::free_bytes(work) {
         limits.file_size = free / LIMIT_DIVISOR;
     }
     if let Ok(hard) = open_file_hard_limit() {
@@ -59,8 +57,7 @@ pub fn default_limits(work: &Path) -> Limits {
     limits
 }
 
-/// A per-uid process ceiling. A finite inherited hard limit is halved; an
-/// unlimited host gets a multiple of the available parallelism.
+/// Per-uid process ceiling derived from inherited limits or parallelism.
 fn default_process_limit() -> u64 {
     // Safety: getrlimit writes into the provided structure.
     let mut current: libc::rlimit = unsafe { std::mem::zeroed() };
@@ -87,7 +84,7 @@ fn mem_total_bytes() -> Option<u64> {
     None
 }
 
-/// A build stops before the workspace filesystem is exhausted.
+/// Minimum free bytes required on the workspace filesystem.
 pub(crate) const MIN_FREE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Returns an error when the filesystem holding `path` has too little free space.
@@ -95,11 +92,9 @@ pub(crate) fn ensure_free_space(path: &Path) -> Result<()> {
     ensure_free_space_for(path, MIN_FREE_BYTES)
 }
 
-/// Like [`ensure_free_space`], but the caller knows how much room the
-/// operation needs. The message names the required headroom instead of the
-/// generic build minimum.
+/// Like [`ensure_free_space`], with a caller-specified required headroom.
 pub(crate) fn ensure_free_space_for(path: &Path, needed: u64) -> Result<()> {
-    if free_bytes(path).is_some_and(|free| free < needed) {
+    if super::free_bytes(path).is_some_and(|free| free < needed) {
         anyhow::bail!(
             "the operation stopped because {} has less than {} MiB free",
             path.display(),
@@ -107,20 +102,6 @@ pub(crate) fn ensure_free_space_for(path: &Path, needed: u64) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn free_bytes(path: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut name = Vec::with_capacity(path.as_os_str().len() + 1);
-    name.extend_from_slice(path.as_os_str().as_bytes());
-    name.push(0);
-    // Safety: statvfs writes into the provided structure and reads a NUL-terminated path.
-    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(name.as_ptr() as *const libc::c_char, &mut stats) };
-    if rc != 0 {
-        return None;
-    }
-    Some(stats.f_bavail as u64 * stats.f_frsize as u64)
 }
 
 fn open_file_hard_limit() -> Result<u64> {
@@ -169,10 +150,7 @@ pub(crate) fn apply_limits() -> std::io::Result<()> {
     Ok(())
 }
 
-/// A requested ceiling, lowered to whatever the process already inherited.
-///
-/// The answer is the smallest of the request, the inherited hard limit and any
-/// tighter limit already in force.
+/// Smallest of the request, inherited soft, and inherited hard limits.
 pub(crate) fn ceiling_within(requested: u64, inherited_soft: u64, inherited_hard: u64) -> u64 {
     requested.min(inherited_soft).min(inherited_hard)
 }

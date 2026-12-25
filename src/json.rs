@@ -8,11 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Turns the event stream on or off.
-pub fn enable(on: bool) {
-    ENABLED.store(on, Ordering::Relaxed);
-}
-
 /// Answers whether events are being printed.
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)

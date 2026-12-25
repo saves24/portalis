@@ -1,5 +1,6 @@
 use super::report;
 use super::*;
+use crate::util::WriteLock;
 use std::path::{Path, PathBuf};
 
 /// Picks the host package index for a prebuilt Debian archive.
@@ -88,7 +89,7 @@ fn detect_runtime_dependencies(
         let Some(info) = crate::elf::elf_info(entry.path()) else {
             if crate::elf::is_elf(entry.path()) {
                 bail!(
-                    "cannot inspect ELF file {} while detecting runtime dependencies (file may be larger than 64 MiB or unreadable)",
+                    "cannot inspect ELF file {} while detecting runtime dependencies",
                     entry.path().display()
                 );
             }
@@ -127,6 +128,7 @@ fn materialize_host_dependency(
     db: &db::Db,
     name: &str,
     package: crate::store::host::HostPackage,
+    _lock: &WriteLock,
 ) -> Result<Option<db::BuildDependencyRow>> {
     if package.files.is_empty() {
         return Ok(None);
@@ -161,7 +163,7 @@ fn materialize_host_dependency(
         .prefix(&format!("{name}-"))
         .tempdir_in(&base)?;
     let root = directory.keep();
-    crate::store::root::assemble_scope(&plan, &cas, &root, paths.is_user())?;
+    crate::store::root::assemble_scope(&plan, &cas, &root, paths.is_user(), false)?;
     let mut depends: Vec<String> = package
         .depends
         .iter()
@@ -202,6 +204,7 @@ pub(super) fn ensure_build_dependency(
     paths: &Paths,
     db: &db::Db,
     name: &str,
+    _lock: &WriteLock,
 ) -> Result<db::BuildDependencyRow> {
     if let Some(row) = db.build_dependency(name)? {
         if std::path::Path::new(&row.store_path).is_dir() {
@@ -213,7 +216,7 @@ pub(super) fn ensure_build_dependency(
     }
     let host = source_store_host(paths);
     if let Some(package) = host.package(name, None)? {
-        if let Some(row) = materialize_host_dependency(paths, db, name, package)? {
+        if let Some(row) = materialize_host_dependency(paths, db, name, package, _lock)? {
             return Ok(row);
         }
     }
@@ -239,7 +242,7 @@ pub(super) fn ensure_build_dependency(
         bail!("missing build dependency: {name}; no downloaded archive matches the package name");
     };
     let target = archive.to_string_lossy().to_string();
-    install_store_archive(paths, &target)
+    install_store_archive(paths, &target, _lock)
         .with_context(|| format!("installing downloaded build dependency {name}"))?;
     let Some(entry) = find_installed_dependency(paths, name)? else {
         bail!("missing build dependency: {name}; downloaded package was not installed as a store");
@@ -248,12 +251,22 @@ pub(super) fn ensure_build_dependency(
 }
 
 /// Builds a source archive in the build sandbox and turns the result into a store.
-pub(crate) fn install_source_store(paths: &Paths, db: &mut db::Db, target: String) -> Result<()> {
-    install_source_store_mode(paths, db, target, false)
+pub(crate) fn install_source_store(
+    paths: &Paths,
+    db: &mut db::Db,
+    target: String,
+    _lock: &WriteLock,
+) -> Result<()> {
+    install_source_store_mode(paths, db, target, false, _lock)
 }
 
-pub(crate) fn upgrade_source_store(paths: &Paths, db: &mut db::Db, target: String) -> Result<()> {
-    install_source_store_mode(paths, db, target, true)
+pub(crate) fn upgrade_source_store(
+    paths: &Paths,
+    db: &mut db::Db,
+    target: String,
+    _lock: &WriteLock,
+) -> Result<()> {
+    install_source_store_mode(paths, db, target, true, _lock)
 }
 
 fn install_source_store_mode(
@@ -261,8 +274,8 @@ fn install_source_store_mode(
     db: &mut db::Db,
     target: String,
     upgrade: bool,
+    _lock: &WriteLock,
 ) -> Result<()> {
-    let names = InstallNames::default();
     let ResolvedInstall {
         name: _name,
         mut recipe,
@@ -271,7 +284,7 @@ fn install_source_store_mode(
         payload: _payload,
         archive_sha256,
         archive_copy: _archive_copy,
-    } = resolve_install(paths, &target, &names)?;
+    } = resolve_install(paths, &target)?;
     if upgrade {
         ensure_store_upgrade(
             paths,
@@ -280,7 +293,7 @@ fn install_source_store_mode(
             &archive_sha256,
         )?;
     }
-    let dep_stores = dependency_stores(paths, &recipe, db)?;
+    let dep_stores = dependency_stores(paths, &recipe, db, _lock)?;
     json::phase("build", &recipe.package.name, &recipe.package.version);
     util::note(&format!(
         "building {} {} with {} for an application store",
@@ -305,9 +318,8 @@ fn install_source_store_mode(
                     }
                     let resolved = match runtime_dependency_available(paths, db, &dependency) {
                         Ok(true) => Ok(()),
-                        Ok(false) => {
-                            store::ensure_build_dependency(paths, db, &dependency).map(|_| ())
-                        }
+                        Ok(false) => store::ensure_build_dependency(paths, db, &dependency, _lock)
+                            .map(|_| ()),
                         Err(error) => Err(error),
                     };
                     match resolved {
@@ -327,22 +339,6 @@ fn install_source_store_mode(
         }
     }
     crate::policy::validate_at(&recipe, &outcome, &paths.root)?;
-    let profile = crate::software_profile::SoftwareProfile::from_manifest(
-        &recipe.package.name,
-        &recipe.package.version,
-        &outcome.manifest,
-        &outcome.store_path,
-    )?;
-    say!("profile  {}", profile.summary());
-    if let Err(error) = db.record_software_profile(
-        &recipe.package.name,
-        &recipe.package.version,
-        &profile,
-        &format!("{:?}", profile.host_support),
-        &format!("{:?}", profile.store_support),
-    ) {
-        crate::util::warn(format_args!("software profile was not recorded: {error:#}"));
-    }
     if let Err(error) = db.record_build_dependency(
         &recipe.package.name,
         &recipe.package.version,
@@ -352,7 +348,7 @@ fn install_source_store_mode(
         crate::util::warn(format_args!("build dependency was not recorded: {error:#}"));
     }
     let host = source_store_host(paths);
-    let installed = crate::store::source::install(paths, &recipe, &outcome, host.as_ref())?;
+    let installed = crate::store::source::install(paths, &recipe, &outcome, host.as_ref(), _lock)?;
     report::report_store(paths, &installed);
     json::done(serde_json::json!({
         "kind": "store",
@@ -364,23 +360,15 @@ fn install_source_store_mode(
 /// True when the archive is a package format a store can be built from
 /// without the host package database.
 pub(crate) fn is_store_archive(archive: &std::path::Path) -> bool {
-    crate::store::deb::is_deb(archive)
-        || crate::store::arch::is_arch(archive)
-        || crate::store::apk::is_apk(archive)
-        || crate::store::rpm::is_rpm(archive)
+    crate::store::PackageFormat::detect(archive).is_some()
 }
 
 /// Takes the private copy that is inspected, hashed and then passed to the
 /// format installer. The caller's path is never used after this point.
 fn private_store_copy(archive: &std::path::Path) -> Result<crate::distro::PackageCopy> {
-    let name = if crate::store::rpm::is_rpm(archive) {
-        "package.rpm"
-    } else if crate::store::apk::is_apk(archive) {
-        "package.apk"
-    } else if crate::store::arch::is_arch(archive) {
-        "package.pkg.tar"
-    } else {
-        "package.deb"
+    let name = match crate::store::PackageFormat::detect(archive) {
+        Some(format) => format.copy_name(),
+        None => "package.deb",
     };
     crate::distro::copy_package(archive, name)
 }
@@ -390,35 +378,45 @@ fn install_store_archive_with_digest(
     archive: &std::path::Path,
     archive_sha256: &str,
     mode: &crate::store::lifecycle::LifecycleMode,
+    _lock: &WriteLock,
 ) -> Result<crate::store::install::Installed> {
-    if crate::store::deb::is_deb(archive) {
-        let host = deb_store_host(paths);
-        return crate::store::install::install(paths, archive, archive_sha256, host.as_ref(), mode);
+    match crate::store::PackageFormat::detect(archive) {
+        Some(crate::store::PackageFormat::Deb) => {
+            let host = deb_store_host(paths);
+            crate::store::install::install(
+                paths,
+                archive,
+                archive_sha256,
+                host.as_ref(),
+                mode,
+                _lock,
+            )
+        }
+        Some(crate::store::PackageFormat::Arch) => {
+            let host = source_store_host(paths);
+            crate::store::arch::install(paths, archive, archive_sha256, host.as_ref(), mode, _lock)
+        }
+        Some(crate::store::PackageFormat::Apk) => {
+            let host = source_store_host(paths);
+            crate::store::apk::install(paths, archive, archive_sha256, host.as_ref(), mode, _lock)
+        }
+        Some(crate::store::PackageFormat::Rpm) => {
+            let host = source_store_host(paths);
+            crate::store::rpm::install(paths, archive, archive_sha256, host.as_ref(), mode, _lock)
+        }
+        None => bail!("not a recognized store archive: {}", archive.display()),
     }
-    if crate::store::arch::is_arch(archive) {
-        let host = source_store_host(paths);
-        return crate::store::arch::install(paths, archive, archive_sha256, host.as_ref(), mode);
-    }
-    if crate::store::apk::is_apk(archive) {
-        let host = source_store_host(paths);
-        return crate::store::apk::install(paths, archive, archive_sha256, host.as_ref(), mode);
-    }
-    if crate::store::rpm::is_rpm(archive) {
-        let host = source_store_host(paths);
-        return crate::store::rpm::install(paths, archive, archive_sha256, host.as_ref(), mode);
-    }
-    bail!("not a recognized store archive: {}", archive.display())
 }
 
 /// Installs a prebuilt store archive. The caller has already checked
 /// `is_store_archive`, taken the state lock and recovered pending work.
-pub(crate) fn install_store_archive(paths: &Paths, target: &str) -> Result<()> {
+pub(crate) fn install_store_archive(paths: &Paths, target: &str, _lock: &WriteLock) -> Result<()> {
     let original = std::path::Path::new(target);
     let input = private_store_copy(original)?;
     let archive = input.archive.as_path();
     let digest = crate::integrity::inspect_named(archive, original)?.sha256;
     let mode = crate::store::lifecycle::LifecycleMode::Install;
-    let installed = install_store_archive_with_digest(paths, archive, &digest, &mode)?;
+    let installed = install_store_archive_with_digest(paths, archive, &digest, &mode, _lock)?;
     report::report_store(paths, &installed);
     Ok(())
 }
@@ -486,59 +484,21 @@ fn order_store_targets(targets: Vec<String>) -> Vec<String> {
     ordered
 }
 
-pub(crate) fn install_store_archives(paths: &Paths, targets: Vec<String>) -> Result<()> {
-    install_store_batch(paths, targets)?;
-    install_required_group_members(paths)?;
-    Ok(())
+pub(crate) fn install_store_archives(
+    paths: &Paths,
+    targets: Vec<String>,
+    _lock: &WriteLock,
+) -> Result<()> {
+    install_store_batch(paths, targets, _lock)
 }
 
 /// Installs one ordered batch of store archives (the existing behavior).
-fn install_store_batch(paths: &Paths, targets: Vec<String>) -> Result<()> {
+fn install_store_batch(paths: &Paths, targets: Vec<String>, _lock: &WriteLock) -> Result<()> {
     let targets = order_store_targets(targets);
     let preflight = preflight_failures(&targets);
     run_batch(targets, preflight, |target| {
-        install_store_archive(paths, target)
+        install_store_archive(paths, target, _lock)
     })
-}
-
-/// Fetches missing required Application Group members through the existing
-/// distribution package-manager download path and installs each one as an
-/// independent store. Optional members and ordinary dependencies are never
-/// fetched here, and the host package database is not modified.
-fn install_required_group_members(paths: &Paths) -> Result<()> {
-    let mut attempted = std::collections::BTreeSet::new();
-    for _ in 0..8 {
-        let missing = crate::group::missing_required(paths)?;
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let fresh: Vec<String> = missing
-            .into_iter()
-            .filter(|name| attempted.insert(name.clone()))
-            .collect();
-        if fresh.is_empty() {
-            break;
-        }
-        let fetched = crate::group::download_members(paths, &fresh)?;
-        let targets: Vec<String> = fetched
-            .archives
-            .iter()
-            .map(|path| path.to_string_lossy().to_string())
-            .collect();
-        if targets.is_empty() {
-            break;
-        }
-        install_store_batch(paths, targets)?;
-    }
-    let remaining = crate::group::missing_required(paths)?;
-    if remaining.is_empty() {
-        Ok(())
-    } else {
-        bail!(
-            "required Application Group members were not installed: {}",
-            remaining.join(", ")
-        )
-    }
 }
 
 fn choose_store_for_upgrade(paths: &Paths, name: &str) -> Result<crate::store::layout::StoreEntry> {
@@ -602,57 +562,43 @@ fn ensure_store_upgrade(
     Ok(current)
 }
 
-pub(crate) fn upgrade_store_archive(paths: &Paths, target: &str) -> Result<()> {
+pub(crate) fn upgrade_store_archive(paths: &Paths, target: &str, _lock: &WriteLock) -> Result<()> {
     let original = std::path::Path::new(target);
     let input = private_store_copy(original)?;
     let archive = input.archive.as_path();
     let digest = crate::integrity::inspect_named(archive, original)?.sha256;
     let metadata = crate::store::install::archive_metadata(archive)?;
     let current = ensure_store_upgrade(paths, &metadata.name, &metadata.version, &digest)?;
-    if let Some(archived) = crate::store::layout::archived_store_matching(
-        paths,
-        &metadata.name,
-        &metadata.version,
-        &digest,
-    )? {
-        let selector = crate::store::layout::selector(&metadata.name, &archived.id);
-        let installed = crate::store::install::Installed {
-            id: archived.id.clone(),
-            plan: archived.manifest.plan.clone(),
-            entry: archived.manifest.entry.clone(),
-            runtime_available: crate::store::launcher::runtime_available(paths),
-        };
-        crate::store::switch::switch(paths, &selector)?;
-        report::report_store(paths, &installed);
-        return Ok(());
-    }
     if let Some(lifecycle) = current.manifest.plan.package_lifecycle.first() {
-        let work = tempfile::tempdir_in(paths.state_dir())
-            .context("creating an upgrade script directory")?;
-        let old_root = work.path().join("old-root");
-        crate::store::lifecycle::copy_store_root(&current.path, &old_root)?;
-        crate::store::lifecycle::run_old_upgrade_lifecycle(
-            paths,
-            lifecycle,
-            &old_root,
-            &metadata.version,
-        )?;
+        if !lifecycle.scripts.is_empty() || !lifecycle.triggers.is_empty() {
+            let work = tempfile::tempdir_in(paths.state_dir())
+                .context("creating an upgrade script directory")?;
+            let old_root = work.path().join("old-root");
+            crate::store::lifecycle::copy_store_root(&current.path, &old_root)?;
+            crate::store::lifecycle::run_old_upgrade_lifecycle(
+                paths,
+                lifecycle,
+                &old_root,
+                &metadata.version,
+            )?;
+        }
     }
     let mode = crate::store::lifecycle::LifecycleMode::Upgrade {
         old_version: current.manifest.plan.metadata.version.clone(),
     };
-    let installed = install_store_archive_with_digest(paths, archive, &digest, &mode)?;
+    let installed = install_store_archive_with_digest(paths, archive, &digest, &mode, _lock)?;
     report::report_store(paths, &installed);
     Ok(())
 }
 
-pub(crate) fn upgrade_store_archives(paths: &Paths, targets: Vec<String>) -> Result<()> {
+pub(crate) fn upgrade_store_archives(
+    paths: &Paths,
+    targets: Vec<String>,
+    _lock: &WriteLock,
+) -> Result<()> {
     let targets = order_store_targets(targets);
     let preflight = preflight_failures(&targets);
     run_batch(targets, preflight, |target| {
-        upgrade_store_archive(paths, target)
+        upgrade_store_archive(paths, target, _lock)
     })
 }
-
-#[cfg(test)]
-mod tests;

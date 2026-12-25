@@ -36,6 +36,18 @@ pub struct Status {
     pub runtime: Option<RuntimeStatus>,
     #[serde(default)]
     pub integrity: Option<String>,
+    #[serde(default)]
+    pub inspection: Option<InspectionStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InspectionStatus {
+    pub state: String,
+    pub checked_at: u64,
+    pub healthy: bool,
+    pub busy: bool,
+    #[serde(default)]
+    pub problems: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

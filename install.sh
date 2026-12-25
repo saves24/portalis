@@ -275,7 +275,7 @@ fi
 
 # Install portalisd beside the CLI. It lives outside /portalis so it can repair
 # a deleted data root and cannot be removed with the data directory.
-install -m700 "$portalisd" "$LIBDIR/.portalisd.new" \
+install -m711 "$portalisd" "$LIBDIR/.portalisd.new" \
     || die "cannot stage portalisd"
 if ! mv -f "$LIBDIR/.portalisd.new" "$LIBDIR/portalisd"; then
     rm -f "$LIBDIR/.portalisd.new"

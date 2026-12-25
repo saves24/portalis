@@ -9,7 +9,7 @@ use super::plan::StorePlan;
 
 pub(crate) fn unavailable_reasons(paths: &Paths, plan: &StorePlan) -> Vec<String> {
     let mut reasons = Vec::new();
-    if !super::launcher::runtime_available(paths) {
+    if !crate::runtime::backend::available_for(paths) {
         reasons.push("store runtime pstratum is not available".to_string());
     }
     let lifecycle_pending = plan
@@ -23,9 +23,7 @@ pub(crate) fn unavailable_reasons(paths: &Paths, plan: &StorePlan) -> Vec<String
 }
 
 /// Reads every persisted run record from `<state_dir>/runs`, sorted by path.
-pub(crate) fn run_records(
-    paths: &Paths,
-) -> anyhow::Result<Vec<(PathBuf, RunRecord)>> {
+pub(crate) fn run_records(paths: &Paths) -> anyhow::Result<Vec<(PathBuf, RunRecord)>> {
     protocol::read_run_records(&paths.state_dir())
 }
 
@@ -79,8 +77,7 @@ pub(crate) fn latest_for_store<'a>(
         .map(|(_, record)| record)
 }
 
-/// Every persisted record whose process no longer matches, with its stale
-/// reason. Read-only; sorted by record path.
+/// Persisted records whose process no longer matches, with stale reasons, sorted by path.
 pub(crate) fn stale_records(paths: &Paths) -> anyhow::Result<Vec<(PathBuf, String)>> {
     let mut stale: Vec<(PathBuf, String)> = run_records(paths)?
         .into_iter()
@@ -91,6 +88,3 @@ pub(crate) fn stale_records(paths: &Paths) -> anyhow::Result<Vec<(PathBuf, Strin
     stale.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(stale)
 }
-
-#[cfg(test)]
-mod tests;

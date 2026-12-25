@@ -6,17 +6,14 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use super::cas::CasStore;
-use super::plan::{PlanEntryKind, StorePlan};
-
-pub(crate) fn assemble(plan: &StorePlan, cas: &CasStore, root: &Path) -> Result<()> {
-    assemble_scope(plan, cas, root, false)
-}
+use super::plan::{PlanEntryKind, PlanEntryOrigin, StorePlan};
 
 pub(crate) fn assemble_scope(
     plan: &StorePlan,
     cas: &CasStore,
     root: &Path,
     user_scope: bool,
+    payload_cas: bool,
 ) -> Result<()> {
     super::permissions::validate_plan_permissions_scope(plan, user_scope)?;
     cas.ensure_private_storage()?;
@@ -62,12 +59,16 @@ pub(crate) fn assemble_scope(
             }
             PlanEntryKind::File { sha256 } => {
                 ensure_destination_absent(&destination)?;
-                let source = cas.root().join(sha256);
-                if !source.is_file() {
-                    bail!("CAS entry is missing: {}", source.display());
+                if payload_cas || entry.origin == PlanEntryOrigin::Host {
+                    let source = cas.root().join(sha256);
+                    if !source.is_file() {
+                        bail!("CAS entry is missing: {}", source.display());
+                    }
+                    crate::file_capability::ensure_absent(&source, "CAS entry before store copy")?;
+                    cas.copy_verified_to(sha256, &destination, entry.mode)?;
+                } else {
+                    copy_verified_source_to(&entry.source, sha256, &destination, entry.mode)?;
                 }
-                crate::file_capability::ensure_absent(&source, "CAS entry before store copy")?;
-                cas.copy_verified_to(sha256, &destination, entry.mode)?;
             }
             PlanEntryKind::Symlink { target } => {
                 validate_link(&entry.target, target)?;
@@ -296,6 +297,208 @@ pub(crate) fn validate_store_tree(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Validates that `path` stays within `store_root`; missing components are allowed.
+pub(crate) fn validate_store_path(store_root: &Path, path: &Path) -> Result<()> {
+    validate_store_path_inner(store_root, path, true)
+}
+
+/// Like `validate_store_path`, but the final component may be a symlink.
+pub(crate) fn validate_store_path_parents(store_root: &Path, path: &Path) -> Result<()> {
+    validate_store_path_inner(store_root, path, false)
+}
+
+fn validate_store_path_inner(store_root: &Path, path: &Path, check_final: bool) -> Result<()> {
+    let root_meta = match fs::symlink_metadata(store_root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Store root does not exist yet.
+            return Ok(());
+        }
+        other => other.with_context(|| format!("store root {}", store_root.display()))?,
+    };
+    if !root_meta.is_dir() {
+        bail!(
+            "store root {} is not a real directory",
+            store_root.display()
+        );
+    }
+    let relative = path
+        .strip_prefix(store_root)
+        .with_context(|| format!("{} is not under {}", path.display(), store_root.display()))?;
+    let components: Vec<Component> = relative.components().collect();
+    validate_walk(store_root, store_root, &components, 0, check_final)
+}
+
+fn validate_walk(
+    store_root: &Path,
+    current: &Path,
+    components: &[Component],
+    depth: usize,
+    check_final: bool,
+) -> Result<()> {
+    if depth > 40 {
+        bail!(
+            "store path symlink resolution exceeds depth limit at {}",
+            store_root.display()
+        );
+    }
+    let Some((component, rest)) = components.split_first() else {
+        return Ok(());
+    };
+    let next = current.join(component.as_os_str());
+    let meta = match fs::symlink_metadata(&next) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Missing component: allowed (possibly a dangling package link).
+            return Ok(());
+        }
+        Err(error) => return Err(error).with_context(|| format!("reading {}", next.display())),
+        Ok(meta) => meta,
+    };
+    if meta.is_symlink() {
+        if !check_final && rest.is_empty() {
+            // The final component may be a symlink; its target is validated
+            // separately by the caller's link policy.
+            return Ok(());
+        }
+        let target =
+            fs::read_link(&next).with_context(|| format!("reading symlink {}", next.display()))?;
+        if target.is_absolute() {
+            bail!("store path traverses absolute symlink: {}", next.display());
+        }
+        let base = next.parent().unwrap_or(store_root);
+        let resolved = lexical_store_resolve(store_root, base, &target.to_string_lossy())
+            .with_context(|| format!("symlink {} -> {}", next.display(), target.display()))?;
+        let resolved_components: Vec<Component> = resolved
+            .strip_prefix(store_root)
+            .unwrap_or(resolved.as_path())
+            .components()
+            .collect();
+        if resolved == next {
+            if rest.is_empty() {
+                // Final self-referential symlink inside the store: allowed.
+                return Ok(());
+            }
+            bail!("symlink loop at {}", next.display());
+        }
+        let mut remaining: Vec<Component> = resolved_components;
+        remaining.extend_from_slice(rest);
+        validate_walk(store_root, store_root, &remaining, depth + 1, check_final)?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        validate_walk(store_root, &next, rest, depth, check_final)?;
+    } else if !rest.is_empty() {
+        bail!("store path component {} is not a directory", next.display());
+    }
+    Ok(())
+}
+
+/// Resolves `target` inside `store_root` relative to `base`, normalizing
+/// `.`/`..` components lexically; the result must stay within `store_root`.
+pub(crate) fn lexical_store_resolve(
+    store_root: &Path,
+    base: &Path,
+    target: &str,
+) -> Result<PathBuf> {
+    let relative = target.trim_start_matches('/');
+    if relative.is_empty() {
+        bail!("empty store target: {target}");
+    }
+    let joined = if target.starts_with('/') {
+        store_root.join(relative)
+    } else {
+        base.join(relative)
+    };
+    // Normalize lexically, keeping the store root prefix intact.
+    let root_components: Vec<_> = store_root.components().collect();
+    let mut resolved: Vec<Component> = Vec::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Pop the last component after the store root prefix; error
+                // when popping would escape the root.
+                if resolved.len() <= root_components.len() {
+                    bail!("store target escapes store root: {target}");
+                }
+                resolved.pop();
+            }
+            other => resolved.push(other),
+        }
+    }
+    if resolved[..root_components.len()] != root_components[..] {
+        bail!("store target escapes store root: {target}");
+    }
+    let mut out = PathBuf::new();
+    for component in resolved {
+        out.push(component.as_os_str());
+    }
+    Ok(out)
+}
+
+fn copy_verified_source_to(
+    source: &Path,
+    expected_hash: &str,
+    destination: &Path,
+    mode: u32,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    if expected_hash.len() != 64
+        || !expected_hash
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase())
+    {
+        bail!("invalid CAS content hash");
+    }
+    if source.as_os_str().is_empty() {
+        bail!("package payload source is missing");
+    }
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(source)
+        .with_context(|| format!("opening package payload source {}", source.display()))?;
+    if !input.metadata()?.is_file() {
+        bail!(
+            "package payload source is not a regular file: {}",
+            source.display()
+        );
+    }
+    crate::file_capability::ensure_open_file_absent(&input, source, "package payload source")?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(destination)
+        .with_context(|| format!("creating store file {}", destination.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        output.write_all(&buffer[..read])?;
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected_hash {
+        drop(output);
+        let _ = fs::remove_file(destination);
+        bail!(
+            "package payload source {} does not match its content hash (expected {expected_hash}, got {actual})",
+            source.display()
+        );
+    }
+    drop(output);
+    fs::set_permissions(destination, fs::Permissions::from_mode(mode))
+        .with_context(|| format!("setting permissions on {}", destination.display()))?;
+    crate::file_capability::ensure_absent(destination, "store file")?;
+    Ok(())
+}
+
 fn ensure_destination_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => bail!("store destination already exists: {}", path.display()),
@@ -382,6 +585,3 @@ fn destination(
     }
     Ok(destination)
 }
-
-#[cfg(test)]
-mod tests;

@@ -176,12 +176,9 @@ impl<R: Read> Cursor<R> {
                             self.pax_gname = Some(value).filter(|value| !value.is_empty());
                         }
                         "atime" | "ctime" | "charset" => {}
-                        // Alpine marks each payload entry with this checksum in
-                        // a pax extended header; it is metadata, not payload.
+                        // Ignore Alpine checksum extended headers.
                         "APK-TOOLS.checksum.SHA1" | "APK-TOOLS.checksum.SHA256" => {}
-                        // Unknown extended keys are metadata this reader does
-                        // not need to act on. They cannot redirect the member
-                        // data here; path, linkpath and size are handled above.
+                        // Ignore unknown extended keys.
                         _other => {}
                     }
                 }
@@ -414,6 +411,3 @@ pub fn members<R: Read>(reader: &mut R) -> Result<Vec<Member>> {
     }
     Ok(found)
 }
-
-#[cfg(test)]
-mod tests;

@@ -62,15 +62,19 @@ All user-facing commands are provided by `moirse`:
 
 | Command | Purpose |
 | --- | --- |
-| `moirse install ARCHIVE...` | Install one or more source or prebuilt archives. |
-| `moirse upgrade ARCHIVE...` | Upgrade installed software from one or more archives. |
-| `moirse remove NAME` | Remove all stores for a software name; use `moirse remove all` to remove every store. |
-| `moirse ls` | List installed application stores and command launchers. |
-| `moirse which SOFTWARE` | Show the installed store selected for a software name. |
-| `moirse rollback SOFTWARE VERSION` | Switch a software name back to an archived version. |
-| `moirse clean` | Show inactive stores; `moirse clean --yes` removes them. |
-| `moirse doctor` | Check the Portalis layout, stores, runtime and host integration health. |
-| `moirse config` | Show the current store unit configuration and status. |
+| `moirse profile install ARCHIVE...` | Install one or more source or prebuilt archives. |
+| `moirse profile upgrade ARCHIVE...` | Upgrade installed software from one or more archives. |
+| `moirse profile remove NAME` | Remove all stores for a software name; use `moirse profile remove all` to remove every store. |
+| `moirse profile ls` | List installed application stores and command launchers. |
+| `moirse profile which SOFTWARE` | Show the installed store selected for a software name. |
+| `moirse profile rollback NAME VERSION` | Switch a software name back to an archived version. |
+| `moirse profile clean` | Show collectible stores; `moirse profile clean --yes` removes them. |
+| `moirse profile generations` | List the generations recorded for the system profile. |
+| `moirse profile use [GENERATION]` | Switch to a previous generation by default, or to a specific generation number. |
+| `moirse profile wipe [KEEP]` | Remove old generations, keeping the current one plus the newest KEEP old generations (default 1; 0 keeps only the current one). |
+| `moirse profile repair` | Rebuild the current generation's sw tree and host links, then validate. |
+| `moirse profile doctor` | Check the Portalis layout, stores, runtime and host integration health. |
+| `moirse profile config` | Show the current store unit configuration and status. |
 | `moirse --version` | Print the installed Portalis version. |
 | `moirse --help` | Show command help; `moirse <command> --help` shows options for one command. |
 
@@ -80,6 +84,13 @@ All user-facing commands are provided by `moirse`:
 - The official installer checks the release checksum before installing.
 - Dependencies are not installed on the host.
 - Services associated with software stay disabled by default.
+
+## Stores, generations and host links
+
+- Stores are immutable: an upgrade or re-install creates a new store directory instead of modifying the old one, and old store directories are kept until pruned.
+- The profile's current generation determines which store is active; old stores become collectible only after a generation wipe/prune followed by `moirse profile clean`.
+- Host links: commands, systemd units, sysusers, tmpfiles and similar integration files are linked from the store to host paths. When host links change, systemd units are linked and a `daemon-reload` is attempted, but units are not automatically enabled or started; the user enables and starts them explicitly.
+- `/etc` configuration files remain inside the store; they are not automatically mapped or overwritten on the host, and there is no full config-protect implementation.
 
 ## License
 

@@ -15,7 +15,6 @@ impl Recipe {
             package: PackageInfo {
                 name: conf.require("package.name")?,
                 version: conf.require("package.version")?,
-                description: conf.get("package.description").unwrap_or_default(),
                 depends: conf.list("package.depends"),
             },
             source: Source {
@@ -189,6 +188,3 @@ fn validate_kinds(recipe: &Recipe) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

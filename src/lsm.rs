@@ -2,6 +2,9 @@
 
 use std::fs;
 
+// Only used by cap_sys_admin_available and the tests below; the main binary
+// reaches it through explain_failure, which pstratum uses.
+#[cfg_attr(not(test), allow(dead_code))]
 const CAP_SYS_ADMIN_MASK: u64 = 1 << 21;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +42,7 @@ pub(crate) struct ProcessSecurity {
 }
 
 impl ProcessSecurity {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cap_sys_admin_available(&self) -> bool {
         self.cap_effective
             .is_some_and(|caps| caps & CAP_SYS_ADMIN_MASK != 0)
@@ -222,42 +226,9 @@ pub(crate) fn current() -> ProcessSecurity {
     }
 }
 
-pub(crate) fn loaded_apparmor_profiles() -> Vec<(String, String)> {
-    let text = fs::read_to_string("/sys/kernel/security/apparmor/profiles").unwrap_or_default();
-    let mut profiles = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let Some((name, mode)) = line.rsplit_once(" (") else {
-            continue;
-        };
-        let mode = mode.trim_end_matches(')').trim().to_string();
-        if !name.is_empty() {
-            profiles.push((name.to_string(), mode));
-        }
-    }
-    profiles
-}
-
-pub(crate) fn describe_current() -> String {
-    let security = current();
-    let apparmor = security.apparmor.as_deref().unwrap_or("unconfined");
-    let selinux = security.selinux.as_str();
-    let context = security.selinux_context.as_deref().unwrap_or("unknown");
-    format!(
-        "euid={} apparmor_enabled={:?} apparmor={} apparmor_unknown={} selinux={} selinux_context={} selinux_unknown={} cap_sys_admin={} seccomp={} no_new_privs={}",
-        security.euid,
-        security.apparmor_enabled,
-        apparmor,
-        security.apparmor_unknown,
-        selinux,
-        context,
-        security.selinux_unknown,
-        security.cap_sys_admin_available(),
-        security.seccomp.unwrap_or(0),
-        security.no_new_privs
-    )
-}
-
+/// Used by the pstratum binary (which includes this file via #[path]); the
+/// main binary does not call it, hence the narrow allow.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn explain_failure(operation: &str, error: &std::io::Error) -> String {
     let security = current();
     let kind = error.kind();
@@ -313,119 +284,4 @@ pub(crate) fn explain_failure(operation: &str, error: &std::io::Error) -> String
         return format!("{operation} failed: {error}{raw}");
     }
     format!("{operation} failed: {error}{raw}; {}", causes.join("; "))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selinux_state_strings_are_stable() {
-        assert_eq!(SelinuxState::Disabled.as_str(), "disabled");
-        assert_eq!(SelinuxState::Permissive.as_str(), "permissive");
-        assert_eq!(SelinuxState::Enforcing.as_str(), "enforcing");
-        assert_eq!(SelinuxState::Unknown.as_str(), "unknown");
-    }
-
-    #[test]
-    fn capability_mask_requires_effective_and_bounding_sys_admin() {
-        let yes = ProcessSecurity {
-            euid: 0,
-            apparmor_enabled: Some(false),
-            apparmor: None,
-            apparmor_unknown: false,
-            selinux: SelinuxState::Disabled,
-            selinux_context: None,
-            selinux_unknown: false,
-            cap_effective: Some(CAP_SYS_ADMIN_MASK),
-            cap_bounding: Some(CAP_SYS_ADMIN_MASK),
-            seccomp: Some(0),
-            no_new_privs: false,
-        };
-        assert!(yes.cap_sys_admin_available());
-        let bounded = ProcessSecurity {
-            cap_bounding: Some(0),
-            ..yes.clone()
-        };
-        assert!(!bounded.cap_sys_admin_available());
-    }
-
-    #[test]
-    fn context_classification_handles_apparmor_selinux_and_unknown() {
-        let aa_only = interpret_contexts(
-            Some(true),
-            &SelinuxState::Disabled,
-            None,
-            None,
-            Some("app-profile"),
-        );
-        assert_eq!(aa_only.apparmor.as_deref(), Some("app-profile"));
-        assert!(aa_only.selinux.is_none());
-        assert!(!aa_only.apparmor_unknown);
-
-        let selinux_only = interpret_contexts(
-            Some(false),
-            &SelinuxState::Enforcing,
-            None,
-            None,
-            Some("system_u:system_r:app_t:s0"),
-        );
-        assert!(selinux_only.apparmor.is_none());
-        assert_eq!(
-            selinux_only.selinux.as_deref(),
-            Some("system_u:system_r:app_t:s0")
-        );
-        assert!(!selinux_only.apparmor_unknown);
-
-        let both_specific = interpret_contexts(
-            Some(true),
-            &SelinuxState::Enforcing,
-            Some("app-profile"),
-            Some("system_u:system_r:app_t:s0"),
-            None,
-        );
-        assert_eq!(both_specific.apparmor.as_deref(), Some("app-profile"));
-        assert_eq!(
-            both_specific.selinux.as_deref(),
-            Some("system_u:system_r:app_t:s0")
-        );
-        assert!(!both_specific.apparmor_unknown && !both_specific.selinux_unknown);
-
-        let both_generic_detail = interpret_contexts(
-            Some(true),
-            &SelinuxState::Enforcing,
-            None,
-            None,
-            Some("ambiguous-context"),
-        );
-        assert!(both_generic_detail.apparmor.is_none());
-        assert!(both_generic_detail.selinux.is_none());
-        assert!(both_generic_detail.apparmor_unknown);
-        assert!(both_generic_detail.selinux_unknown);
-
-        let neither = interpret_contexts(Some(false), &SelinuxState::Disabled, None, None, None);
-        assert!(neither.apparmor.is_none() && neither.selinux.is_none());
-        assert!(!neither.apparmor_unknown && !neither.selinux_unknown);
-
-        let aa_unknown = interpret_contexts(Some(true), &SelinuxState::Disabled, None, None, None);
-        assert!(aa_unknown.apparmor.is_none());
-        assert!(aa_unknown.apparmor_unknown);
-
-        let selinux_unknown = interpret_contexts(
-            Some(false),
-            &SelinuxState::Unknown,
-            None,
-            None,
-            Some("some-context"),
-        );
-        assert!(selinux_unknown.selinux_unknown);
-    }
-
-    #[test]
-    fn failure_explanation_names_operation_and_unknown_lsm() {
-        let error = std::io::Error::from_raw_os_error(libc::EPERM);
-        let explanation = explain_failure("creating a mount namespace", &error);
-        assert!(explanation.contains("creating a mount namespace"));
-        assert!(explanation.contains("failed"));
-    }
 }

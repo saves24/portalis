@@ -75,7 +75,7 @@ pub(crate) fn socket_filter() -> std::io::Result<Vec<libc::sock_filter>> {
         jump(jset, 0, 1, X32_SYSCALL_BIT),
         ins(ret, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
     ];
-    // syscalls that can create a socket without entering SYS_socket
+    // Sockets created without SYS_socket are denied.
     #[cfg(target_arch = "x86")]
     let denied = vec![
         libc::SYS_io_uring_setup as u32,
@@ -111,9 +111,8 @@ pub(crate) fn socket_filter() -> std::io::Result<Vec<libc::sock_filter>> {
 ///
 /// # Safety
 ///
-/// Must run between fork and exec. `filter` was built before the fork and stays
-/// alive in the child. The filter is installed for this process and its children
-/// and cannot be removed afterwards.
+/// Must run between fork and exec; the filter persists for this process and its
+/// children and cannot be removed.
 pub(crate) fn install_socket_filter(filter: &mut [libc::sock_filter]) -> std::io::Result<()> {
     let program = libc::sock_fprog {
         len: filter.len() as u16,
