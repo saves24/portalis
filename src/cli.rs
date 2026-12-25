@@ -33,22 +33,22 @@ pub(crate) enum Commands {
 
 #[derive(Subcommand)]
 pub(crate) enum ProfileCommand {
-    /// Install one or more packages into application stores
+    /// Install one or more packages
     Install {
         #[arg(value_name = "ARCHIVE", required = true)]
         targets: Vec<String>,
     },
-    /// Upgrade one or more application stores from archives
+    /// Upgrade one or more packages from archives
     Upgrade {
         #[arg(value_name = "ARCHIVE", required = true)]
         targets: Vec<String>,
     },
-    /// Remove an application store by software name
+    /// Remove installed software by name
     Remove {
         #[arg(value_name = "NAME")]
         name: String,
     },
-    /// List application stores
+    /// List installed software
     #[command(alias = "list")]
     Ls,
     /// Show the installed application for a software name
@@ -63,7 +63,7 @@ pub(crate) enum ProfileCommand {
         #[arg(value_name = "VERSION")]
         version: String,
     },
-    /// Remove inactive application stores
+    /// Remove inactive software
     Clean {
         #[arg(long)]
         yes: bool,

@@ -31,7 +31,10 @@ fn trusted_program_in(directories: &[&std::path::Path], name: &str) -> Option<st
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.file_type().is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        if !meta.file_type().is_file()
+            || !crate::util::trusted_owner(meta.uid())
+            || meta.mode() & 0o022 != 0
+        {
             continue;
         }
         let Ok(canonical) = std::fs::canonicalize(&path) else {

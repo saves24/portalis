@@ -321,7 +321,11 @@ pub(crate) fn sync_after_store_change_with(
     activate_generation(paths, &name, generation)?;
     if let Err(error) = crate::profile::host_links::sync(paths) {
         let restore = restore_symlink(&current_path(paths, &name), old_current);
-        let _ = crate::profile::host_links::sync(paths);
+        if let Err(sync_error) = crate::profile::host_links::sync(paths) {
+            crate::util::warn(format_args!(
+                "profile rollback could not restore host links: {sync_error:#}"
+            ));
+        }
         match restore {
             Ok(()) => {
                 // Remove the orphaned newly created generation directory.
@@ -482,7 +486,11 @@ pub(crate) fn switch_generation(paths: &Paths, generation: u64, _lock: &WriteLoc
     activate_generation(paths, &name, generation)?;
     if let Err(error) = crate::profile::host_links::sync(paths) {
         let restore = restore_symlink(&current_path(paths, &name), old_current);
-        let _ = crate::profile::host_links::sync(paths);
+        if let Err(sync_error) = crate::profile::host_links::sync(paths) {
+            crate::util::warn(format_args!(
+                "profile rollback could not restore host links: {sync_error:#}"
+            ));
+        }
         match restore {
             Ok(()) => {
                 return Err(error).context("profile activation was rolled back");

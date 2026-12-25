@@ -5,7 +5,6 @@ use crate::db;
 use crate::json;
 use crate::paths::Paths;
 use crate::resolve::resolve_target;
-use crate::util;
 use crate::util::WriteLock;
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;

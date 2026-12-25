@@ -21,30 +21,6 @@ pub(crate) fn record_runtime_capability(
 }
 
 #[allow(clippy::too_many_arguments)]
-// Used by tests; the non-test binary code paths go through write_manifest_at.
-#[allow(dead_code)]
-pub(crate) fn write_manifest_at_with_host_active(
-    path: &std::path::Path,
-    id: &str,
-    archive_sha256: String,
-    entry: Option<String>,
-    host_entry: Option<String>,
-    plan: &StorePlan,
-    _active: bool,
-) -> Result<()> {
-    write_manifest_at_with_payload_and_fingerprint(
-        path,
-        id,
-        archive_sha256,
-        entry,
-        host_entry,
-        plan,
-        true,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_manifest_at_with_host_payload(
     path: &std::path::Path,
     id: &str,

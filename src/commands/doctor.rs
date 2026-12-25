@@ -55,7 +55,6 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
     check_stores(paths, &mut report);
     check_run_records(paths, &mut report);
     check_profiles(paths, &mut report);
-    check_systemd(paths, &mut report);
     check_sandbox(paths, &mut report);
     check_disk(paths, &mut report);
 
@@ -223,8 +222,6 @@ fn check_layout(paths: &Paths, report: &mut Report) {
     }
 }
 
-fn check_systemd(_paths: &Paths, _report: &mut Report) {}
-
 fn check_runtime(report: &mut Report) {
     match crate::runtime::backend::status() {
         Ok(Some(selection)) => {
@@ -263,8 +260,8 @@ fn check_stores(paths: &Paths, report: &mut Report) {
 }
 
 fn check_run_records(paths: &Paths, report: &mut Report) {
-    use crate::runtime::protocol;
     use crate::store::runtime_status;
+    use crate::store::runtime_status::stale_reason;
     let records = match runtime_status::run_records(paths) {
         Ok(records) => records,
         Err(error) => {
@@ -282,7 +279,7 @@ fn check_run_records(paths: &Paths, report: &mut Report) {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        if let Some(reason) = protocol::stale_reason(record) {
+        if let Some(reason) = stale_reason(record) {
             stale_count += 1;
             report.warn("runtime", format!("stale {name}: {reason}"));
         } else if record.state == "failed" {

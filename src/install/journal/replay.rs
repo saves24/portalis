@@ -16,9 +16,12 @@ pub(crate) fn replay_record(path: &Path, target_root: &Path, backup_root: &Path)
 fn checked_journal(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(path).with_context(|| format!("reading {}", path.display()))?;
-    if !meta.file_type().is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+    if !meta.file_type().is_file()
+        || (meta.uid() != 0 && !crate::util::trusted_owner(meta.uid()))
+        || meta.mode() & 0o022 != 0
+    {
         anyhow::bail!(
-            "journal is not a root-owned regular file: {}",
+            "journal is not owned by root or the current account, or is writable by another account: {}",
             path.display()
         );
     }

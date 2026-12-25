@@ -169,7 +169,8 @@ pub(crate) fn validate_link(target_path: &str, target: &str) -> Result<()> {
     if target.is_empty() || target == "/" {
         bail!("store symlink has an unsafe target: {target_path} -> {target}");
     }
-    let mut resolved = if target.starts_with('/') {
+    let absolute = target.starts_with('/');
+    let mut resolved = if absolute {
         PathBuf::from("/")
     } else {
         path.parent().unwrap_or(Path::new("/")).to_path_buf()
@@ -187,6 +188,29 @@ pub(crate) fn validate_link(target_path: &str, target: &str) -> Result<()> {
             Component::Prefix(_) => {
                 bail!("store symlink has an unsupported target: {target_path} -> {target}")
             }
+        }
+    }
+    if absolute {
+        let text = resolved.to_string_lossy().to_string();
+        let top = text.trim_start_matches('/').split('/').next().unwrap_or("");
+        if !matches!(
+            top,
+            "usr"
+                | "etc"
+                | "opt"
+                | "srv"
+                | "var"
+                | "lib"
+                | "lib32"
+                | "lib64"
+                | "libx32"
+                | "bin"
+                | "sbin"
+        ) {
+            bail!("store symlink target leaves the package tree: {target_path} -> {target}");
+        }
+        if crate::policy::is_reserved_or_sensitive(&text) {
+            bail!("store symlink points at a host-sensitive path: {target_path} -> {target}");
         }
     }
     Ok(())

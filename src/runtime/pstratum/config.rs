@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use super::protocol::{PstratumConfig, PROTOCOL};
+use super::record::{PstratumConfig, PROTOCOL};
 
 pub(super) fn validate_config(config: &PstratumConfig, target: &str) -> Result<()> {
     if config.protocol != PROTOCOL {

@@ -6,8 +6,8 @@ use crate::exec::{validate_execution_plan_mode, ExecutableFormat, ExecutionPlan}
 use crate::inspect::store_library_dirs;
 use crate::isolation;
 use crate::protection;
-use crate::protocol::{self, PstratumConfig};
-use crate::record;
+use crate::protocol;
+use crate::record::{self, PstratumConfig};
 use crate::store_manifest;
 use crate::PENDING_SIGNAL;
 use anyhow::{bail, Context, Result};
@@ -70,15 +70,13 @@ pub(crate) fn run_host_view(
     }
     let metadata = metadata.unwrap_or_default();
     let mut command = if metadata.has_privilege() {
-        if metadata
-            .capabilities
-            .as_ref()
-            .is_some_and(|capabilities| capabilities.rootid != 0)
-        {
-            bail!(
-                "file capability rootid {} is not supported by the initial user namespace",
-                metadata.capabilities.as_ref().unwrap().rootid
-            );
+        if let Some(capabilities) = metadata.capabilities.as_ref() {
+            if capabilities.rootid != 0 {
+                bail!(
+                    "file capability rootid {} is not supported by the initial user namespace",
+                    capabilities.rootid
+                );
+            }
         }
         if let ExecutableFormat::DynamicElf { interpreter } = &format {
             validate_privileged_interpreter(interpreter)?;
@@ -185,7 +183,7 @@ pub(crate) fn run_host_view(
     let child = command.spawn().map_err(|error| {
         anyhow::anyhow!(
             "{}",
-            crate::lsm::explain_failure(&format!("spawning {target}"), &error)
+            super::lsm::explain_failure(&format!("spawning {target}"), &error)
         )
     })?;
     let child_pid = child.id();
@@ -202,7 +200,7 @@ pub(crate) fn run_host_view(
         gid,
     );
     record.protections = protection::protection_labels(limits, privileged_target);
-    if let Err(error) = protocol::write_run_record(&root, &record) {
+    if let Err(error) = record::write_run_record(&root, &record) {
         eprintln!("pstratum: warning: cannot write initial run record: {error}");
     }
 
@@ -221,7 +219,7 @@ pub(crate) fn run_host_view(
                 record.state = "stopped".into();
                 record.reason = Some(format!("stopped by signal SIG{signal}"));
                 record.updated_at_ms = protocol::now_ms();
-                if let Err(error) = protocol::write_run_record(&root, &record) {
+                if let Err(error) = record::write_run_record(&root, &record) {
                     eprintln!("pstratum: warning: cannot write stopped run record: {error}");
                 }
                 continue;
@@ -230,7 +228,7 @@ pub(crate) fn run_host_view(
                 record.state = "running".into();
                 record.reason = None;
                 record.updated_at_ms = protocol::now_ms();
-                if let Err(error) = protocol::write_run_record(&root, &record) {
+                if let Err(error) = record::write_run_record(&root, &record) {
                     eprintln!("pstratum: warning: cannot write running run record: {error}");
                 }
                 continue;
@@ -249,7 +247,7 @@ pub(crate) fn run_host_view(
                     record.reason = Some(format!("exit code {code}"));
                 }
                 record.updated_at_ms = protocol::now_ms();
-                if let Err(error) = protocol::write_run_record(&root, &record) {
+                if let Err(error) = record::write_run_record(&root, &record) {
                     eprintln!("pstratum: warning: cannot write exited run record: {error}");
                 }
                 return Ok(code);
@@ -261,7 +259,7 @@ pub(crate) fn run_host_view(
                 record.signal = Some(signal);
                 record.reason = Some(format!("killed by signal {signal}"));
                 record.updated_at_ms = protocol::now_ms();
-                if let Err(error) = protocol::write_run_record(&root, &record) {
+                if let Err(error) = record::write_run_record(&root, &record) {
                     eprintln!("pstratum: warning: cannot write failed run record: {error}");
                 }
                 unsafe {
@@ -273,7 +271,7 @@ pub(crate) fn run_host_view(
             record.state = "failed".into();
             record.reason = Some(format!("unexpected wait status {status}"));
             record.updated_at_ms = protocol::now_ms();
-            if let Err(error) = protocol::write_run_record(&root, &record) {
+            if let Err(error) = record::write_run_record(&root, &record) {
                 eprintln!("pstratum: warning: cannot write failed run record: {error}");
             }
             return Ok(1);
@@ -289,7 +287,7 @@ pub(crate) fn run_host_view(
         record.state = "failed".into();
         record.reason = Some(format!("waitpid failed: {error}"));
         record.updated_at_ms = protocol::now_ms();
-        if let Err(write_error) = protocol::write_run_record(&root, &record) {
+        if let Err(write_error) = record::write_run_record(&root, &record) {
             eprintln!("pstratum: warning: cannot write failed run record: {write_error}");
         }
         return Err(anyhow::anyhow!(
@@ -328,7 +326,20 @@ pub(super) fn validate_privileged_interpreter(interpreter: &str) -> Result<()> {
             interpreter
         );
     }
-    let metadata = fs::metadata(path)
+    let canonical = fs::canonicalize(path)
+        .with_context(|| format!("host ELF interpreter is missing: {interpreter}"))?;
+    let canonical_text = canonical.to_string_lossy();
+    if !(canonical_text.starts_with("/lib/")
+        || canonical_text.starts_with("/lib64/")
+        || canonical_text.starts_with("/usr/lib/")
+        || canonical_text.starts_with("/usr/lib64/"))
+    {
+        bail!(
+            "refusing privileged target with non-system ELF interpreter: {}",
+            interpreter
+        );
+    }
+    let metadata = fs::metadata(&canonical)
         .with_context(|| format!("host ELF interpreter is missing: {interpreter}"))?;
     if !metadata.is_file() {
         bail!(

@@ -95,8 +95,8 @@ fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<b
             } else {
                 None
             };
-            if *yes {
-                recover_before_write(paths, lock.as_ref().unwrap())?;
+            if let Some(lock) = lock.as_ref() {
+                recover_before_write(paths, lock)?;
             }
             crate::store::clean::clean(paths, *yes, lock.as_ref())?;
             Ok(true)
@@ -202,12 +202,12 @@ fn run() -> Result<()> {
     let paths = Paths::detect()?;
     paths.validate()?;
     if paths.is_user() {
-        say!("scope: user ({})", paths.display_root().display());
+        say!("user scope ({})", paths.display_root().display());
         if user_command_writes(cli.command.as_ref()) && !paths.is_initialized() {
             paths.initialize_user_scope()?;
         }
     } else {
-        say!("scope: system ({})", paths.root.display());
+        say!("system scope ({})", paths.root.display());
         if command_requires_root(cli.command.as_ref()) && !util::is_root() {
             bail!("this command requires root privileges; run it with sudo");
         }

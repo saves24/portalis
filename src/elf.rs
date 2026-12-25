@@ -1,7 +1,6 @@
 //! ELF inspection: dependencies, run paths and the edges recorded for a package.
 
 use anyhow::Result;
-use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -99,8 +98,8 @@ pub(crate) fn elf_info(path: &Path) -> Option<ElfInfo> {
     }
     if !root_owned_without_group_write(&file_metadata) {
         let mut data = Vec::new();
-        let mut reader = &file;
-        reader.read_to_end(&mut data).ok()?;
+        let mut reader = std::io::Read::take(&file, size);
+        std::io::Read::read_to_end(&mut reader, &mut data).ok()?;
         return parse_elf(&data);
     }
     // Read-only private mapping; unmapped before return.

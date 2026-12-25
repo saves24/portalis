@@ -2,11 +2,6 @@
 
 use std::fs;
 
-// Only used by cap_sys_admin_available and the tests below; the main binary
-// reaches it through explain_failure, which pstratum uses.
-#[cfg_attr(not(test), allow(dead_code))]
-const CAP_SYS_ADMIN_MASK: u64 = 1 << 21;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SelinuxState {
     Disabled,
@@ -39,18 +34,6 @@ pub(crate) struct ProcessSecurity {
     pub(crate) cap_bounding: Option<u64>,
     pub(crate) seccomp: Option<u32>,
     pub(crate) no_new_privs: bool,
-}
-
-impl ProcessSecurity {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn cap_sys_admin_available(&self) -> bool {
-        self.cap_effective
-            .is_some_and(|caps| caps & CAP_SYS_ADMIN_MASK != 0)
-            && match self.cap_bounding {
-                Some(caps) => caps & CAP_SYS_ADMIN_MASK != 0,
-                None => true,
-            }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,9 +209,6 @@ pub(crate) fn current() -> ProcessSecurity {
     }
 }
 
-/// Used by the pstratum binary (which includes this file via #[path]); the
-/// main binary does not call it, hence the narrow allow.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn explain_failure(operation: &str, error: &std::io::Error) -> String {
     let security = current();
     let kind = error.kind();
@@ -259,7 +239,13 @@ pub(crate) fn explain_failure(operation: &str, error: &std::io::Error) -> String
             security.selinux.as_str()
         ));
     }
-    if matches!(kind, std::io::ErrorKind::PermissionDenied) && !security.cap_sys_admin_available() {
+    let cap_sys_admin = security
+        .cap_effective
+        .is_some_and(|caps| caps & (1 << 21) != 0)
+        && security
+            .cap_bounding
+            .is_none_or(|caps| caps & (1 << 21) != 0);
+    if matches!(kind, std::io::ErrorKind::PermissionDenied) && !cap_sys_admin {
         causes.push(
             "CAP_SYS_ADMIN is unavailable in CapEff/CapBnd; a systemd CapabilityBoundingSet= or store restriction prevents mount-namespace setup"
                 .to_string(),

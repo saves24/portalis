@@ -12,6 +12,7 @@ use super::payload;
 use super::plan::{self, PackageMetadata, StorePlan};
 use super::root;
 use crate::paths::Paths;
+use crate::progress;
 use crate::util::WriteLock;
 
 mod entries;
@@ -59,8 +60,14 @@ pub(crate) fn install(
         &staging.path().join("root"),
         paths.is_user(),
     )?;
+    if progress::store_flow_active() {
+        progress::enter_phase(2);
+    }
     let lifecycle =
         crate::store::lifecycle::inspect_debian(archive, &metadata.name, &metadata.version)?;
+    if progress::store_flow_active() {
+        progress::enter_phase(3);
+    }
     plan.package_lifecycle = vec![lifecycle];
     finalize(paths, &staging, archive_sha256, plan, mode, _lock)
 }
@@ -104,6 +111,9 @@ fn finalize(
     );
     let entry = find_entry(&plan);
     let commit_started = std::time::Instant::now();
+    if progress::store_flow_active() {
+        progress::enter_phase(4);
+    }
     let installed = publish_store(paths, staging, id, archive_sha256, plan, entry, _lock)?;
     crate::say!(
         "lifecycle timing transaction commit {}ms",

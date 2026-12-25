@@ -74,6 +74,7 @@ pub fn sha256_file_handle(file: &mut std::fs::File) -> Result<String> {
             break;
         }
         hasher.update(&buf[..n]);
+        crate::progress::tick();
     }
     file.seek(SeekFrom::Start(0))?;
     Ok(hex(&hasher.finalize()))
@@ -105,15 +106,22 @@ pub fn set_quiet(quiet: bool) {
     QUIET.store(quiet, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Answers whether progress notes are suppressed.
+pub(crate) fn is_quiet() -> bool {
+    QUIET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One line about what a command is doing.
 pub fn note(text: &str) {
     if !QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::progress::pause_for_output();
         eprintln!("{text}");
     }
 }
 
 /// Reports a recoverable problem; always printed, even with `--quiet`.
 pub fn warn(arguments: std::fmt::Arguments<'_>) {
+    crate::progress::pause_for_output();
     eprintln!("warning: {arguments}");
 }
 
@@ -127,12 +135,23 @@ pub(crate) fn is_root() -> bool {
     running_as_root()
 }
 
+/// Root, or the invoking account when running unprivileged (user scope).
+pub(crate) fn trusted_owner(uid: u32) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    let euid = unsafe { libc::geteuid() };
+    euid != 0 && uid == euid
+}
+
 /// Refuses to fork when other threads are running.
 pub(crate) fn require_single_threaded() -> anyhow::Result<()> {
-    let count = std::fs::read_dir("/proc/self/task")
-        .context("counting process threads in /proc/self/task")?
-        .count();
-    require_single_threaded_with_count(count)
+    {
+        let count = std::fs::read_dir("/proc/self/task")
+            .context("counting process threads in /proc/self/task")?
+            .count();
+        require_single_threaded_with_count(count)
+    }
 }
 
 fn require_single_threaded_with_count(count: usize) -> anyhow::Result<()> {

@@ -3,7 +3,6 @@
 #[path = "../../file_capability.rs"]
 mod file_capability;
 #[path = "../../lsm.rs"]
-#[allow(dead_code)]
 mod lsm;
 #[path = "../../pax.rs"]
 mod pax;

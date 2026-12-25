@@ -60,6 +60,7 @@ fn prepare_build(
     let creds = build_user();
     let fs_creds = unpack_user();
     let srcdir = unpack_source(recipe, source, work, fs_creds, log)?;
+    crate::progress::enter_phase(2);
     let stage = prepare_stage(work, creds)?;
     Ok(PreparedBuild {
         srcdir,
@@ -201,6 +202,7 @@ pub(crate) fn build(request: BuildRequest<'_>) -> Result<BuildOutcome> {
     let workspace = open_workspace(paths, &log_path, &mut log)?;
     let scrub_paths = workspace.scrub_paths;
     let scrub_map = &workspace.scrub_map;
+    crate::progress::enter_phase(1);
     if recipe.source.kind == "binary" {
         return build_binary(BinaryJob {
             recipe,
@@ -235,7 +237,9 @@ pub(crate) fn build(request: BuildRequest<'_>) -> Result<BuildOutcome> {
     );
     compiler_envs(&mut envs, scrub_paths, workspace.dir.path());
     refresh_makeflags(&mut envs);
+    crate::progress::enter_phase(3);
     execute_build(recipe, &prepared, &envs, &rpath_entries, &mut log)?;
+    crate::progress::enter_phase(4);
     let mut allowed = vec![planned_store.clone()];
     allowed.extend(dep_stores.iter().cloned());
     check_scrubbed(&prepared.stage, scrub_paths, scrub_map, &allowed)?;

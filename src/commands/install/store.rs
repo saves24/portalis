@@ -1,5 +1,6 @@
 use super::report;
 use super::*;
+use crate::progress::{self, Kind};
 use crate::util::WriteLock;
 use std::path::{Path, PathBuf};
 
@@ -276,6 +277,12 @@ fn install_source_store_mode(
     upgrade: bool,
     _lock: &WriteLock,
 ) -> Result<()> {
+    let guard = if progress::active() {
+        None
+    } else {
+        let (name, version) = progress::identity_from_path(&target);
+        Some(progress::start(&name, &version, paths.is_user()))
+    };
     let ResolvedInstall {
         name: _name,
         mut recipe,
@@ -285,6 +292,14 @@ fn install_source_store_mode(
         archive_sha256,
         archive_copy: _archive_copy,
     } = resolve_install(paths, &target)?;
+    if let Some(guard) = &guard {
+        let kind = if recipe.source.kind == "binary" {
+            Kind::Prebuilt
+        } else {
+            Kind::Source
+        };
+        guard.set_identity(&recipe.package.name, &recipe.package.version, kind);
+    }
     if upgrade {
         ensure_store_upgrade(
             paths,
@@ -295,10 +310,6 @@ fn install_source_store_mode(
     }
     let dep_stores = dependency_stores(paths, &recipe, db, _lock)?;
     json::phase("build", &recipe.package.name, &recipe.package.version);
-    util::note(&format!(
-        "building {} {} with {} for an application store",
-        recipe.package.name, recipe.package.version, recipe.build.system
-    ));
     let outcome = build::build(build::BuildRequest {
         recipe: &recipe,
         recipe_path: &recipe_path,
@@ -308,6 +319,9 @@ fn install_source_store_mode(
         dep_stores: &dep_stores,
         db,
     })?;
+    if guard.is_some() {
+        progress::enter_phase(4);
+    }
     if recipe.source.kind == "source" && recipe.package.depends.is_empty() {
         match detect_runtime_dependencies(paths, &outcome) {
             Ok(detected) => {
@@ -349,7 +363,16 @@ fn install_source_store_mode(
     }
     let host = source_store_host(paths);
     let installed = crate::store::source::install(paths, &recipe, &outcome, host.as_ref(), _lock)?;
+    if let Some(guard) = &guard {
+        guard.finish();
+    }
     report::report_store(paths, &installed);
+    if let Some(guard) = &guard {
+        guard.success(
+            &installed.plan.metadata.name,
+            &installed.plan.metadata.version,
+        );
+    }
     json::done(serde_json::json!({
         "kind": "store",
         "store": crate::store::layout::selector(&installed.plan.metadata.name, &installed.id),
@@ -411,13 +434,35 @@ fn install_store_archive_with_digest(
 /// Installs a prebuilt store archive. The caller has already checked
 /// `is_store_archive`, taken the state lock and recovered pending work.
 pub(crate) fn install_store_archive(paths: &Paths, target: &str, _lock: &WriteLock) -> Result<()> {
+    let guard = if progress::active() {
+        None
+    } else {
+        let (name, version) = progress::identity_from_path(target);
+        Some(progress::start(&name, &version, paths.is_user()))
+    };
     let original = std::path::Path::new(target);
     let input = private_store_copy(original)?;
     let archive = input.archive.as_path();
     let digest = crate::integrity::inspect_named(archive, original)?.sha256;
+    if guard.is_some() {
+        progress::enter_phase(1);
+        progress::set_store_flow(true);
+    }
     let mode = crate::store::lifecycle::LifecycleMode::Install;
     let installed = install_store_archive_with_digest(paths, archive, &digest, &mode, _lock)?;
+    if guard.is_some() {
+        progress::set_store_flow(false);
+    }
+    if let Some(guard) = &guard {
+        guard.finish();
+    }
     report::report_store(paths, &installed);
+    if let Some(guard) = &guard {
+        guard.success(
+            &installed.plan.metadata.name,
+            &installed.plan.metadata.version,
+        );
+    }
     Ok(())
 }
 
@@ -507,7 +552,7 @@ fn choose_store_for_upgrade(paths: &Paths, name: &str) -> Result<crate::store::l
         .filter(|entry| entry.manifest.plan.metadata.name == name)
         .collect();
     if entries.is_empty() {
-        bail!("{name} is not installed as an application store; install it first");
+        bail!("{name} is not installed; install it first");
     }
     if let Some(active) = crate::store::layout::active_id(paths, name)? {
         if let Some(entry) = entries.iter().find(|entry| entry.id == active) {
@@ -563,10 +608,20 @@ fn ensure_store_upgrade(
 }
 
 pub(crate) fn upgrade_store_archive(paths: &Paths, target: &str, _lock: &WriteLock) -> Result<()> {
+    let guard = if progress::active() {
+        None
+    } else {
+        let (name, version) = progress::identity_from_path(target);
+        Some(progress::start(&name, &version, paths.is_user()))
+    };
     let original = std::path::Path::new(target);
     let input = private_store_copy(original)?;
     let archive = input.archive.as_path();
     let digest = crate::integrity::inspect_named(archive, original)?.sha256;
+    if guard.is_some() {
+        progress::enter_phase(1);
+        progress::set_store_flow(true);
+    }
     let metadata = crate::store::install::archive_metadata(archive)?;
     let current = ensure_store_upgrade(paths, &metadata.name, &metadata.version, &digest)?;
     if let Some(lifecycle) = current.manifest.plan.package_lifecycle.first() {
@@ -587,7 +642,19 @@ pub(crate) fn upgrade_store_archive(paths: &Paths, target: &str, _lock: &WriteLo
         old_version: current.manifest.plan.metadata.version.clone(),
     };
     let installed = install_store_archive_with_digest(paths, archive, &digest, &mode, _lock)?;
+    if guard.is_some() {
+        progress::set_store_flow(false);
+    }
+    if let Some(guard) = &guard {
+        guard.finish();
+    }
     report::report_store(paths, &installed);
+    if let Some(guard) = &guard {
+        guard.success(
+            &installed.plan.metadata.name,
+            &installed.plan.metadata.version,
+        );
+    }
     Ok(())
 }
 

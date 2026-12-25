@@ -203,6 +203,7 @@ pub(super) struct LinkWalk {
     frames: Vec<LinkFrame>,
     pending: VecDeque<LinkPart>,
     expansions: usize,
+    owner: u32,
 }
 
 impl LinkWalk {
@@ -229,7 +230,8 @@ pub(super) fn resolve_target_root(
     };
     let root_is_absolute = root == Path::new("/");
     let root_meta = stat_fd(root_fd.as_raw_fd())?;
-    trusted_directory(&root_meta, &root)?;
+    let owner = root_meta.st_uid;
+    trusted_directory(&root_meta, &root, owner)?;
 
     let mut pending = VecDeque::new();
     if absolute {
@@ -269,6 +271,7 @@ pub(super) fn resolve_target_root(
         frames: Vec::new(),
         pending,
         expansions: 0,
+        owner,
     })
 }
 
@@ -296,10 +299,10 @@ pub(super) fn walk_target_components(walk: &mut LinkWalk) -> Result<()> {
                 };
                 let path = frame_path(&walk.root, &walk.frames, &name);
                 if is_symlink(&stat) {
-                    check_component_trust(ComponentTrust::Link, &stat, &path)?;
+                    check_component_trust(ComponentTrust::Link, &stat, &path, walk.owner)?;
                     expand_symlink_frames(walk, dir, &name_c, &path)?;
                 } else if is_directory(&stat) {
-                    check_component_trust(ComponentTrust::Directory, &stat, &path)?;
+                    check_component_trust(ComponentTrust::Directory, &stat, &path, walk.owner)?;
                     let next_dir = open_directory_at(dir, &name_c)?;
                     walk.frames.push(LinkFrame {
                         name,
@@ -312,7 +315,7 @@ pub(super) fn walk_target_components(walk: &mut LinkWalk) -> Result<()> {
                             path.display()
                         );
                     }
-                    check_component_trust(ComponentTrust::Final, &stat, &path)?;
+                    check_component_trust(ComponentTrust::Final, &stat, &path, walk.owner)?;
                     walk.frames.push(LinkFrame { name, dir: None });
                 }
             }
@@ -341,7 +344,8 @@ fn expand_symlink_frames(
         walk.root = PathBuf::from("/");
         walk.root_fd = open_directory(&walk.root)?;
         let meta = stat_fd(walk.root_fd.as_raw_fd())?;
-        trusted_directory(&meta, &walk.root)?;
+        walk.owner = meta.st_uid;
+        trusted_directory(&meta, &walk.root, walk.owner)?;
         walk.frames.clear();
         walk.root_is_absolute = true;
     }

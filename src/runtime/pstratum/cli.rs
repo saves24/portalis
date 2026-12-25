@@ -1,6 +1,6 @@
 //! Argument parsing, config reading and link resolution.
 
-use super::{protocol::PstratumConfig, CONFIG_FD, MAX_CONFIG};
+use super::{record::PstratumConfig, CONFIG_FD, MAX_CONFIG};
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Component, Path, PathBuf};

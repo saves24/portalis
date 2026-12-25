@@ -279,6 +279,23 @@ fn run_cargo(step: BuildStep<'_>) -> Result<()> {
 pub(crate) fn run_build_steps(step: BuildStep<'_>) -> Result<()> {
     util::set_jobs(parallel_jobs());
     let system = step.recipe.build.system.clone();
+    let total = match system.as_str() {
+        "autotools" => {
+            let needs_autoreconf = !step.srcdir.join("configure").is_file()
+                && step.srcdir.join("configure.ac").is_file();
+            if needs_autoreconf {
+                4
+            } else {
+                3
+            }
+        }
+        "meson" | "cmake" => 3,
+        "cargo" => 2,
+        "python" | "go" => 1,
+        "custom" => step.recipe.build.args.len(),
+        _ => 0,
+    };
+    crate::progress::set_steps(total);
     match system.as_str() {
         "autotools" => run_autotools(step),
         "meson" => run_meson(step),

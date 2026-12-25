@@ -3,30 +3,30 @@
 use anyhow::{bail, Result};
 use std::path::Path;
 
-pub(super) fn trusted_directory(stat: &libc::stat, path: &Path) -> Result<()> {
-    if stat.st_uid != 0 || stat.st_mode & 0o022 != 0 {
+pub(super) fn trusted_directory(stat: &libc::stat, path: &Path, owner: u32) -> Result<()> {
+    if stat.st_uid != owner || stat.st_mode & 0o022 != 0 {
         bail!(
-            "link target passes through a directory writable by another account: {}",
+            "link target passes through a directory owned or writable by another account: {}",
             path.display()
         );
     }
     Ok(())
 }
 
-pub(super) fn trusted_final(stat: &libc::stat, path: &Path) -> Result<()> {
-    if stat.st_uid != 0 || stat.st_mode & 0o022 != 0 {
+pub(super) fn trusted_final(stat: &libc::stat, path: &Path, owner: u32) -> Result<()> {
+    if stat.st_uid != owner || stat.st_mode & 0o022 != 0 {
         bail!(
-            "link target is writable by another account: {}",
+            "link target is owned or writable by another account: {}",
             path.display()
         );
     }
     Ok(())
 }
 
-pub(super) fn trusted_link(stat: &libc::stat, path: &Path) -> Result<()> {
-    if stat.st_uid != 0 {
+pub(super) fn trusted_link(stat: &libc::stat, path: &Path, owner: u32) -> Result<()> {
+    if stat.st_uid != owner {
         bail!(
-            "link target passes through a link not owned by root: {}",
+            "link target passes through a link not owned by the trusted account: {}",
             path.display()
         );
     }
@@ -44,11 +44,12 @@ pub(super) fn check_component_trust(
     kind: ComponentTrust,
     stat: &libc::stat,
     path: &Path,
+    owner: u32,
 ) -> Result<()> {
     match kind {
-        ComponentTrust::Link => trusted_link(stat, path),
-        ComponentTrust::Directory => trusted_directory(stat, path),
-        ComponentTrust::Final => trusted_final(stat, path),
+        ComponentTrust::Link => trusted_link(stat, path, owner),
+        ComponentTrust::Directory => trusted_directory(stat, path, owner),
+        ComponentTrust::Final => trusted_final(stat, path, owner),
     }
 }
 

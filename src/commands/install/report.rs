@@ -28,7 +28,8 @@ pub(super) fn report_store(paths: &Paths, installed: &crate::store::install::Ins
         crate::store::layout::root(paths, &installed.id).display()
     );
     if let Some(entry) = &installed.entry {
-        say!("entry     {}", crate::store::layout::printable(entry));
+        let actual = paths.under_path(std::path::Path::new(entry));
+        say!("entry     {}", actual.display());
     }
     let runtime_reasons = crate::store::runtime_status::unavailable_reasons(paths, &installed.plan);
     if !runtime_reasons.is_empty() {

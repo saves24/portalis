@@ -118,6 +118,7 @@ fn wait_for_unpack(pid: libc::pid_t, log: &mut std::fs::File) -> Result<()> {
                 util::build_timeout_seconds()
             );
         }
+        crate::progress::tick();
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {

@@ -17,6 +17,11 @@ use walk::{
     walk_target_components,
 };
 
+/// True when a package path names a host-sensitive or manager location.
+pub(crate) fn is_reserved_or_sensitive(path: &str) -> bool {
+    targets::is_forbidden_package_path(path)
+}
+
 /// Validates a manifest against the live root it will be installed into.
 pub fn validate_at(recipe: &Recipe, outcome: &BuildOutcome, target_root: &Path) -> Result<()> {
     for file in &outcome.manifest.files {

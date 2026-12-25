@@ -28,6 +28,7 @@ pub(crate) mod policy;
 pub mod portalisd;
 pub(crate) mod proc;
 pub(crate) mod profile;
+pub(crate) mod progress;
 pub(crate) mod recipe;
 pub(crate) mod resolve;
 pub(crate) mod runtime;

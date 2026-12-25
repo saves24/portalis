@@ -39,7 +39,7 @@ pub fn run_logged_as(
     credentials: Option<(u32, u32)>,
     policy: Option<&SandboxPolicy>,
 ) -> Result<()> {
-    run_logged_with(
+    let result = run_logged_with(
         CommandSpec {
             program,
             args,
@@ -52,7 +52,11 @@ pub fn run_logged_as(
         policy,
         true,
         None,
-    )
+    );
+    if result.is_ok() {
+        crate::progress::advance_step();
+    }
+    result
 }
 
 fn run_logged_with(
@@ -236,7 +240,7 @@ fn resolve_program(program: &str) -> Result<String> {
             }
             let meta = std::fs::metadata(directory)
                 .with_context(|| format!("reading the directory {}", directory.display()))?;
-            if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            if !crate::util::trusted_owner(meta.uid()) || meta.mode() & 0o022 != 0 {
                 bail!(
                     "refusing to run a build helper from {}: {} is writable by another account",
                     path.display(),
@@ -258,7 +262,8 @@ fn resolve_program(program: &str) -> Result<String> {
         if !meta.is_file() {
             continue;
         }
-        if !allow_untrusted && (meta.uid() != 0 || meta.mode() & 0o022 != 0) {
+        if !allow_untrusted && (!crate::util::trusted_owner(meta.uid()) || meta.mode() & 0o022 != 0)
+        {
             bail!(
                 "refusing to run {program} from {}: it is not a root-owned, non-writable file",
                 candidate.display()
@@ -270,7 +275,7 @@ fn resolve_program(program: &str) -> Result<String> {
                 .with_context(|| format!("resolving {}", candidate.display()))?;
             let resolved = std::fs::metadata(&canonical)
                 .with_context(|| format!("reading {}", canonical.display()))?;
-            if resolved.uid() != 0 || resolved.mode() & 0o022 != 0 {
+            if !crate::util::trusted_owner(resolved.uid()) || resolved.mode() & 0o022 != 0 {
                 bail!(
                     "refusing to run {program} from {}: resolved target is not root-owned and non-writable",
                     canonical.display()
@@ -370,6 +375,7 @@ fn wait_for_child(
                 redact_args(args).join(" ")
             );
         }
+        crate::progress::tick();
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
@@ -425,6 +431,7 @@ fn stop_tree(child: &mut std::process::Child) -> Result<std::process::ExitStatus
                             .context("the child was already reaped before cleanup");
                     }
                 }
+                crate::progress::tick();
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
@@ -440,8 +447,6 @@ fn stop_tree(child: &mut std::process::Child) -> Result<std::process::ExitStatus
     child.wait().context("reaping a stopped child")
 }
 
-/// Runs a program as an unprivileged user and captures its output, for steps
-/// whose result has to be inspected before the next one runs.
 fn is_path_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'~' | b'+')
 }

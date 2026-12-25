@@ -315,6 +315,7 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
         bail!("binary stage became a symlink; refusing to package it");
     }
     unwrap_single_directory(&stage)?;
+    crate::progress::enter_phase(2);
     let analysis = match crate::archive_analysis::analyze_stage(&stage, &recipe.package.name) {
         Ok(analysis) => Some(analysis),
         Err(error) => {
@@ -343,9 +344,12 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
         )?;
         crate::archive_analysis::apply_layout(&stage, analysis)?;
     }
+    crate::progress::enter_phase(3);
+    crate::progress::set_steps(4);
     // rewrite absolute link targets into the tree, keep the rest
     close_absolute_links_at(&stage, &paths.target_root())?;
     validate_tree_links(&stage, true)?;
+    crate::progress::advance_step();
     if let Some(name) = store::wrapper_directory(&stage)? {
         let warning = format!(
             "the archive is wrapped in a single directory ({name}); the command entry may be missing and the software may not run"
@@ -360,10 +364,12 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
     if collect_files(&stage)?.is_empty() && collect_dirs(&stage)?.is_empty() {
         bail!("binary package contains no files or directories");
     }
+    crate::progress::advance_step();
     let store_path =
         paths.package_store_path(&recipe.package.name, &recipe.package.version, recipe_sha);
     let (setuid, setgid): (&[String], &[String]) = (&recipe.install.setuid, &recipe.install.setgid);
     let files = store::place_store(&stage, &store_path, recipe_sha, setuid, setgid, paths)?;
+    crate::progress::advance_step();
     if bare_elf {
         store::mark_store_only(&store_path)?;
     }
@@ -371,6 +377,7 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
     let manifest = BuildManifest::prebuilt(recipe, recipe_sha, source_sha, files)
         .with_dirs(dirs)
         .with_archive_sha256(archive_sha256);
+    crate::progress::advance_step();
     writeln!(
         log,
         "binary {}\nstore {}\nfiles {}\nmanifest {}\n",
