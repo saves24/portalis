@@ -5,8 +5,19 @@ use crate::util::WriteLock;
 
 /// Removes an application store. The caller has already taken the state
 /// lock and recovered pending work.
-pub(crate) fn store_remove(name: &str, paths: &Paths, _lock: &WriteLock) -> Result<()> {
-    if name == "all" {
+pub(crate) fn store_remove(
+    name: Option<&str>,
+    all: bool,
+    paths: &Paths,
+    _lock: &WriteLock,
+) -> Result<()> {
+    match (name, all) {
+        (None, true) => {}
+        (Some(_), false) => {}
+        (None, false) => bail!("provide a software name or use --all"),
+        (Some(_), true) => bail!("--all conflicts with a software name"),
+    }
+    if all {
         let removed = crate::store::remove::remove_all(paths, _lock)?;
         if removed.is_empty() {
             say!("no stores");
@@ -15,6 +26,7 @@ pub(crate) fn store_remove(name: &str, paths: &Paths, _lock: &WriteLock) -> Resu
         }
         return Ok(());
     }
+    let name = name.expect("checked above");
     if name.contains('@') {
         bail!("use the software name without a selector");
     }

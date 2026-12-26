@@ -4,42 +4,28 @@
 //! following package-created symlinks.
 
 use anyhow::{bail, Context, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::path::Path;
+
+use crate::archive::fd::{apply_metadata_fd, create_symlink_at, open_root};
 
 const HEADER: usize = 110;
 const MAX_MEMBERS: usize = 1_000_000;
 
-fn create_directory(path: &Path, mode: u32, directories: &mut Vec<(PathBuf, u32)>) -> Result<()> {
-    super::ensure_directory_path(path)?;
-    // Keep the directory traversable until its members are in place. The
-    // archive's mode is applied after extraction, with identity-changing bits
-    // removed; a 0555 directory cannot receive its own contents.
-    directories.push((path.to_path_buf(), mode & 0o1777));
-    Ok(())
-}
-
-fn apply_directory_modes(directories: &mut [(PathBuf, u32)]) -> Result<()> {
-    // Deepest directories first, matching the tar extractor.
-    directories.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
-    for (path, mode) in directories.iter() {
-        let mode = if mode & 0o777 == 0 { 0o755 } else { *mode };
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-            .with_context(|| format!("setting permissions on {}", path.display()))?;
-    }
-    Ok(())
-}
-
 pub(crate) fn extract_cpio<R: Read>(reader: &mut R, root: &Path) -> Result<usize> {
+    use crate::tar::extract::{ensure_dirs, open_member_at};
+
+    let root_file = open_root(root)?;
+    let root_fd = root_file.as_raw_fd();
     let mut members = 0usize;
     let mut unpacked: u64 = 0;
-    let mut hardlinks: BTreeMap<(u32, u32, u32), PathBuf> = BTreeMap::new();
-    let mut pending_hardlinks: BTreeMap<(u32, u32, u32), Vec<PathBuf>> = BTreeMap::new();
-    let mut symlinks = BTreeSet::new();
-    let mut directories: Vec<(PathBuf, u32)> = Vec::new();
-    let mut directory_metadata: Vec<(PathBuf, u32, u32, u32)> = Vec::new();
+    // Hardlink bookkeeping is keyed by inode and stores the member's parts.
+    let mut hardlinks: BTreeMap<(u32, u32, u32), Vec<String>> = BTreeMap::new();
+    let mut pending_hardlinks: BTreeMap<(u32, u32, u32), Vec<Vec<String>>> = BTreeMap::new();
+    let mut directories: Vec<(Vec<String>, u32)> = Vec::new();
+    let mut directory_metadata: Vec<(Vec<String>, u32, u32, u32)> = Vec::new();
     let mut first = true;
     loop {
         let mut header = [0u8; HEADER];
@@ -97,27 +83,16 @@ pub(crate) fn extract_cpio<R: Read>(reader: &mut R, root: &Path) -> Result<usize
         if parts.is_empty() {
             bail!("cpio member has no usable path: {name:?}");
         }
-        if parts
-            .iter()
-            .take(parts.len() - 1)
-            .scan(String::new(), |prefix, part| {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(part);
-                Some(prefix.clone())
-            })
-            .any(|prefix| symlinks.contains(&prefix))
-        {
-            bail!("cpio member traverses a package-created symlink: {name:?}");
-        }
+        let (name, dirs) = parts.split_last().expect("parts checked above");
+        let dir_fd = ensure_dirs(root_fd, dirs)?;
+        let name_c = std::ffi::CString::new(name.as_str())?;
         let relative = parts.join("/");
-        let path = root.join(&relative);
         let kind = mode & 0o170000;
         match kind {
             0o040000 => {
-                create_directory(&path, mode, &mut directories)?;
-                directory_metadata.push((path.clone(), uid, gid, mtime));
+                crate::archive::directory::create_directory_at(dir_fd.as_raw_fd(), &name_c)?;
+                directories.push((parts.clone(), mode & 0o1777));
+                directory_metadata.push((parts.clone(), uid, gid, mtime));
                 if filesize > 0 {
                     copy_exact(reader, &mut std::io::sink(), filesize)?;
                     skip_padding(reader, filesize as usize)?;
@@ -128,47 +103,49 @@ pub(crate) fn extract_cpio<R: Read>(reader: &mut R, root: &Path) -> Result<usize
                 let is_hardlink = nlink > 1;
                 let key = (devmajor, devminor, inode);
                 if is_hardlink && data_size == 0 {
-                    if let Some(target) = hardlinks.get(&key) {
-                        if let Some(parent) = path.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        std::fs::hard_link(target, &path)
-                            .with_context(|| format!("creating hardlink {}", path.display()))?;
+                    if let Some(target) = hardlinks.get(&key).cloned() {
+                        link_at_anchored(root_fd, &target, dir_fd.as_raw_fd(), &name_c)?;
                     } else {
                         // cpio may list the zero-data hardlink before the
                         // member that carries the content. Keep a placeholder
                         // and replace it when that member arrives.
-                        if let Some(parent) = path.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        let file = std::fs::OpenOptions::new()
-                            .create_new(true)
-                            .write(true)
-                            .open(&path)
-                            .with_context(|| format!("creating {}", path.display()))?;
-                        file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
-                        pending_hardlinks.entry(key).or_default().push(path);
+                        let fd = open_member_at(dir_fd.as_raw_fd(), &name_c)?;
+                        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                        apply_metadata_fd(file.as_raw_fd(), mode & 0o777, None, None, None)?;
+                        drop(file);
+                        pending_hardlinks
+                            .entry(key)
+                            .or_default()
+                            .push(parts.clone());
                     }
                 } else {
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let mut file = std::fs::OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .open(&path)
-                        .with_context(|| format!("creating {}", path.display()))?;
+                    let fd = open_member_at(dir_fd.as_raw_fd(), &name_c)?;
+                    // Safety: fd came from open_member_at just above and is owned here.
+                    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
                     copy_exact(reader, &mut file, data_size)?;
-                    file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
-                    apply_metadata(&path, uid, gid, mtime, false)?;
+                    apply_metadata_fd(
+                        file.as_raw_fd(),
+                        mode & 0o777,
+                        Some(uid),
+                        Some(gid),
+                        Some(mtime),
+                    )?;
                     if is_hardlink {
                         for pending in pending_hardlinks.remove(&key).unwrap_or_default() {
-                            let _ = std::fs::remove_file(&pending);
-                            std::fs::hard_link(&path, &pending).with_context(|| {
-                                format!("linking pending hardlink {}", pending.display())
-                            })?;
+                            let (pending_name, pending_dirs) =
+                                pending.split_last().ok_or_else(|| {
+                                    anyhow::anyhow!("cpio pending hardlink has no path")
+                                })?;
+                            let pending_dir_fd = ensure_dirs(root_fd, pending_dirs)?;
+                            let pending_c = std::ffi::CString::new(pending_name.as_str())?;
+                            link_at_anchored(
+                                root_fd,
+                                &parts,
+                                pending_dir_fd.as_raw_fd(),
+                                &pending_c,
+                            )?;
                         }
-                        hardlinks.insert(key, path);
+                        hardlinks.insert(key, parts.clone());
                     }
                 }
                 skip_padding(reader, filesize as usize)?;
@@ -182,13 +159,16 @@ pub(crate) fn extract_cpio<R: Read>(reader: &mut R, root: &Path) -> Result<usize
                 skip_padding(reader, filesize as usize)?;
                 let target = std::str::from_utf8(&target)
                     .map_err(|_| anyhow::anyhow!("cpio symlink target is not UTF-8"))?;
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::os::unix::fs::symlink(target, &path)
-                    .with_context(|| format!("creating symlink {}", path.display()))?;
-                apply_metadata(&path, uid, gid, mtime, true)?;
-                symlinks.insert(relative);
+                // Safety: create_symlink_at only reads the strings and descriptor.
+                create_symlink_at(
+                    dir_fd.as_raw_fd(),
+                    &name_c,
+                    &relative,
+                    target,
+                    Some(uid),
+                    Some(gid),
+                    Some(mtime),
+                )?;
             }
             _ => bail!("cpio member {name:?} has an unsupported file type"),
         }
@@ -201,19 +181,96 @@ pub(crate) fn extract_cpio<R: Read>(reader: &mut R, root: &Path) -> Result<usize
         if paths.len() > 1 {
             let target = paths[0].clone();
             for link in paths.iter().skip(1) {
-                if std::fs::symlink_metadata(link).is_ok() {
-                    std::fs::remove_file(link)?;
-                }
-                std::fs::hard_link(&target, link)?;
+                let (link_name, link_dirs) = link.split_last().expect("pending hardlink has parts");
+                let link_dir_fd = ensure_dirs(root_fd, link_dirs)?;
+                let link_c = std::ffi::CString::new(link_name.as_str())?;
+                link_at_anchored(root_fd, &target, link_dir_fd.as_raw_fd(), &link_c)?;
             }
         }
     }
-    apply_directory_modes(&mut directories)?;
-    directory_metadata.sort_by_key(|(path, _, _, _)| std::cmp::Reverse(path.components().count()));
-    for (path, uid, gid, mtime) in directory_metadata {
-        apply_metadata(&path, uid, gid, mtime, false)?;
+    // Directory modes and metadata are applied after their members are in
+    // place, deepest first.
+    directory_metadata.sort_by_key(|(parts, _, _, _)| std::cmp::Reverse(parts.len()));
+    for (parts, uid, gid, mtime) in directory_metadata {
+        let fd = ensure_dirs(root_fd, &parts)?;
+        let mode = directories
+            .iter()
+            .find(|(dir_parts, _)| *dir_parts == parts)
+            .map(|(_, mode)| if *mode & 0o777 == 0 { 0o755 } else { *mode })
+            .unwrap_or(0o755);
+        apply_metadata_fd(fd.as_raw_fd(), mode, Some(uid), Some(gid), Some(mtime))?;
     }
+    drop(root_file);
     Ok(members)
+}
+
+/// Creates a hardlink to `target` (relative parts) inside `dir_fd` under
+/// `name`, replacing an entry that already holds the name.
+fn link_at_anchored(
+    root_fd: std::os::fd::RawFd,
+    target: &[String],
+    dir_fd: std::os::fd::RawFd,
+    name: &std::ffi::CString,
+) -> Result<()> {
+    use crate::tar::extract::ensure_dirs;
+
+    let (target_name, target_dirs) = target
+        .split_last()
+        .ok_or_else(|| anyhow::anyhow!("cpio hardlink has no target"))?;
+    let target_dir_fd = ensure_dirs(root_fd, target_dirs)?;
+    let target_c = std::ffi::CString::new(target_name.as_str())?;
+    // Only regular files may be hard-linked.
+    // Safety: a zeroed stat is a valid buffer for fstatat to fill in.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // Safety: fstatat only writes into the provided buffer.
+    let rc = unsafe {
+        libc::fstatat(
+            target_dir_fd.as_raw_fd(),
+            target_c.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        bail!("cpio hardlink target is not a regular file");
+    }
+    // Safety: linkat only reads its arguments.
+    let rc = unsafe {
+        libc::linkat(
+            target_dir_fd.as_raw_fd(),
+            target_c.as_ptr(),
+            dir_fd,
+            name.as_ptr(),
+            0,
+        )
+    };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error.into());
+        }
+        // Safety: name and dir_fd are valid for the entry just created.
+        if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // Safety: the same descriptors and strings as the first call.
+        let retry = unsafe {
+            libc::linkat(
+                target_dir_fd.as_raw_fd(),
+                target_c.as_ptr(),
+                dir_fd,
+                name.as_ptr(),
+                0,
+            )
+        };
+        if retry != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
 }
 
 fn hex(field: &[u8]) -> Result<u32> {
@@ -394,11 +451,6 @@ pub(crate) fn apply_metadata(
     apply_mtime(path, mtime)
 }
 
-fn apply_owner(path: &Path, user: &str, group: &str, mtime: u32, symlink: bool) -> Result<()> {
-    let (uid, gid) = resolve_owner(user, group);
-    apply_metadata(path, uid, gid, mtime, symlink)
-}
-
 fn apply_mtime(path: &Path, mtime: u32) -> Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -460,11 +512,14 @@ pub(crate) fn extract_stripped_cpio<R: Read>(
     root: &Path,
     files: &[RpmPayloadFile],
 ) -> Result<usize> {
-    let mut directories: Vec<(PathBuf, u32)> = Vec::new();
-    let mut directory_metadata: Vec<(PathBuf, String, String, u32)> = Vec::new();
-    let mut hardlinks: BTreeMap<(u32, u32), PathBuf> = BTreeMap::new();
-    let mut pending_hardlinks: BTreeMap<(u32, u32), Vec<PathBuf>> = BTreeMap::new();
-    let mut symlinks = BTreeSet::new();
+    use crate::tar::extract::{ensure_dirs, open_member_at};
+
+    let root_file = open_root(root)?;
+    let root_fd = root_file.as_raw_fd();
+    let mut directories: Vec<(Vec<String>, u32)> = Vec::new();
+    let mut directory_metadata: Vec<(Vec<String>, u32, u32, u32)> = Vec::new();
+    let mut hardlinks: BTreeMap<(u32, u32), Vec<String>> = BTreeMap::new();
+    let mut pending_hardlinks: BTreeMap<(u32, u32), Vec<Vec<String>>> = BTreeMap::new();
     let mut hardlink_counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut last_index: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     for (index, file) in files.iter().enumerate() {
@@ -513,29 +568,17 @@ pub(crate) fn extract_stripped_cpio<R: Read>(
             bail!("RPM payload references missing file metadata index {index}");
         };
         let parts = stripped_parts(&file.path)?;
-        if parts
-            .iter()
-            .take(parts.len() - 1)
-            .scan(String::new(), |prefix, part| {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(part);
-                Some(prefix.clone())
-            })
-            .any(|prefix| symlinks.contains(&prefix))
-        {
-            bail!(
-                "RPM payload member traverses a package-created symlink: {:?}",
-                file.path
-            );
-        }
+        let (name, dirs) = parts
+            .split_last()
+            .expect("stripped_parts guarantees at least one part");
+        let dir_fd = ensure_dirs(root_fd, dirs)?;
+        let name_c = std::ffi::CString::new(name.as_str())?;
         let relative = parts.join("/");
-        let path = root.join(&relative);
-        let kind = file.mode & 0o170000;
+        let file_mode = file.mode;
+        let kind = file_mode & 0o170000;
         match kind {
             0o040000 => {
-                create_directory(&path, file.mode, &mut directories)?;
+                crate::archive::directory::create_directory_at(dir_fd.as_raw_fd(), &name_c)?;
                 if file.size > 0 {
                     unpacked = unpacked.saturating_add(file.size);
                     if unpacked > crate::tar::max_unpacked_bytes() {
@@ -547,7 +590,9 @@ pub(crate) fn extract_stripped_cpio<R: Read>(
                     copy_exact(reader, &mut std::io::sink(), file.size)?;
                     skip_padding(reader, file.size as usize)?;
                 }
-                directory_metadata.push((path, file.user.clone(), file.group.clone(), file.mtime));
+                directories.push((parts.clone(), file.mode & 0o1777));
+                let (uid, gid) = resolve_owner(&file.user, &file.group);
+                directory_metadata.push((parts.clone(), uid, gid, file.mtime));
             }
             0o100000 => {
                 let is_hardlink = file.inode != 0
@@ -567,48 +612,50 @@ pub(crate) fn extract_stripped_cpio<R: Read>(
                     );
                 }
                 if is_hardlink && !data_member {
-                    if let Some(target) = hardlinks.get(&key) {
-                        if let Some(parent) = path.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        std::fs::hard_link(target, &path)
-                            .with_context(|| format!("creating hardlink {}", path.display()))?;
+                    if let Some(target) = hardlinks.get(&key).cloned() {
+                        link_at_anchored(root_fd, &target, dir_fd.as_raw_fd(), &name_c)?;
                     } else {
-                        if let Some(parent) = path.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        let placeholder = std::fs::OpenOptions::new()
-                            .create_new(true)
-                            .write(true)
-                            .open(&path)
-                            .with_context(|| format!("creating {}", path.display()))?;
-                        drop(placeholder);
-                        pending_hardlinks.entry(key).or_default().push(path);
+                        // cpio may list the zero-data hardlink before the
+                        // member that carries the content. Keep a placeholder
+                        // and replace it when that member arrives.
+                        let fd = open_member_at(dir_fd.as_raw_fd(), &name_c)?;
+                        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                        apply_metadata_fd(file.as_raw_fd(), file_mode & 0o777, None, None, None)?;
+                        drop(file);
+                        pending_hardlinks
+                            .entry(key)
+                            .or_default()
+                            .push(parts.clone());
                     }
                 } else {
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let mut output = std::fs::OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .open(&path)
-                        .with_context(|| format!("creating {}", path.display()))?;
+                    let fd = open_member_at(dir_fd.as_raw_fd(), &name_c)?;
+                    // Safety: fd came from open_member_at just above and is owned here.
+                    let mut output = unsafe { std::fs::File::from_raw_fd(fd) };
                     copy_exact(reader, &mut output, data_size)?;
-                    std::fs::set_permissions(
-                        &path,
-                        std::fs::Permissions::from_mode(file.mode & 0o777),
-                    )
-                    .with_context(|| format!("setting permissions on {}", path.display()))?;
-                    apply_owner(&path, &file.user, &file.group, file.mtime, false)?;
+                    let (uid, gid) = resolve_owner(&file.user, &file.group);
+                    apply_metadata_fd(
+                        output.as_raw_fd(),
+                        file_mode & 0o777,
+                        Some(uid),
+                        Some(gid),
+                        Some(file.mtime),
+                    )?;
                     if is_hardlink {
                         for pending in pending_hardlinks.remove(&key).unwrap_or_default() {
-                            let _ = std::fs::remove_file(&pending);
-                            std::fs::hard_link(&path, &pending).with_context(|| {
-                                format!("linking pending hardlink {}", pending.display())
-                            })?;
+                            let (pending_name, pending_dirs) =
+                                pending.split_last().ok_or_else(|| {
+                                    anyhow::anyhow!("RPM pending hardlink has no path")
+                                })?;
+                            let pending_dir_fd = ensure_dirs(root_fd, pending_dirs)?;
+                            let pending_c = std::ffi::CString::new(pending_name.as_str())?;
+                            link_at_anchored(
+                                root_fd,
+                                &parts,
+                                pending_dir_fd.as_raw_fd(),
+                                &pending_c,
+                            )?;
                         }
-                        hardlinks.insert(key, path);
+                        hardlinks.insert(key, parts.clone());
                     }
                     skip_padding(reader, data_size as usize)?;
                 }
@@ -630,13 +677,17 @@ pub(crate) fn extract_stripped_cpio<R: Read>(
                         file.path
                     );
                 }
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::os::unix::fs::symlink(target, &path)
-                    .with_context(|| format!("creating symlink {}", path.display()))?;
-                apply_owner(&path, &file.user, &file.group, file.mtime, true)?;
-                symlinks.insert(relative);
+                let (uid, gid) = resolve_owner(&file.user, &file.group);
+                // Safety: create_symlink_at only reads the strings and descriptor.
+                create_symlink_at(
+                    dir_fd.as_raw_fd(),
+                    &name_c,
+                    &relative,
+                    target,
+                    Some(uid),
+                    Some(gid),
+                    Some(file.mtime),
+                )?;
             }
             _ => bail!(
                 "RPM payload member {:?} has an unsupported file type",
@@ -654,10 +705,18 @@ pub(crate) fn extract_stripped_cpio<R: Read>(
     if !pending_hardlinks.is_empty() {
         bail!("RPM payload has hardlinks without a data member");
     }
-    apply_directory_modes(&mut directories)?;
-    directory_metadata.sort_by_key(|(path, _, _, _)| std::cmp::Reverse(path.components().count()));
-    for (path, user, group, mtime) in directory_metadata {
-        apply_owner(&path, &user, &group, mtime, false)?;
+    // Directory modes and metadata are applied after their members are in
+    // place, deepest first.
+    directory_metadata.sort_by_key(|(parts, _, _, _)| std::cmp::Reverse(parts.len()));
+    for (parts, uid, gid, mtime) in directory_metadata {
+        let fd = ensure_dirs(root_fd, &parts)?;
+        let mode = directories
+            .iter()
+            .find(|(dir_parts, _)| *dir_parts == parts)
+            .map(|(_, mode)| if *mode & 0o777 == 0 { 0o755 } else { *mode })
+            .unwrap_or(0o755);
+        apply_metadata_fd(fd.as_raw_fd(), mode, Some(uid), Some(gid), Some(mtime))?;
     }
+    drop(root_file);
     Ok(members)
 }

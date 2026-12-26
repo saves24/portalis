@@ -13,8 +13,7 @@ mod network;
 mod paths;
 
 use mounts::{mount_arguments, namespace_arguments, workspace_arguments};
-use network::install_socket_filter;
-pub(crate) use network::socket_filter;
+pub(crate) use network::{install_socket_filter, socket_filter};
 pub(super) use paths::landlock_ruleset;
 
 /// True when bwrap can be started as the build account on this host and write

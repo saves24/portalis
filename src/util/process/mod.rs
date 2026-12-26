@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use std::path::Path;
 
 mod run;
-mod sandbox;
+pub(crate) mod sandbox;
 
 pub use run::run_logged_as;
 pub(crate) use run::BUILD_PATH;

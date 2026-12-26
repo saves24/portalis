@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
 
-use super::ownership::{host_multiarch, interpreter_path};
+use super::ownership::{host_perl_directories, interpreter_path};
 use super::reconcile::{add_host_tool_link, ensure_real_dir};
 use super::runtime_available;
 use super::types::*;
@@ -101,36 +101,18 @@ impl Sandbox {
             }
         }
         if Path::new("/usr/bin/perl").is_file() {
-            for (host, relative) in [
-                ("/usr/share/perl", "usr/share/perl"),
-                ("/usr/share/perl5", "usr/share/perl5"),
-            ] {
-                if Path::new(host).is_dir() {
-                    add_host_tool_link(
-                        stage_root,
-                        relative,
-                        &format!(
-                            "/host-tools/{}",
-                            relative.strip_prefix("usr/").unwrap_or(relative)
-                        ),
-                        &mut temporary_links,
-                        &mut temporary_dirs,
-                    )?;
-                }
-            }
-            if let Some(multiarch) = host_multiarch() {
-                for component in ["perl-base", "perl5", "perl"] {
-                    let host = format!("/usr/lib/{multiarch}/{component}");
-                    if Path::new(&host).is_dir() {
-                        add_host_tool_link(
-                            stage_root,
-                            &format!("usr/lib/{multiarch}/{component}"),
-                            &format!("/host-tools/lib/{multiarch}/{component}"),
-                            &mut temporary_links,
-                            &mut temporary_dirs,
-                        )?;
-                    }
-                }
+            for (_host, guest) in host_perl_directories() {
+                let relative = guest
+                    .strip_prefix("/host-tools/")
+                    .map(|rest| format!("usr/{rest}"))
+                    .unwrap_or_else(|| guest.clone());
+                add_host_tool_link(
+                    stage_root,
+                    &relative,
+                    &guest,
+                    &mut temporary_links,
+                    &mut temporary_dirs,
+                )?;
             }
         }
         for (relative, target) in command_links {

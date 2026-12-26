@@ -63,39 +63,37 @@ fn maps_path(line: &str) -> Option<&str> {
 }
 
 pub(crate) fn processes_using_scoped(store: &Path, user_scope: bool) -> Result<Vec<(u32, String)>> {
-    processes_using_in(Path::new("/proc"), store, user_scope)
+    processes_using_many_in(Path::new("/proc"), &[store], user_scope)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("no store"))
 }
 
-/// Looks through one process for a path under `needle`; the second value says
-/// a source could not be read.
-fn process_uses(proc_dir: &Path, needle: &str) -> (bool, bool) {
-    let mut hit = false;
+/// Collect the paths one process may hold (exe, cwd, maps, fd); the second
+/// value says a source could not be read.
+fn process_paths(proc_dir: &Path) -> (Vec<String>, bool) {
+    let mut paths = Vec::new();
     let mut unreadable = false;
     match fs::read_link(proc_dir.join("exe")) {
-        Ok(path) => hit = under(&clean(&path.to_string_lossy()), needle),
+        Ok(path) => paths.push(clean(&path.to_string_lossy())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => unreadable = true,
     }
-    if !hit && !unreadable {
+    if !unreadable {
         match fs::read_link(proc_dir.join("cwd")) {
-            Ok(path) => hit = under(&clean(&path.to_string_lossy()), needle),
+            Ok(path) => paths.push(clean(&path.to_string_lossy())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => unreadable = true,
         }
     }
-    if !hit && !unreadable {
+    if !unreadable {
         match fs::read_to_string(proc_dir.join("maps")) {
-            Ok(maps) => {
-                hit = maps
-                    .lines()
-                    .filter_map(maps_path)
-                    .any(|path| under(&clean(path), needle));
-            }
+            Ok(maps) => paths.extend(maps.lines().filter_map(maps_path).map(clean)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => unreadable = true,
         }
     }
-    if !hit && !unreadable {
+    if !unreadable {
         match fs::read_dir(proc_dir.join("fd")) {
             Ok(descriptors) => {
                 for descriptor in descriptors {
@@ -108,12 +106,7 @@ fn process_uses(proc_dir: &Path, needle: &str) -> (bool, bool) {
                         }
                     };
                     match fs::read_link(descriptor.path()) {
-                        Ok(path) => {
-                            if under(&clean(&path.to_string_lossy()), needle) {
-                                hit = true;
-                                break;
-                            }
-                        }
+                        Ok(path) => paths.push(clean(&path.to_string_lossy())),
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) if error.raw_os_error() == Some(libc::EBADF) => {}
                         Err(_) => {
@@ -127,18 +120,29 @@ fn process_uses(proc_dir: &Path, needle: &str) -> (bool, bool) {
             Err(_) => unreadable = true,
         }
     }
-    (hit, unreadable)
+    (paths, unreadable)
 }
 
-/// Scan a proc filesystem for pids using a store path; uninspectable pids are reported as in use.
-fn processes_using_in(
+/// Scan a proc filesystem for pids using any of `stores`; uninspectable pids are
+/// reported as in use. Results align with `stores`.
+fn processes_using_many_in(
     proc_root: &Path,
-    store: &Path,
+    stores: &[&Path],
     user_scope: bool,
-) -> Result<Vec<(u32, String)>> {
-    let store = store.canonicalize().unwrap_or_else(|_| store.to_path_buf());
-    let needle = clean(&store.to_string_lossy());
-    let mut found = Vec::new();
+) -> Result<Vec<Vec<(u32, String)>>> {
+    if stores.is_empty() {
+        return Ok(Vec::new());
+    }
+    let needles: Vec<String> = stores
+        .iter()
+        .map(|store| {
+            let store = store
+                .canonicalize()
+                .unwrap_or_else(|_| (*store).to_path_buf());
+            clean(&store.to_string_lossy())
+        })
+        .collect();
+    let mut found: Vec<Vec<(u32, String)>> = stores.iter().map(|_| Vec::new()).collect();
     let mut blind: Vec<u32> = Vec::new();
     for entry in
         fs::read_dir(proc_root).with_context(|| format!("reading {}", proc_root.display()))?
@@ -149,20 +153,23 @@ fn processes_using_in(
             continue;
         };
         let proc_dir = entry.path();
-        let (hit, unreadable) = process_uses(&proc_dir, &needle);
+        let (paths, unreadable) = process_paths(&proc_dir);
+        let mut hit = false;
+        for (needle, users) in needles.iter().zip(found.iter_mut()) {
+            if paths.iter().any(|path| under(path, needle)) {
+                hit = true;
+                let command = fs::read_to_string(proc_dir.join("comm"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                users.push((pid, command));
+            }
+        }
         if unreadable && !hit {
             if user_scope {
                 continue;
             }
             blind.push(pid);
-            continue;
-        }
-        if hit {
-            let command = fs::read_to_string(proc_dir.join("comm"))
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            found.push((pid, command));
         }
     }
     if !blind.is_empty() {
@@ -170,7 +177,7 @@ fn processes_using_in(
         let shown: Vec<String> = blind.iter().take(5).map(|pid| pid.to_string()).collect();
         bail!(
             "cannot tell whether {} is in use: no access to {} process(es) ({}{})",
-            store.display(),
+            stores[0].display(),
             blind.len(),
             shown.join(", "),
             if blind.len() > shown.len() {
@@ -180,7 +187,17 @@ fn processes_using_in(
             }
         );
     }
-    found.sort();
-    found.dedup();
+    for users in &mut found {
+        users.sort();
+        users.dedup();
+    }
     Ok(found)
+}
+
+/// One `/proc` sweep for many stores; results align with `stores`.
+pub(crate) fn processes_using_many_scoped(
+    stores: &[&Path],
+    user_scope: bool,
+) -> Result<Vec<Vec<(u32, String)>>> {
+    processes_using_many_in(Path::new("/proc"), stores, user_scope)
 }

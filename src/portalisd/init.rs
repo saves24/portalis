@@ -1,18 +1,18 @@
 //! One-time initialization for the portalisd MVP.
 //!
 //! This module owns the layout marker rules, the first/second-start
-//! distinction, and publication plus verification of the bundled runtime.
+//! distinction, and verification of the runtime pstratum.
 
 use anyhow::{Context, Result};
-use sha2::Digest;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::paths::Paths;
 use crate::portalisd::lock::InitLock;
 use crate::portalisd::recovery;
+use crate::runtime::backend;
 
 pub const INTERNAL_MARKER: &str = ".initialized";
 pub const EXTERNAL_MARKER: &str = "layout-initialized";
@@ -152,139 +152,36 @@ pub fn verify_required_layout(paths: &Paths) -> Result<()> {
 }
 
 fn install_runtime(paths: &Paths) -> Result<()> {
-    let source = paths.pstratum_source();
-    if !source.exists() {
-        if paths.root == Path::new("/") {
-            anyhow::bail!(
-                "pstratum is missing from the installation: {}",
-                source.display()
-            );
-        }
+    // Tests and sandboxed layouts do not carry a runtime pstratum.
+    if paths.root != Path::new("/") {
         return Ok(());
     }
-    let metadata =
-        fs::symlink_metadata(&source).with_context(|| format!("reading {}", source.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        anyhow::bail!(
-            "refusing to install a non-regular pstratum: {}",
-            source.display()
-        );
+    if !paths.pstratum().exists() {
+        // Fresh installs: the installer places pstratum and its version
+        // marker under the data root after initialization and restarts
+        // portalisd; later starts enforce them via
+        // verify_required_layout/verify_runtime.
+        return Ok(());
     }
-    if paths.root == Path::new("/") {
-        if metadata.uid() != 0 {
-            anyhow::bail!(
-                "the distribution pstratum must be owned by root: {}",
-                source.display()
-            );
-        }
-        if metadata.mode() & 0o022 != 0 {
-            anyhow::bail!(
-                "the distribution pstratum must not be writable by group or other: {}",
-                source.display()
-            );
-        }
-    }
-    let runtime_dir = paths.runtime_dir();
-    fs::create_dir_all(&runtime_dir)
-        .with_context(|| format!("creating {}", runtime_dir.display()))?;
-    let destination = paths.pstratum();
-    let temporary = runtime_dir.join(format!(".pstratum.new.{}", std::process::id()));
-    let _ = fs::remove_file(&temporary);
-    let bytes = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o4755)
-            .open(&temporary)
-            .with_context(|| format!("creating {}", temporary.display()))?;
-        file.write_all(&bytes)
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing {}", temporary.display()))?;
-    }
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o4755))
-        .with_context(|| format!("setting permissions on {}", temporary.display()))?;
-    fs::rename(&temporary, &destination)
-        .with_context(|| format!("publishing {}", destination.display()))?;
-    sync_dir(&runtime_dir)?;
-    let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
-    let version = format!("{}\n{digest}\n", env!("CARGO_PKG_VERSION"));
-    let version_path = paths.pstratum_version();
-    let version_tmp = runtime_dir.join(format!(".pstratum.version.{}", std::process::id()));
-    let _ = fs::remove_file(&version_tmp);
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&version_tmp)
-            .with_context(|| format!("creating {}", version_tmp.display()))?;
-        file.write_all(version.as_bytes())
-            .with_context(|| format!("writing {}", version_tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing {}", version_tmp.display()))?;
-    }
-    fs::set_permissions(&version_tmp, fs::Permissions::from_mode(0o644))
-        .with_context(|| format!("setting permissions on {}", version_tmp.display()))?;
-    fs::rename(&version_tmp, &version_path)
-        .with_context(|| format!("publishing {}", version_path.display()))?;
-    sync_dir(&runtime_dir)?;
-    Ok(())
+    verify_runtime(paths)
 }
 
 fn verify_runtime(paths: &Paths) -> Result<()> {
-    // Tests and sandboxed layouts do not carry a distribution copy of pstratum.
+    // Tests and sandboxed layouts do not carry the runtime pstratum.
     if paths.root != Path::new("/") {
         return Ok(());
     }
     let path = paths.pstratum();
     let metadata =
         fs::symlink_metadata(&path).with_context(|| format!("reading {}", path.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        anyhow::bail!("pstratum is not a regular file: {}", path.display());
-    }
-    if metadata.uid() != 0 {
-        anyhow::bail!("pstratum must be owned by root: {}", path.display());
-    }
-    if metadata.mode() & 0o022 != 0 {
-        anyhow::bail!(
-            "pstratum must not be writable by group or other: {}",
-            path.display()
-        );
-    }
-    if metadata.mode() & 0o111 == 0 {
-        anyhow::bail!("pstratum is not executable: {}", path.display());
-    }
-    if metadata.mode() & 0o4000 == 0 {
-        anyhow::bail!(
-            "pstratum must be setuid root for privileged launchers: {}",
-            path.display()
-        );
-    }
-    if metadata.mode() & 0o444 == 0 {
-        anyhow::bail!(
-            "pstratum is not readable by unprivileged launchers: {}",
-            path.display()
-        );
-    }
-    if metadata.len() == 0 {
-        anyhow::bail!("pstratum is empty: {}", path.display());
-    }
+    backend::validate_pstratum(&path, &metadata, true)?;
     let version = paths.pstratum_version();
     let marker =
         fs::read_to_string(&version).with_context(|| format!("reading {}", version.display()))?;
-    let mut lines = marker.lines();
-    let declared = lines.next().unwrap_or_default().trim();
-    let digest = lines.next().unwrap_or_default().trim();
-    if declared.is_empty() || digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
-        anyhow::bail!("pstratum version marker is invalid: {}", version.display());
-    }
-    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
-    if !actual.eq_ignore_ascii_case(digest) {
-        anyhow::bail!("pstratum integrity check failed: {}", path.display());
-    }
+    let (_, digest) = backend::parse_pstratum_marker(&marker).ok_or_else(|| {
+        anyhow::anyhow!("pstratum version marker is invalid: {}", version.display())
+    })?;
+    backend::validate_pstratum_integrity(&path, &digest)?;
     Ok(())
 }
 

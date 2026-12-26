@@ -7,7 +7,6 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use super::cas::CasStore;
 use super::depends::Dependency;
 use super::host::{HostIndex, HostPackage};
 
@@ -461,11 +460,7 @@ impl StorePlan {
 
 type StoredPrivilegeMetadata = BTreeMap<String, (Option<u32>, Option<String>)>;
 
-pub(crate) fn build_plan(
-    metadata: &PackageMetadata,
-    host: &dyn HostIndex,
-    cas: &CasStore,
-) -> Result<StorePlan> {
+pub(crate) fn build_plan(metadata: &PackageMetadata, host: &dyn HostIndex) -> Result<StorePlan> {
     let resolution = if host.uses_packages() {
         resolve(metadata, host)?
     } else {
@@ -494,7 +489,7 @@ pub(crate) fn build_plan(
                     .collect()
             });
         for source in &package.files {
-            let Some(mut entry) = plan_entry(source, package.root.as_deref(), true, cas)? else {
+            let Some(mut entry) = plan_entry(source, package.root.as_deref(), true)? else {
                 continue;
             };
             if is_host_identity_target(&entry.target) {
@@ -529,7 +524,7 @@ pub(crate) fn build_plan(
         if is_host_identity_target(&target) || by_target.contains_key(&target) {
             continue;
         }
-        let Some(entry) = plan_entry(&source, None, false, cas)? else {
+        let Some(entry) = plan_entry(&source, None, false)? else {
             continue;
         };
         if by_target.contains_key(&entry.target) {
@@ -605,7 +600,6 @@ fn plan_entry(
     source: &Path,
     root: Option<&Path>,
     package_origin: bool,
-    cas: &CasStore,
 ) -> Result<Option<PlanEntry>> {
     let metadata = match fs::symlink_metadata(source) {
         Ok(metadata) => metadata,
@@ -642,11 +636,7 @@ fn plan_entry(
         }
     } else if metadata.is_file() {
         PlanEntryKind::File {
-            sha256: if package_origin {
-                crate::store::cas::hash_verified_source(source)?
-            } else {
-                cas.add_file(source)?
-            },
+            sha256: crate::store::cas::hash_verified_source(source)?,
         }
     } else {
         anyhow::bail!("unsupported host file type: {}", source.display());

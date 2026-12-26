@@ -1,18 +1,19 @@
-//! Host path symlinks for the active profile generation: mirrors the
-//! generation's `sw/` tree into the host paths (or their `paths.root`-scoped
-//! equivalents). Foreign host paths are never clobbered.
+//! Mirrors the active generation sw tree into host paths.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{symlink, OpenOptionsExt};
+use std::io::Write;
+use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::paths::Paths;
 
 use super::model::{current_path, profile_dir, profile_name};
 
-/// (sw-relative directory, logical host directory) pairs mirrored into the host root.
 const LINK_DIRS: &[(&str, &str)] = &[
     ("bin", "/usr/bin"),
     ("sbin", "/usr/sbin"),
@@ -33,8 +34,6 @@ const LINK_DIRS: &[(&str, &str)] = &[
     ("share/udev", "/usr/share/udev"),
 ];
 
-/// Mirrored directory pairs for the given scope: user scope uses only the
-/// command directories; system scope uses [`LINK_DIRS`].
 fn link_dirs(paths: &Paths) -> &'static [(&'static str, &'static str)] {
     if paths.is_user() {
         &[("bin", "/usr/bin"), ("sbin", "/usr/sbin")]
@@ -43,7 +42,6 @@ fn link_dirs(paths: &Paths) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-/// Atomically replaces `link` with a symlink to `target` via a temporary sibling and rename.
 fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
     let tmp = link.with_file_name(format!(
         ".{}.tmp-{}",
@@ -61,7 +59,6 @@ fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
 
 const LEGACY_LAUNCHER_MAGIC: &[u8] = b"#!/bin/sh\n# moirse launcher for ";
 
-/// True when `path` is a regular file starting with the legacy moirse launcher header.
 fn is_legacy_launcher(path: &Path) -> bool {
     use std::io::Read;
     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -84,16 +81,12 @@ fn is_legacy_launcher(path: &Path) -> bool {
     }
 }
 
-/// A desired host symlink: `host` pointing at `target` inside the profile tree;
-/// `host_name` is used for cleanup bookkeeping.
 struct Desired {
     host: PathBuf,
     host_name: String,
     target: PathBuf,
 }
 
-/// Recursively collects every regular file and symlink under `root`, with paths
-/// relative to `root`.
 fn collect_files(root: &Path, rel: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<()> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -106,7 +99,7 @@ fn collect_files(root: &Path, rel: &Path, out: &mut Vec<(PathBuf, String)>) -> R
         let entry = entry.with_context(|| format!("reading entry in {}", root.display()))?;
         let path = entry.path();
         let rel_path = rel.join(entry.file_name());
-        // symlink_metadata: don't follow entries, so broken symlinks count as desired links.
+        // Include dangling symlinks in desired links.
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(_) => continue,
@@ -123,8 +116,6 @@ fn collect_files(root: &Path, rel: &Path, out: &mut Vec<(PathBuf, String)>) -> R
     Ok(())
 }
 
-/// Collects desired host symlinks from the generation's `sw` tree; `host_name`
-/// is the path relative to the logical host directory.
 fn desired_links(paths: &Paths, tree_root: &Path) -> Result<Vec<Desired>> {
     let mut desired = Vec::new();
     for (rel_dir, logical_dir) in link_dirs(paths) {
@@ -133,6 +124,25 @@ fn desired_links(paths: &Paths, tree_root: &Path) -> Result<Vec<Desired>> {
         let mut files = Vec::new();
         collect_files(&scan_root, Path::new(""), &mut files)?;
         for (path, rel_name) in files {
+            if *rel_dir == "lib/tmpfiles.d" {
+                let text = match fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        crate::util::warn(format_args!(
+                            "skipping unsafe tmpfiles config {}: cannot read ({error}); not linking into /usr/lib/tmpfiles.d",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                };
+                if let Err(error) = super::host_integration::tmpfiles_config_is_allowed(&text) {
+                    crate::util::warn(format_args!(
+                        "skipping unsafe tmpfiles config {}: {error}; not linking into /usr/lib/tmpfiles.d",
+                        path.display()
+                    ));
+                    continue;
+                }
+            }
             desired.push(Desired {
                 host: host_dir.join(&rel_name),
                 host_name: rel_name,
@@ -143,10 +153,111 @@ fn desired_links(paths: &Paths, tree_root: &Path) -> Result<Vec<Desired>> {
     Ok(desired)
 }
 
-/// Creates the desired host symlinks, replacing only links this profile owns.
-/// Returns whether any link was created or replaced.
-fn ensure_links(profile_root: &Path, desired: &[Desired]) -> Result<bool> {
+const HOST_LINK_STATE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct HostLinkState {
+    #[serde(default = "host_link_state_version")]
+    version: u32,
+    #[serde(default)]
+    skipped: BTreeMap<String, SkippedLink>,
+}
+
+fn host_link_state_version() -> u32 {
+    HOST_LINK_STATE_VERSION
+}
+
+impl Default for HostLinkState {
+    fn default() -> Self {
+        Self {
+            version: HOST_LINK_STATE_VERSION,
+            skipped: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct SkippedLink {
+    kind: String, // "existing_file" | "foreign_symlink"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+}
+
+fn state_path(paths: &Paths, name: &str) -> PathBuf {
+    profile_dir(paths, name).join("host-links.json")
+}
+
+fn read_state(paths: &Paths, name: &str) -> Result<HostLinkState> {
+    let path = state_path(paths, name);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HostLinkState::default());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", path.display()));
+        }
+    };
+    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn write_state(paths: &Paths, name: &str, state: &HostLinkState) -> Result<()> {
+    let path = state_path(paths, name);
+    if state.skipped.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => sync_profile_dir(paths, name),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
+        }
+    } else {
+        let dir = profile_dir(paths, name);
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".host-links-{}-{}.tmp", std::process::id(), unique));
+        let data = serde_json::to_vec_pretty(state).context("serializing host link state")?;
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o644)
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        file.write_all(&data)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing {}", tmp.display()))?;
+        drop(file);
+        fs::rename(&tmp, &path)
+            .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
+        sync_profile_dir(paths, name)
+    }
+}
+
+fn sync_profile_dir(paths: &Paths, name: &str) -> Result<()> {
+    let dir = profile_dir(paths, name);
+    match fs::File::open(&dir) {
+        Ok(file) => file
+            .sync_all()
+            .with_context(|| format!("syncing {}", dir.display())),
+        Err(error) => Err(error).with_context(|| format!("opening {}", dir.display())),
+    }
+}
+
+fn save_state_if_changed(paths: &Paths, name: &str, state: &HostLinkState) -> Result<()> {
+    let current = read_state(paths, name)?;
+    if current != *state {
+        write_state(paths, name, state)?;
+    }
+    Ok(())
+}
+
+fn ensure_links(
+    profile_root: &Path,
+    desired: &[Desired],
+) -> Result<(bool, BTreeMap<String, SkippedLink>)> {
     let mut changed = false;
+    let mut skipped = BTreeMap::new();
     for want in desired {
         match fs::symlink_metadata(&want.host) {
             Ok(meta) => {
@@ -157,16 +268,23 @@ fn ensure_links(profile_root: &Path, desired: &[Desired]) -> Result<bool> {
                         continue;
                     }
                     if existing.starts_with(profile_root) {
-                        // Owned by this profile: replace atomically.
+                        // Replace only links owned by this profile.
                         replace_symlink(&want.target, &want.host)?;
                         changed = true;
                     } else {
-                        // Foreign symlink: never clobber.
+                        // Foreign paths are never replaced.
                         crate::util::warn(format_args!(
                             "skipping host link {}: symlink points at {} outside the profile tree; leaving it in place",
                             want.host.display(),
                             existing.display()
                         ));
+                        skipped.insert(
+                            want.host.to_string_lossy().into_owned(),
+                            SkippedLink {
+                                kind: "foreign_symlink".into(),
+                                target: Some(existing.to_string_lossy().into_owned()),
+                            },
+                        );
                         continue;
                     }
                 } else if is_legacy_launcher(&want.host) {
@@ -175,6 +293,13 @@ fn ensure_links(profile_root: &Path, desired: &[Desired]) -> Result<bool> {
                         want.host.display(),
                         want.host.display()
                     ));
+                    skipped.insert(
+                        want.host.to_string_lossy().into_owned(),
+                        SkippedLink {
+                            kind: "existing_file".into(),
+                            target: None,
+                        },
+                    );
                     continue;
                 } else {
                     // Foreign regular file: never clobber.
@@ -183,6 +308,15 @@ fn ensure_links(profile_root: &Path, desired: &[Desired]) -> Result<bool> {
                         want.host.display(),
                         want.host.display()
                     ));
+                    if meta.file_type().is_file() {
+                        skipped.insert(
+                            want.host.to_string_lossy().into_owned(),
+                            SkippedLink {
+                                kind: "existing_file".into(),
+                                target: None,
+                            },
+                        );
+                    }
                     continue;
                 }
             }
@@ -200,13 +334,9 @@ fn ensure_links(profile_root: &Path, desired: &[Desired]) -> Result<bool> {
             }
         }
     }
-    Ok(changed)
+    Ok((changed, skipped))
 }
 
-/// Recursively removes stale symlinks under `dir` whose targets are inside
-/// `profile_root` but are no longer in `desired_names` (paths relative to
-/// `dir`). Regular files, directories and foreign symlinks are left
-/// untouched; empty directories are kept as-is.
 fn cleanup_dir(
     dir: &Path,
     base_dir: &Path,
@@ -260,9 +390,6 @@ fn cleanup_dir(
     }
 }
 
-/// Removes stale symlinks in the mirrored host directories whose targets are
-/// inside this profile's directory but are no longer desired. Returns whether
-/// any stale link was removed.
 fn cleanup_stale(
     links: &[&str],
     paths: &Paths,
@@ -289,8 +416,6 @@ fn cleanup_stale(
     Ok(changed)
 }
 
-/// Mirrors the active generation's `sw` tree into the host paths; no-op when
-/// there is no active generation.
 pub(super) fn sync(paths: &Paths) -> Result<()> {
     if paths.root != Path::new("/") && !paths.is_user() {
         return Ok(());
@@ -298,8 +423,6 @@ pub(super) fn sync(paths: &Paths) -> Result<()> {
     sync_in(paths)
 }
 
-/// Mirrors the active generation's `sw` tree into the host paths, honoring
-/// `paths.root` scoping. Assumes the guards of [`sync`].
 fn sync_in(paths: &Paths) -> Result<()> {
     let name = profile_name(paths);
     let profile_root = profile_dir(paths, &name);
@@ -311,7 +434,6 @@ fn sync_in(paths: &Paths) -> Result<()> {
     let current = match fs::canonicalize(&current_link) {
         Ok(current) => current,
         Err(_) => {
-            // No current generation: clean stale host links, create no new ones.
             cleanup_stale(&logical_dirs, paths, &profile_root, &[])?;
             return Ok(());
         }
@@ -337,9 +459,18 @@ fn sync_in(paths: &Paths) -> Result<()> {
         });
     }
 
-    let links_changed = ensure_links(&profile_root, &actual_desired)?;
+    let (links_changed, skipped) = ensure_links(&profile_root, &actual_desired)?;
 
     let cleaned = cleanup_stale(&logical_dirs, paths, &profile_root, &actual_desired)?;
+
+    save_state_if_changed(
+        paths,
+        &name,
+        &HostLinkState {
+            version: HOST_LINK_STATE_VERSION,
+            skipped,
+        },
+    )?;
 
     if links_changed || cleaned {
         let systemd_dirs = [
@@ -363,16 +494,13 @@ fn sync_in(paths: &Paths) -> Result<()> {
             .any(|want| want.host.starts_with(sysusers_dir))
     {
         crate::util::note(
-            "note: sysusers.d unit linked; run 'sudo systemd-sysusers' to create accounts",
+            "note: sysusers.d unit linked; systemd-sysusers is applied during activation when available",
         );
     }
 
     Ok(())
 }
 
-/// Read-only health check of the active generation's host symlinks; one
-/// problem string per missing, non-symlink or misdirected link. Empty Vec
-/// when there is no active generation.
 pub(crate) fn health_problems(paths: &Paths) -> Result<Vec<String>> {
     let name = profile_name(paths);
     let current_link = current_path(paths, &name);
@@ -388,10 +516,12 @@ pub(crate) fn health_problems(paths: &Paths) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let desired = desired_links(paths, &tree_root)?;
+    let state = read_state(paths, &name)?;
 
     let mut problems = Vec::new();
     for want in &desired {
         let host = paths.under_path(&want.host);
+        let host_key = host.to_string_lossy().into_owned();
         let meta = match fs::symlink_metadata(&host) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -403,12 +533,32 @@ pub(crate) fn health_problems(paths: &Paths) -> Result<Vec<String>> {
             }
         };
         if !meta.file_type().is_symlink() {
+            if meta.file_type().is_file()
+                && state
+                    .skipped
+                    .get(&host_key)
+                    .map(|s| s.kind == "existing_file")
+                    .unwrap_or(false)
+            {
+                continue;
+            }
             problems.push(format!("host link is not a symlink: {}", host.display()));
             continue;
         }
         let actual =
             fs::read_link(&host).with_context(|| format!("reading symlink {}", host.display()))?;
         if actual != want.target {
+            let actual_str = actual.to_string_lossy().into_owned();
+            if state
+                .skipped
+                .get(&host_key)
+                .map(|s| {
+                    s.kind == "foreign_symlink" && s.target.as_deref() == Some(actual_str.as_str())
+                })
+                .unwrap_or(false)
+            {
+                continue;
+            }
             problems.push(format!(
                 "host link points to {}, expected {}: {}",
                 actual.display(),

@@ -1,6 +1,6 @@
 [package]
 name = "portalis"
-version = "0.1.36"
+version = "0.1.37"
 edition = "2021"
 description = "Offline, hash-locked package manager with a Nix-style store"
 license = "MIT"
@@ -8,10 +8,6 @@ license = "MIT"
 [[bin]]
 name = "portalis"
 path = "src/main.rs"
-
-[[bin]]
-name = "portalisd"
-path = "src/portalisd/main.rs"
 
 [[bin]]
 name = "pstratum"

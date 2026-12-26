@@ -2,7 +2,7 @@
 
 use crate::paths::Paths;
 use crate::store::layout;
-use crate::store::plan::{PlanEntryKind, PlanEntryOrigin};
+use crate::store::plan::PlanEntryKind;
 
 pub(super) fn cas_integrity_problems(paths: &Paths, stores: &[layout::StoreEntry]) -> Vec<String> {
     use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ pub(super) fn cas_integrity_problems(paths: &Paths, stores: &[layout::StoreEntry
     let mut references: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for store in stores {
         for entry in &store.manifest.plan.entries {
-            if !store.manifest.payload_cas && entry.origin != PlanEntryOrigin::Host {
+            if !store.manifest.payload_cas {
                 continue;
             }
             if !crate::store::cas::manifest_path_tracks_cas(&entry.target) {

@@ -6,31 +6,20 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
-use portalis::paths::Paths;
-use portalis::portalisd::client::socket_path;
-use portalis::portalisd::init::{initialize_locked, recover_missing_root, verify_required_layout};
-use portalis::portalisd::lock::{InitLock, ReadLock};
-use portalis::portalisd::protocol::{
+use crate::paths::Paths;
+use crate::portalisd::client::socket_path;
+use crate::portalisd::init::{initialize_locked, recover_missing_root, verify_required_layout};
+use crate::portalisd::lock::{InitLock, ReadLock};
+use crate::portalisd::protocol::{
     decode_header, decode_request, encode_response, InspectionStatus, Request, Response,
     RuntimeStatus, Status, VerifyReport, HEADER_LEN,
 };
-use portalis::portalisd::{pending, recovery, state};
+use crate::portalisd::{pending, recovery, state};
 
 const MONITOR_INTERVAL: Duration = Duration::from_secs(60);
 
-fn main() {
-    if let Err(error) = run() {
-        eprintln!("portalisd: {error:#}");
-        std::process::exit(1);
-    }
-}
-
-fn run() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if !args.is_empty() {
-        bail!("portalisd is an internal daemon and takes no arguments");
-    }
-
+pub(crate) fn run() -> Result<()> {
+    set_process_name()?;
     set_dumpable(false)?;
 
     let paths = Paths::new();
@@ -52,6 +41,23 @@ fn run() -> Result<()> {
         }
     }
     serve(&paths)
+}
+
+fn set_process_name() -> Result<()> {
+    // Safety: prctl only renames the current process in the kernel task list.
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_SET_NAME,
+            c"portalisd".as_ptr() as libc::c_ulong,
+            0,
+            0,
+            0,
+        )
+    };
+    if rc != 0 {
+        bail!("cannot set portalisd process name");
+    }
+    Ok(())
 }
 
 fn set_dumpable(enabled: bool) -> Result<()> {
@@ -359,7 +365,7 @@ fn handle(mut stream: UnixStream, paths: &Paths) -> Result<()> {
                 )
             } else {
                 (
-                    Some(portalis::portalisd::runtime::inspect(paths)),
+                    Some(crate::portalisd::runtime::inspect(paths)),
                     state::read_state(paths),
                 )
             };
@@ -407,7 +413,7 @@ fn handle(mut stream: UnixStream, paths: &Paths) -> Result<()> {
             if !paths.etc().join("layout-initialized").is_file() {
                 problems.push("external initialization marker is missing".into());
             }
-            match portalis::portalisd::integrity::problems(paths) {
+            match crate::portalisd::integrity::problems(paths) {
                 Ok(mut software) => problems.append(&mut software),
                 Err(error) => problems.push(format!("software integrity scan failed: {error:#}")),
             }

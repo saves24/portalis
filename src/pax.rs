@@ -6,7 +6,6 @@
 pub(crate) struct RawPaxRecord<'a> {
     pub(crate) key: &'a [u8],
     pub(crate) value: &'a [u8],
-    pub(crate) newline_terminated: bool,
     pub(crate) has_separator: bool,
 }
 
@@ -47,7 +46,6 @@ pub(crate) fn next_pax_record<'a>(body: &'a [u8], cursor: &mut usize) -> Option<
     Some(RawPaxRecord {
         key,
         value,
-        newline_terminated,
         has_separator,
     })
 }

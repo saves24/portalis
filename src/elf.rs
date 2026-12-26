@@ -363,22 +363,61 @@ fn vaddr_to_file_offset(segs: &[Seg], vaddr: u64) -> Option<u64> {
     None
 }
 
-/// Host architecture as an ELF machine number, when it is one this build knows.
-fn host_machine() -> Option<u16> {
-    use goblin::elf::header::{
-        EM_386, EM_AARCH64, EM_ARM, EM_LOONGARCH, EM_PPC64, EM_RISCV, EM_S390, EM_X86_64,
-    };
-    match std::env::consts::ARCH {
-        "x86_64" => Some(EM_X86_64),
-        "x86" => Some(EM_386),
-        "aarch64" => Some(EM_AARCH64),
-        "arm" => Some(EM_ARM),
-        "riscv64" => Some(EM_RISCV),
-        "loongarch64" => Some(EM_LOONGARCH),
-        "powerpc64" => Some(EM_PPC64),
-        "s390x" => Some(EM_S390),
-        _ => None,
+/// ELF e_machine value for the host this binary targets; 0 when unknown.
+pub(crate) fn host_machine() -> u16 {
+    if cfg!(target_arch = "x86_64") {
+        62
+    } else if cfg!(target_arch = "aarch64") {
+        183
+    } else if cfg!(target_arch = "arm") {
+        40
+    } else if cfg!(target_arch = "x86") {
+        3
+    } else if cfg!(target_arch = "riscv64") {
+        243
+    } else {
+        0
     }
+}
+
+fn machine_name(machine: u16) -> &'static str {
+    match machine {
+        62 => "x86_64",
+        183 => "aarch64",
+        40 => "ARM",
+        3 => "x86",
+        243 => "RISC-V",
+        _ => "unknown",
+    }
+}
+
+/// Rejects a stage that contains ELF files for another architecture.
+pub(crate) fn ensure_compatible_tree(root: &Path) -> anyhow::Result<()> {
+    let host = host_machine();
+    if host == 0 {
+        return Ok(());
+    }
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Some(info) = elf_info(entry.path()) else {
+            continue;
+        };
+        if info.machine != host {
+            anyhow::bail!(
+                "package contains a {} ELF file, but this host is {}: {}",
+                machine_name(info.machine),
+                machine_name(host),
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Reads a bare executable ELF and checks that this host can run it.
@@ -417,19 +456,23 @@ pub(crate) fn runnable_elf(path: &Path) -> Result<Option<ElfInfo>> {
             host_bits
         );
     }
-    match host_machine() {
-        Some(machine) if machine == info.machine => Ok(Some(info)),
-        Some(_) => anyhow::bail!(
-            "{} targets ELF machine {}, but this host is {}",
-            path.display(),
-            info.machine,
-            std::env::consts::ARCH
-        ),
-        None => anyhow::bail!(
+    let host = host_machine();
+    if host == 0 {
+        anyhow::bail!(
             "cannot check a bare ELF architecture on {}",
             std::env::consts::ARCH
-        ),
+        );
     }
+    if host != info.machine {
+        anyhow::bail!(
+            "{} targets ELF machine {} ({}), but this host is {}",
+            path.display(),
+            info.machine,
+            machine_name(info.machine),
+            machine_name(host)
+        );
+    }
+    Ok(Some(info))
 }
 
 pub(crate) fn elf_header(path: &Path) -> Option<[u8; 18]> {

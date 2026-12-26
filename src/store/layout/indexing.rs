@@ -16,9 +16,7 @@ pub(crate) fn referenced_cas(paths: &Paths) -> Result<HashSet<String>> {
     let mut referenced = HashSet::new();
     for entry in list_entries_strict(paths)? {
         for planned in &entry.manifest.plan.entries {
-            if entry.manifest.payload_cas
-                || planned.origin == crate::store::plan::PlanEntryOrigin::Host
-            {
+            if entry.manifest.payload_cas {
                 if let crate::store::plan::PlanEntryKind::File { sha256 } = &planned.kind {
                     referenced.insert(sha256.clone());
                 }

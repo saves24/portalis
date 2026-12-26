@@ -7,27 +7,15 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn reconcile_file_kind(
     path: &Path,
-    target: &str,
-    cas_root: Option<&Path>,
+    _target: &str,
 ) -> Result<crate::store::plan::PlanEntryKind> {
-    let sha256 = if crate::store::cas::manifest_path_tracks_cas(target) {
-        if let Some(cas_root) = cas_root {
-            let cas = crate::store::cas::CasStore::new(cas_root.to_path_buf());
-            cas.add_file(path)
-                .with_context(|| format!("storing lifecycle output {target} in CAS"))?
-        } else {
-            crate::util::sha256_file(path)?
-        }
-    } else {
-        crate::util::sha256_file(path)?
-    };
+    let sha256 = crate::util::sha256_file(path)?;
     Ok(crate::store::plan::PlanEntryKind::File { sha256 })
 }
 
 pub(crate) fn reconcile_plan(
     plan: &mut crate::store::plan::StorePlan,
     stage_root: &Path,
-    cas_root: Option<&Path>,
 ) -> Result<()> {
     crate::file_capability::ensure_tree_absent(stage_root, "lifecycle staging")?;
     let mut paths = Vec::new();
@@ -158,7 +146,7 @@ pub(crate) fn reconcile_plan(
                 plan.entries.retain(|item| item.target != entry.target);
                 plan.insert_entry(entry)?;
             } else if metadata.is_file() {
-                let kind = reconcile_file_kind(&path, &target, cas_root)?;
+                let kind = reconcile_file_kind(&path, &target)?;
                 if existing.kind == kind && existing.mode == mode {
                     continue;
                 }
@@ -193,7 +181,7 @@ pub(crate) fn reconcile_plan(
         } else if metadata.is_dir() {
             crate::store::plan::PlanEntryKind::Directory
         } else if metadata.is_file() {
-            reconcile_file_kind(&path, &target, cas_root)?
+            reconcile_file_kind(&path, &target)?
         } else {
             continue;
         };

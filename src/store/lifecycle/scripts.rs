@@ -78,7 +78,7 @@ pub(crate) fn execute_install(
     let script_elapsed = scripts_started.elapsed().as_millis();
     sandbox.cleanup_temporary_links();
     let files_started = Instant::now();
-    reconcile_plan(plan, stage_root, Some(&crate::store::layout::cas(paths)))?;
+    reconcile_plan(plan, stage_root)?;
     let files_ms = files_started.elapsed().as_millis();
     let services = sandbox.recorded_services();
     if let Some(record) = plan.package_lifecycle.first_mut() {

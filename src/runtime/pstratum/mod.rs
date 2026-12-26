@@ -1,11 +1,11 @@
-//! pstratum: a small, non-setuid, Portalis-only Linux launcher runtime.
+//! pstratum: a small, setuid-root, Portalis-only Linux launcher runtime.
 
-#[path = "../../file_capability.rs"]
+#[path = "../../file_capability_core.rs"]
 mod file_capability;
+#[path = "../../file_capability_exec.rs"]
+mod file_capability_exec;
 #[path = "../../lsm.rs"]
 mod lsm;
-#[path = "../../pax.rs"]
-mod pax;
 #[path = "../protocol.rs"]
 mod protocol;
 
@@ -13,8 +13,6 @@ mod cli;
 mod config;
 mod exec;
 mod inspect;
-#[path = "../isolation.rs"]
-mod isolation;
 mod protection;
 mod record;
 mod run;
@@ -72,8 +70,5 @@ fn run() -> Result<i32> {
     let (config_path, target, target_args) = parse_arguments(&args)?;
     let config = read_config(&config_path)?;
     validate_config(&config, &target)?;
-    let isolation = isolation::Isolation::create(isolation::IsolationConfig::runtime_default())?;
-    let result = run_host_view(&config, &target, &target_args, &isolation);
-    drop(isolation);
-    result
+    run_host_view(&config, &target, &target_args)
 }

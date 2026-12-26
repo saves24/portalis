@@ -23,7 +23,6 @@ pub const ARCHIVE_STORES_DIR: &str = "/portalis/archive/stores";
 pub const RUNTIME_DIR: &str = "/portalis/runtime";
 pub const RUNTIME_PSTRATUM: &str = "/portalis/runtime/pstratum";
 pub const RUNTIME_PSTRATUM_VERSION: &str = "/portalis/runtime/pstratum.version";
-pub const RUNTIME_PSTRATUM_SOURCE: &str = "/usr/lib/portalis/pstratum";
 pub const HOST_DEPS_DIR: &str = "/portalis/db/host-deps";
 pub const RECOVERY_DIR: &str = "/portalis/db/state/recovery";
 pub const BUILDS_DIR: &str = "/portalis/db/builds";
@@ -384,7 +383,8 @@ impl Paths {
         self.under(RUNTIME_PSTRATUM_VERSION)
     }
 
-    /// Distribution copy of pstratum installed beside the CLI.
+    /// Optional user override for the pstratum binary: `$PORTALIS_PSTRATUM`,
+    /// then a `pstratum` beside the CLI, then the runtime copy itself.
     pub fn pstratum_source(&self) -> PathBuf {
         if self.is_user() {
             if let Some(value) = std::env::var_os("PORTALIS_PSTRATUM").filter(|v| !v.is_empty()) {
@@ -398,9 +398,8 @@ impl Paths {
                     }
                 }
             }
-            return PathBuf::from(RUNTIME_PSTRATUM_SOURCE);
         }
-        self.under(RUNTIME_PSTRATUM_SOURCE)
+        self.pstratum()
     }
 
     pub fn last_good(&self) -> PathBuf {
@@ -576,6 +575,8 @@ impl Paths {
         Ok(())
     }
 
+    /// Path of a package in the stage Store: the build-time staging area, not
+    /// the published Store (which uses store/layout).
     pub fn package_store_path(&self, name: &str, version: &str, recipe_sha: &str) -> PathBuf {
         let short = recipe_sha.get(..12).unwrap_or(recipe_sha);
         self.store().join(format!("{name}-{version}-{short}"))

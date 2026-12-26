@@ -6,9 +6,17 @@ use anyhow::{bail, Result};
 use clap::Parser;
 
 pub fn main() {
+    let cli = Cli::parse();
+    if matches!(&cli.command, Some(Commands::Daemon)) {
+        if let Err(err) = crate::portalisd::daemon::run() {
+            eprintln!("portalisd: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // a build step that detaches must leave its children below this process
     util::become_subreaper();
-    if let Err(err) = run() {
+    if let Err(err) = run(cli) {
         json::fail(&err);
         eprintln!("{COMMAND_NAME}: {err:#}");
         std::process::exit(1);
@@ -46,12 +54,6 @@ fn open_database(paths: &Paths, reading: bool) -> Result<db::Db> {
     }
 }
 
-fn recover_before_write(paths: &Paths, lock: &crate::util::WriteLock) -> Result<()> {
-    crate::store::remove::recover_pending(paths)?;
-    crate::store::install::reconcile_pending_profile(paths, lock)?;
-    crate::profile::reconcile(paths, lock)
-}
-
 fn dispatch(
     command: ProfileCommand,
     paths: &Paths,
@@ -79,7 +81,7 @@ fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<b
         ProfileCommand::Rollback { target, version } => {
             paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
-            recover_before_write(paths, &_lock)?;
+            crate::install::recover_before_write(paths, &_lock)?;
             let _selector = crate::store::switch::rollback_version(paths, target, version, &_lock)?;
             say!("rolled back {target} to {version}");
             Ok(true)
@@ -96,7 +98,7 @@ fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<b
                 None
             };
             if let Some(lock) = lock.as_ref() {
-                recover_before_write(paths, lock)?;
+                crate::install::recover_before_write(paths, lock)?;
             }
             crate::store::clean::clean(paths, *yes, lock.as_ref())?;
             Ok(true)
@@ -109,7 +111,7 @@ fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<b
             }
             paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
-            recover_before_write(paths, &_lock)?;
+            crate::install::recover_before_write(paths, &_lock)?;
             crate::commands::install::install_store_archives(paths, targets.clone(), &_lock)?;
             Ok(true)
         }
@@ -121,15 +123,15 @@ fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<b
             }
             paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
-            recover_before_write(paths, &_lock)?;
+            crate::install::recover_before_write(paths, &_lock)?;
             crate::commands::install::upgrade_store_archives(paths, targets.clone(), &_lock)?;
             Ok(true)
         }
-        ProfileCommand::Remove { name } => {
+        ProfileCommand::Remove { name, all } => {
             paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
-            recover_before_write(paths, &_lock)?;
-            crate::commands::install::store_remove(name, paths, &_lock)?;
+            crate::install::recover_before_write(paths, &_lock)?;
+            crate::commands::install::store_remove(name.as_deref(), *all, paths, &_lock)?;
             Ok(true)
         }
         ProfileCommand::Generations => {
@@ -139,21 +141,21 @@ fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<b
         ProfileCommand::Use { generation } => {
             paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
-            recover_before_write(paths, &_lock)?;
+            crate::install::recover_before_write(paths, &_lock)?;
             crate::commands::profile::use_generation(paths, *generation, &_lock)?;
             Ok(true)
         }
         ProfileCommand::Wipe { keep } => {
             paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
-            recover_before_write(paths, &_lock)?;
+            crate::install::recover_before_write(paths, &_lock)?;
             crate::commands::profile::wipe(paths, *keep, &_lock)?;
             Ok(true)
         }
         ProfileCommand::Repair => {
             paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
-            recover_before_write(paths, &_lock)?;
+            crate::install::recover_before_write(paths, &_lock)?;
             crate::commands::profile::repair(paths, &_lock)?;
             Ok(true)
         }
@@ -188,8 +190,7 @@ fn command_requires_root(command: Option<&Commands>) -> bool {
     user_command_writes(command)
 }
 
-fn run() -> Result<()> {
-    let cli = Cli::parse();
+fn run(cli: Cli) -> Result<()> {
     util::set_quiet(cli.quiet);
     if cli.version_probe {
         println!("{} {}", COMMAND_NAME, env!("CARGO_PKG_VERSION"));
@@ -235,7 +236,7 @@ fn run() -> Result<()> {
         bail!("a command is required");
     };
     let _lock = util::lock_state(&paths)?;
-    recover_before_write(&paths, &_lock)?;
+    crate::install::recover_before_write(&paths, &_lock)?;
     let mut db = open_database(&paths, false)?;
     dispatch(command, &paths, &mut db, &_lock)
 }

@@ -186,7 +186,16 @@ fn validate_privileged_entries(plan: &StorePlan) -> Result<()> {
         if entry.declared_special_mode().is_none() && entry.original_capability.is_none() {
             continue;
         }
-        if !matches!(entry.kind, PlanEntryKind::File { .. }) {
+        let original = entry.original_mode.unwrap_or(entry.mode) & 0o7777;
+        // /var data directories may carry setgid (but never setuid) and are
+        // allowed to be group-writable; the unprivileged-uid and
+        // world-writable constraints still apply.
+        let var_setgid_dir = matches!(entry.kind, PlanEntryKind::Directory)
+            && under(&entry.target, "/var")
+            && entry.original_capability.is_none()
+            && original & 0o4000 == 0
+            && original & 0o2000 != 0;
+        if !var_setgid_dir && !matches!(entry.kind, PlanEntryKind::File { .. }) {
             bail!(
                 "store entry {} declares privileged metadata but is not a regular file",
                 entry.target
@@ -199,7 +208,15 @@ fn validate_privileged_entries(plan: &StorePlan) -> Result<()> {
                 entry.target
             );
         }
-        let original = entry.original_mode.unwrap_or(entry.mode) & 0o7777;
+        if var_setgid_dir {
+            if original & 0o002 != 0 || entry.mode & 0o002 != 0 {
+                bail!(
+                    "store privileged entry {} must not be world writable",
+                    entry.target
+                );
+            }
+            continue;
+        }
         if original & 0o022 != 0 || entry.mode & 0o022 != 0 {
             bail!(
                 "store privileged entry {} must not be group/other writable",

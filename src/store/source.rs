@@ -63,7 +63,7 @@ pub(crate) fn install(
         outcome.manifest.archive_sha256.clone()
     };
     let cas = CasStore::new(layout::cas(paths));
-    let mut plan = super::plan::build_plan(&metadata, host, &cas)?;
+    let mut plan = super::plan::build_plan(&metadata, host)?;
     if !plan.missing.is_empty() {
         let missing = plan
             .missing

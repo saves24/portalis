@@ -20,9 +20,12 @@ pub(crate) fn remove_entries(
         return Ok(());
     }
 
+    let store_paths: Vec<&std::path::Path> =
+        entries.iter().map(|entry| entry.path.as_path()).collect();
+    let usage = crate::proc::processes_using_many_scoped(&store_paths, paths.is_user())?;
     let mut ids = BTreeSet::new();
     let mut records = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         let name = &entry.manifest.plan.metadata.name;
         if !valid_removal_id(&entry.id) {
             bail!("invalid store id for removal: {:?}", entry.id);
@@ -40,6 +43,20 @@ pub(crate) fn remove_entries(
         }
         if !crate::recipe::valid_package_name(name) {
             bail!("invalid package name in store manifest: {name}");
+        }
+        let users = &usage[index];
+        if !users.is_empty() {
+            let who: Vec<String> = users
+                .iter()
+                .take(5)
+                .map(|(pid, command)| format!("{command}({pid})"))
+                .collect();
+            bail!(
+                "{} {} is in use by {}; close the running processes before removing",
+                name,
+                entry.manifest.plan.metadata.version,
+                who.join(", ")
+            );
         }
         records.push(RemovalRecord {
             id: entry.id.clone(),
@@ -106,6 +123,25 @@ pub(crate) fn remove_entries(
         crate::util::warn(format_args!("CAS entries were not reclaimed: {error:#}"));
         bail!("store removal completed, but cleanup is incomplete: CAS reclamation: {error:#}");
     }
+    if paths.db_file().exists() {
+        match crate::db::Db::open(paths, crate::db::Access::Write) {
+            Ok(db) => {
+                if let Err(error) = db.prune_missing_build_dependencies() {
+                    crate::util::warn(format_args!(
+                        "build dependency references were not pruned: {error:#}"
+                    ));
+                }
+            }
+            Err(error) => crate::util::warn(format_args!(
+                "build dependency references were not pruned: {error:#}"
+            )),
+        }
+    }
     crate::profile::sync_after_store_change(paths, _lock)?;
+    if let Err(error) = crate::profile::cleanup_unused(paths) {
+        crate::util::warn(format_args!(
+            "profile var directory cleanup failed: {error:#}"
+        ));
+    }
     Ok(())
 }

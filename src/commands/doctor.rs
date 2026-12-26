@@ -53,6 +53,7 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
     check_layout(paths, &mut report);
     check_runtime(&mut report);
     check_stores(paths, &mut report);
+    check_reclaimable(paths, &mut report);
     check_run_records(paths, &mut report);
     check_profiles(paths, &mut report);
     check_sandbox(paths, &mut report);
@@ -80,13 +81,30 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
     report.finish()
 }
 
+/// Compares daemon software version against the CLI's actual version.
+fn daemon_version_matches(status_version: &str) -> bool {
+    status_version.trim() == env!("CARGO_PKG_VERSION")
+}
+
 /// Reports portalisd daemon status and verification, falling back to a
 /// read-only local scan when the daemon is unavailable or busy.
 fn check_portalisd(paths: &Paths, report: &mut Report) {
     let mut portalisd_running = false;
+    let mut portalisd_version_matches = true;
     match crate::portalisd::client::status(paths, std::time::Duration::from_millis(200)) {
         Ok(status) => {
             portalisd_running = true;
+            if !daemon_version_matches(&status.version) {
+                portalisd_version_matches = false;
+                report.warn(
+                    "portalisd",
+                    format!(
+                        "daemon version {} differs from CLI {}; running local read-only verification",
+                        status.version.trim(),
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                );
+            }
             say!(
                 "portalisd: running {} (pid {})\n",
                 status.version,
@@ -136,34 +154,37 @@ fn check_portalisd(paths: &Paths, report: &mut Report) {
         }
     }
     let mut portalisd_verified = false;
-    match crate::portalisd::client::verify(paths, std::time::Duration::from_secs(10)) {
-        Ok(verify_report) => {
-            portalisd_verified = true;
-            if verify_report.busy {
-                portalisd_verified = false;
-                report.warn(
+    // Version mismatch: skip daemon verify, fall through to local inspection.
+    if portalisd_version_matches {
+        match crate::portalisd::client::verify(paths, std::time::Duration::from_secs(10)) {
+            Ok(verify_report) => {
+                portalisd_verified = true;
+                if verify_report.busy {
+                    portalisd_verified = false;
+                    report.warn(
                     "portalisd",
                     "write transaction in progress; portalisd verification skipped, running read-only local scan",
                 );
-            } else {
-                let mut seen = std::collections::BTreeSet::new();
-                if verify_report.needs_reinstall {
-                    seen.insert("data root requires reinstall".to_string());
-                    report.fail("portalisd", "data root requires reinstall");
-                }
-                for problem in verify_report.problems {
-                    if seen.insert(problem.clone()) {
-                        report.fail("portalisd", problem);
+                } else {
+                    let mut seen = std::collections::BTreeSet::new();
+                    if verify_report.needs_reinstall {
+                        seen.insert("data root requires reinstall".to_string());
+                        report.fail("portalisd", "data root requires reinstall");
+                    }
+                    for problem in verify_report.problems {
+                        if seen.insert(problem.clone()) {
+                            report.fail("portalisd", problem);
+                        }
                     }
                 }
             }
-        }
-        Err(error) => {
-            if portalisd_running {
-                report.warn(
-                    "portalisd",
-                    format!("verification request failed; running local scan: {error:#}"),
-                );
+            Err(error) => {
+                if portalisd_running {
+                    report.warn(
+                        "portalisd",
+                        format!("verification request failed; running local scan: {error:#}"),
+                    );
+                }
             }
         }
     }
@@ -259,9 +280,74 @@ fn check_stores(paths: &Paths, report: &mut Report) {
     }
 }
 
+/// Estimates inactive stores that `clean --yes` could reclaim (read-only).
+fn check_reclaimable(paths: &Paths, report: &mut Report) {
+    let candidates = match crate::store::clean::inactive_stores(paths) {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            report.warn(
+                "reclaimable",
+                format!("cannot compute reclaimable stores: {error:#}"),
+            );
+            return;
+        }
+    };
+    let caches = match crate::store::clean::inactive_build_cache(paths) {
+        Ok(caches) => caches,
+        Err(error) => {
+            report.warn(
+                "reclaimable",
+                format!("cannot compute reclaimable build caches: {error:#}"),
+            );
+            return;
+        }
+    };
+    let mut inactive = 0usize;
+    let mut bytes = 0u64;
+    for entry in &candidates.reclaimable {
+        inactive += 1;
+        bytes = bytes.saturating_add(
+            walkdir::WalkDir::new(&entry.path)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item.metadata().ok())
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len())
+                .sum::<u64>(),
+        );
+    }
+    let mut cache_count = 0usize;
+    for path in &caches.reclaimable {
+        cache_count += 1;
+        bytes = bytes.saturating_add(
+            walkdir::WalkDir::new(path)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item.metadata().ok())
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len())
+                .sum::<u64>(),
+        );
+    }
+    let human = if bytes >= 1 << 30 {
+        format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1u64 << 20) as f64)
+    };
+    let mut detail = format!(
+        "{inactive} inactive store(s), {cache_count} build cache(s), {human} reclaimable (clean --yes to remove)"
+    );
+    let in_use = candidates.in_use.len() + caches.in_use.len();
+    if in_use > 0 {
+        detail.push_str(&format!("; {in_use} in use (skipped)"));
+    }
+    report.ok("reclaimable", detail);
+}
+
 fn check_run_records(paths: &Paths, report: &mut Report) {
     use crate::store::runtime_status;
-    use crate::store::runtime_status::stale_reason;
     let records = match runtime_status::run_records(paths) {
         Ok(records) => records,
         Err(error) => {
@@ -279,7 +365,7 @@ fn check_run_records(paths: &Paths, report: &mut Report) {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        if let Some(reason) = stale_reason(record) {
+        if let Some(reason) = runtime_status::stale_reason(record) {
             stale_count += 1;
             report.warn("runtime", format!("stale {name}: {reason}"));
         } else if record.state == "failed" {
@@ -400,6 +486,7 @@ fn doctor_user(paths: &Paths, report: &mut Report) -> Result<()> {
     say!("Portalis Doctor (user scope)\n");
     check_portalisd(paths, report);
     check_layout(paths, report);
+    check_reclaimable(paths, report);
     if paths.is_initialized() {
         report.ok("initialization", "user layout marker present");
     } else {
@@ -419,17 +506,25 @@ fn doctor_user(paths: &Paths, report: &mut Report) -> Result<()> {
                 ),
             );
         }
-        Ok(None) => report.fail(
-            "runtime",
-            format!(
-                "pstratum not found (looked for {} and {})",
-                paths.pstratum().display(),
-                paths.pstratum_source().display()
-            ),
-        ),
+        Ok(None) => {
+            let runtime = paths.pstratum();
+            let source = paths.pstratum_source();
+            let message = if source == runtime {
+                format!("pstratum not found (looked for {})", runtime.display())
+            } else {
+                format!(
+                    "pstratum not found (looked for {} and {})",
+                    runtime.display(),
+                    source.display()
+                )
+            };
+            report.fail("runtime", message);
+        }
         Err(error) => report.fail("runtime", format!("{error:#}")),
     }
     check_stores(paths, report);
+    check_profiles(paths, report);
+    check_sandbox(paths, report);
     check_run_records(paths, report);
     check_disk(paths, report);
     match Db::open(paths, db::Access::Read) {

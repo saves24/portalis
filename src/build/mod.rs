@@ -239,6 +239,7 @@ pub(crate) fn build(request: BuildRequest<'_>) -> Result<BuildOutcome> {
     refresh_makeflags(&mut envs);
     crate::progress::enter_phase(3);
     execute_build(recipe, &prepared, &envs, &rpath_entries, &mut log)?;
+    crate::elf::ensure_compatible_tree(&prepared.stage)?;
     crate::progress::enter_phase(4);
     let mut allowed = vec![planned_store.clone()];
     allowed.extend(dep_stores.iter().cloned());

@@ -2,6 +2,7 @@
 use anyhow::Result;
 use std::path::Path;
 
+use crate::util::bwrap;
 use crate::util::sandbox::{read_only_view, SandboxPolicy, BUILD_ROOT, DEPS_ROOT};
 
 use super::prepare_workspace_dir;
@@ -27,9 +28,7 @@ pub(super) fn namespace_arguments(policy: Option<&SandboxPolicy>) -> Vec<String>
 fn host_mounts() -> Vec<String> {
     let mut bind: Vec<String> = Vec::new();
     for (host, inside) in read_only_view() {
-        bind.push("--ro-bind".into());
-        bind.push(host);
-        bind.push(inside);
+        bwrap::ro_bind(&mut bind, host, inside);
     }
     bind
 }
@@ -38,19 +37,18 @@ fn policy_mounts(policy: Option<&SandboxPolicy>) -> Vec<String> {
     let mut bind: Vec<String> = Vec::new();
     if let Some(policy) = policy {
         if !policy.deps.is_empty() {
-            bind.push("--tmpfs".into());
-            bind.push(DEPS_ROOT.into());
+            bwrap::tmpfs(&mut bind, DEPS_ROOT);
             for (name, store) in &policy.deps {
-                bind.push("--ro-bind".into());
-                bind.push(store.to_string_lossy().into_owned());
-                bind.push(format!("{DEPS_ROOT}/{name}"));
+                bwrap::ro_bind(
+                    &mut bind,
+                    store.to_string_lossy().into_owned(),
+                    format!("{DEPS_ROOT}/{name}"),
+                );
             }
         }
         for path in &policy.read {
             if std::path::Path::new(path).exists() {
-                bind.push("--ro-bind".into());
-                bind.push(path.clone());
-                bind.push(path.clone());
+                bwrap::ro_bind(&mut bind, path.clone(), path.clone());
             }
         }
     }
@@ -60,21 +58,17 @@ fn policy_mounts(policy: Option<&SandboxPolicy>) -> Vec<String> {
 fn path_mounts() -> Vec<String> {
     let mut bind: Vec<String> = Vec::new();
     if std::path::Path::new(crate::paths::ETC_DIR).exists() {
-        bind.push("--tmpfs".into());
-        bind.push(crate::paths::ETC_DIR.into());
+        bwrap::tmpfs(&mut bind, crate::paths::ETC_DIR);
     }
     for hidden in ["root", "home", "portalis", "var/portalis", "usr/portalis"] {
         let hidden = format!("/{hidden}");
         if std::path::Path::new(&hidden).exists() {
-            bind.push("--tmpfs".into());
-            bind.push(hidden);
+            bwrap::tmpfs(&mut bind, hidden);
         }
     }
     for secret in ["/etc/shadow", "/etc/gshadow"] {
         if std::path::Path::new(secret).exists() {
-            bind.push("--ro-bind".into());
-            bind.push("/dev/null".into());
-            bind.push(secret.into());
+            bwrap::ro_bind(&mut bind, "/dev/null", secret);
         }
     }
     bind
@@ -83,11 +77,10 @@ fn path_mounts() -> Vec<String> {
 pub(super) fn mount_arguments(policy: Option<&SandboxPolicy>) -> Vec<String> {
     let mut bind = host_mounts();
     bind.extend(policy_mounts(policy));
-    for value in [
-        "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/dev/shm",
-    ] {
-        bind.push(value.into());
-    }
+    bwrap::dev(&mut bind, "/dev");
+    bwrap::proc(&mut bind, "/proc");
+    bwrap::tmpfs(&mut bind, "/tmp");
+    bwrap::tmpfs(&mut bind, "/dev/shm");
     bind.extend(path_mounts());
     bind
 }
@@ -115,43 +108,45 @@ pub(super) fn workspace_arguments(
         None => (cwd.to_path_buf(), cwd.to_string_lossy().to_string(), false),
     };
     let root_text = root.to_string_lossy().to_string();
-    let mut sandbox = vec![
-        "--bind".to_string(),
+    let mut sandbox = Vec::new();
+    bwrap::bind(
+        &mut sandbox,
         root_text.clone(),
         if virtual_root {
             BUILD_ROOT.to_string()
         } else {
             root_text.clone()
         },
-        "--chdir".to_string(),
-        virtual_cwd.clone(),
-    ];
+    );
+    bwrap::chdir(&mut sandbox, virtual_cwd.clone());
     if let Some(policy) = policy {
         for path in &policy.writable {
-            sandbox.push("--bind".into());
-            sandbox.push(path.clone());
-            sandbox.push(path.clone());
+            bwrap::bind(&mut sandbox, path.clone(), path.clone());
         }
     }
     let base = if virtual_root { root.as_path() } else { cwd };
     let tmp = base.join(".tmp");
     prepare_workspace_dir(&tmp, effective_uid)?;
-    sandbox.push("--setenv".into());
-    sandbox.push("TMPDIR".into());
-    sandbox.push(if virtual_root {
-        format!("{BUILD_ROOT}/.tmp")
-    } else {
-        tmp.to_string_lossy().to_string()
-    });
+    bwrap::setenv(
+        &mut sandbox,
+        "TMPDIR",
+        if virtual_root {
+            format!("{BUILD_ROOT}/.tmp")
+        } else {
+            tmp.to_string_lossy().to_string()
+        },
+    );
     let home = base.join(".home");
     prepare_workspace_dir(&home, effective_uid)?;
-    sandbox.push("--setenv".into());
-    sandbox.push("HOME".into());
-    sandbox.push(if virtual_root {
-        format!("{BUILD_ROOT}/.home")
-    } else {
-        home.to_string_lossy().to_string()
-    });
+    bwrap::setenv(
+        &mut sandbox,
+        "HOME",
+        if virtual_root {
+            format!("{BUILD_ROOT}/.home")
+        } else {
+            home.to_string_lossy().to_string()
+        },
+    );
     sandbox.push("--".into());
     Ok(sandbox)
 }

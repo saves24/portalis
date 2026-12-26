@@ -4,7 +4,7 @@
 
 ## 这是什么
 
-Portalis 是 Linux 上的软件包管理器。它从本地归档安装软件，为软件命令创建宿主入口，并支持升级、回滚和删除。安装后的命令是 `moirse`。
+Portalis 是面向嵌入式系统和服务器系统的轻量级 Linux 软件包管理器。它从本地归档安装软件，为软件命令创建宿主入口，并支持升级、回滚和删除。安装后的命令是 `moirse`。
 
 预构建归档的依赖会随软件放入独立目录，不会安装到宿主机包管理器。源码归档会在独立目录中构建。安装时会提示随软件集成的服务，是否启用、禁用或删除由用户自行决定。
 
@@ -64,7 +64,7 @@ Portalis 的所有用户命令都通过 `moirse` 提供：
 | --- | --- |
 | `moirse profile install ARCHIVE...` | 安装一个或多个源码归档或预构建归档。 |
 | `moirse profile upgrade ARCHIVE...` | 使用一个或多个归档升级已安装软件。 |
-| `moirse profile remove NAME` | 删除某个软件名下的所有 Store；`moirse profile remove all` 删除全部 Store。 |
+| `moirse profile remove NAME` | 删除某个软件名下的所有 Store；`moirse profile remove --all` 删除全部 Store，`moirse profile remove all` 只删除名为 all 的软件。 |
 | `moirse profile ls` | 列出已安装的应用 Store 和命令入口。 |
 | `moirse profile which SOFTWARE` | 显示某软件当前选中的已安装 Store。 |
 | `moirse profile rollback NAME VERSION` | 将软件切换回某个归档版本。 |

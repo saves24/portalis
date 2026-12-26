@@ -3,12 +3,9 @@
 //! The CLI has its own runtime selection code; this module only reports what
 //! the daemon can see without executing an untrusted candidate.
 
-use sha2::Digest;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-
 use crate::paths::Paths;
 use crate::portalisd::protocol::RuntimeStatus;
+use crate::runtime::backend;
 
 pub fn inspect(paths: &Paths) -> RuntimeStatus {
     if paths.is_user() {
@@ -17,28 +14,47 @@ pub fn inspect(paths: &Paths) -> RuntimeStatus {
     let pstratum = paths.pstratum();
     match std::fs::symlink_metadata(&pstratum) {
         Ok(metadata) => {
-            if let Some(problem) = validate(&pstratum, &metadata) {
+            let path = pstratum.to_string_lossy().to_string();
+            if let Err(error) = backend::validate_pstratum(&pstratum, &metadata, true) {
                 return RuntimeStatus {
                     backend: "pstratum".into(),
-                    path: pstratum.to_string_lossy().to_string(),
-                    version: version(paths),
+                    path,
+                    version: backend::pstratum_marker_version(paths),
                     ok: false,
-                    problem: Some(problem),
+                    problem: Some(format!("{error:#}")),
                 };
             }
-            let version = version(paths);
-            if let Some(problem) = integrity(paths, &pstratum) {
-                return RuntimeStatus {
-                    backend: "pstratum".into(),
-                    path: pstratum.to_string_lossy().to_string(),
-                    version,
-                    ok: false,
-                    problem: Some(problem),
-                };
+            let version = backend::pstratum_marker_version(paths);
+            match backend::read_pstratum_marker(paths) {
+                Some((_marker_version, digest)) => {
+                    if let Err(error) = backend::validate_pstratum_integrity(&pstratum, &digest) {
+                        return RuntimeStatus {
+                            backend: "pstratum".into(),
+                            path,
+                            version,
+                            ok: false,
+                            problem: Some(format!("{error:#}")),
+                        };
+                    }
+                }
+                None => {
+                    let problem = if paths.pstratum_version().exists() {
+                        "pstratum version marker is invalid"
+                    } else {
+                        "pstratum version marker is missing"
+                    };
+                    return RuntimeStatus {
+                        backend: "pstratum".into(),
+                        path,
+                        version,
+                        ok: false,
+                        problem: Some(problem.into()),
+                    };
+                }
             }
             return RuntimeStatus {
                 backend: "pstratum".into(),
-                path: pstratum.to_string_lossy().to_string(),
+                path,
                 version,
                 ok: true,
                 problem: None,
@@ -89,76 +105,4 @@ fn inspect_user(paths: &Paths) -> RuntimeStatus {
             problem: Some(format!("{error:#}")),
         },
     }
-}
-
-fn validate(path: &Path, metadata: &std::fs::Metadata) -> Option<String> {
-    if metadata.file_type().is_symlink() {
-        return Some(format!("{} must not be a symbolic link", path.display()));
-    }
-    if !metadata.is_file() {
-        return Some(format!("{} is not a regular file", path.display()));
-    }
-    if metadata.uid() != 0 {
-        return Some(format!("{} must be owned by root", path.display()));
-    }
-    if metadata.mode() & 0o022 != 0 {
-        return Some(format!(
-            "{} must not be writable by group or other",
-            path.display()
-        ));
-    }
-    if metadata.mode() & 0o111 == 0 {
-        return Some(format!("{} is not executable", path.display()));
-    }
-    if metadata.mode() & 0o4000 == 0 {
-        return Some(format!(
-            "{} must be setuid root for privileged launchers",
-            path.display()
-        ));
-    }
-    if metadata.mode() & 0o444 == 0 {
-        return Some(format!(
-            "{} is not readable by unprivileged launchers",
-            path.display()
-        ));
-    }
-    if metadata.len() == 0 {
-        return Some(format!("{} is empty", path.display()));
-    }
-    None
-}
-
-fn version(paths: &Paths) -> Option<String> {
-    let text = std::fs::read_to_string(paths.pstratum_version()).ok()?;
-    let version = text.lines().next()?.trim();
-    (!version.is_empty()).then(|| version.to_string())
-}
-
-fn integrity(paths: &Paths, pstratum: &Path) -> Option<String> {
-    let marker = match std::fs::read_to_string(paths.pstratum_version()) {
-        Ok(marker) => marker,
-        Err(_) => return Some("pstratum version marker is missing".into()),
-    };
-    let mut lines = marker.lines();
-    let version = lines.next().unwrap_or_default().trim();
-    let digest = lines.next().unwrap_or_default().trim();
-    if version.is_empty() {
-        return Some("pstratum version marker is missing".into());
-    }
-    if digest.len() != 64
-        || !digest
-            .chars()
-            .all(|character| character.is_ascii_hexdigit())
-    {
-        return Some("pstratum version marker is invalid".into());
-    }
-    let bytes = match std::fs::read(pstratum) {
-        Ok(bytes) => bytes,
-        Err(_) => return Some("pstratum could not be read for integrity checking".into()),
-    };
-    let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
-    if !actual.eq_ignore_ascii_case(digest) {
-        return Some("pstratum integrity check failed".into());
-    }
-    None
 }

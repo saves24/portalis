@@ -3,8 +3,9 @@
 use anyhow::{bail, Result};
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+use crate::archive::fd::{apply_metadata_fd, create_symlink_at};
 
 use super::parse::{max_unpacked_bytes, MAX_MEMBERS, MAX_PATH_COMPONENTS};
 use super::{Cursor, Kind, Member};
@@ -19,10 +20,7 @@ pub fn extract<R: Read>(reader: &mut R, root: &Path) -> Result<usize> {
 }
 
 fn extract_with_times<R: Read>(reader: &mut R, root: &Path, preserve_times: bool) -> Result<usize> {
-    let root_file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(root)?;
+    let root_file = crate::archive::fd::open_root(root)?;
     let root_fd = root_file.as_raw_fd();
     let mut cursor = Cursor::new(reader);
     let mut created = 0usize;
@@ -145,22 +143,19 @@ fn create_file<R: std::io::Read>(
     // Safety: fd came from openat just above and is owned here.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     cursor.copy_data(member.size, &mut file)?;
-    if unsafe { libc::geteuid() } == 0 {
-        if let (Some(uid), Some(gid)) = (member.uid, member.gid) {
-            // Safety: fd is the file handle just written.
-            if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-        }
-    }
-    // the archive's mode applies, minus the bits that change identity
-    // Safety: fchmod only reads the descriptor and the mode.
-    if unsafe { libc::fchmod(file.as_raw_fd(), member.mode & 0o777) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    if preserve_times {
-        set_mtime(file.as_raw_fd(), member.mtime)?;
-    }
+    let mtime = if preserve_times && member.mtime >= 0 {
+        Some(member.mtime as u32)
+    } else {
+        None
+    };
+    // Safety: apply_metadata_fd only reads the descriptor and the metadata.
+    apply_metadata_fd(
+        file.as_raw_fd(),
+        member.mode & 0o777,
+        member.uid,
+        member.gid,
+        mtime,
+    )?;
     Ok(())
 }
 
@@ -171,53 +166,21 @@ fn create_symlink(
     preserve_times: bool,
 ) -> Result<()> {
     let target = member.link_target.clone().unwrap_or_default();
-    ensure_link_stays_inside(&member.path, &target)?;
-    let target_c = std::ffi::CString::new(target)?;
-    // Safety: symlinkat only reads both strings.
-    let rc = unsafe { libc::symlinkat(target_c.as_ptr(), dir_fd, name.as_ptr()) };
-    if rc != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(error.into());
-        }
-        // Safety: name and dir_fd are valid for the entry just created.
-        if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // Safety: the same strings and directory descriptor as the first call.
-        let retry = unsafe { libc::symlinkat(target_c.as_ptr(), dir_fd, name.as_ptr()) };
-        if retry != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
-    if unsafe { libc::geteuid() } == 0 {
-        if let (Some(uid), Some(gid)) = (member.uid, member.gid) {
-            // Safety: symlinkat created this exact entry under dir_fd.
-            if unsafe { libc::fchownat(dir_fd, name.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) }
-                != 0
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
-        }
-    }
-    if preserve_times && member.mtime >= 0 {
-        let stamp = libc::timespec {
-            tv_sec: member.mtime,
-            tv_nsec: 0,
-        };
-        // Safety: symlinkat created this entry and the nofollow flag keeps it a link.
-        if unsafe {
-            libc::utimensat(
-                dir_fd,
-                name.as_ptr(),
-                [stamp, stamp].as_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
+    let mtime = if preserve_times && member.mtime >= 0 {
+        Some(member.mtime as u32)
+    } else {
+        None
+    };
+    // Safety: create_symlink_at only reads the strings and the descriptor.
+    create_symlink_at(
+        dir_fd,
+        name,
+        &member.path,
+        &target,
+        member.uid,
+        member.gid,
+        mtime,
+    )?;
     Ok(())
 }
 

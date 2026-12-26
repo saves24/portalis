@@ -274,9 +274,6 @@ pub(crate) fn copy_into_live(
     Ok(format!("{parent}{final_name}"))
 }
 
-/// Directories on the way to `rel` that a non-root account could replace: mode
-/// bits for group or other, without the sticky bit that protects the entries in
-/// them. The final component is not a parent and is left out.
 pub(crate) fn live_path(root: &Path, absolute: &str) -> PathBuf {
     let path = Path::new(absolute);
     if root != Path::new("/") && path.starts_with(root) {

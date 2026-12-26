@@ -44,9 +44,6 @@ fn parts_of(path: &Path) -> Result<Vec<Part>> {
     Ok(parts)
 }
 
-/// Rewrites an absolute symlink target into the relative equivalent when it
-/// resolves inside this tree. A target outside the tree is kept as written and
-/// policy validation decides whether it is allowed.
 pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result<()> {
     let stage_root = format!("{BUILD_ROOT}/stage");
     for entry in walkdir::WalkDir::new(root)

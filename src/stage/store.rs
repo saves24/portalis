@@ -1,4 +1,7 @@
 //! Store identity, reuse and placement.
+//!
+//! The stage Store is the build-time staging area; it is not the published
+//! Store. The published Store lives under store/layout.
 use crate::archive::{
     collect_dirs, collect_files, copy_tree, digest_of, normalized_dir_mode, tree_digest,
     STORE_ONLY_MARKER,

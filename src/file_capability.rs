@@ -1,18 +1,24 @@
-#![allow(dead_code)]
-
 //! Detection of Linux `security.capability` xattrs on package and store files.
+//!
+//! The shared detection primitives live in `file_capability_core.rs`, which is
+//! also compiled standalone by pstratum via `#[path]`.
+
+#[path = "file_capability_core.rs"]
+mod core;
 
 use crate::pax::next_pax_record;
 use anyhow::{bail, Context, Result};
-use std::ffi::CString;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub(crate) const FILE_CAPABILITY_XATTR: &str = "security.capability";
+pub(crate) use core::{
+    decode_capability_hex, ensure_open_file_absent, validate_capability_xattr,
+    FILE_CAPABILITY_XATTR,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileCapabilityState {
@@ -59,126 +65,26 @@ impl FileCapabilityState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileIdentity {
-    pub(crate) dev: u64,
-    pub(crate) ino: u64,
-}
-
-pub(crate) fn identity(metadata: &Metadata) -> FileIdentity {
-    use std::os::unix::fs::MetadataExt;
-    FileIdentity {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-    }
-}
-
-pub(crate) fn identity_from_fd(file: &File) -> io::Result<FileIdentity> {
-    let metadata = file.metadata()?;
-    Ok(identity(&metadata))
-}
-
-/// Validates the binary layout of a Linux `security.capability` value.
-pub(crate) fn validate_capability_xattr(data: &[u8]) -> std::result::Result<(), &'static str> {
-    const REVISION_MASK: u32 = 0xff00_0000;
-    const EFFECTIVE: u32 = 0x0000_0001;
-    const REV1: u32 = 0x0100_0000;
-    const REV2: u32 = 0x0200_0000;
-    const REV3: u32 = 0x0300_0000;
-
-    if data.len() < 4 {
-        return Err("value is shorter than the capability header");
-    }
-    let magic_etc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let revision = magic_etc & REVISION_MASK;
-    let flags = magic_etc & !REVISION_MASK;
-    if flags & !EFFECTIVE != 0 {
-        return Err("unknown capability flags");
-    }
-    let expected_len = match revision {
-        REV1 => 12,
-        REV2 => 20,
-        REV3 => 24,
-        _ => return Err("unknown capability revision"),
-    };
-    if data.len() != expected_len {
-        return Err("capability value has an unexpected length");
-    }
-    Ok(())
-}
-
-pub(crate) fn encode_capability_hex(data: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(data.len() * 2);
-    for byte in data {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
-pub(crate) fn decode_capability_hex(text: &str) -> Result<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        bail!("security.capability metadata has an odd hex length");
-    }
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    let mut index = 0usize;
-    let nibble = |byte: u8| -> Result<u8> {
-        match byte {
-            b'0'..=b'9' => Ok(byte - b'0'),
-            b'a'..=b'f' => Ok(byte - b'a' + 10),
-            b'A'..=b'F' => Ok(byte - b'A' + 10),
-            _ => bail!("security.capability metadata contains a non-hex byte"),
+impl From<core::CapabilityState> for FileCapabilityState {
+    fn from(state: core::CapabilityState) -> Self {
+        match state {
+            core::CapabilityState::Absent => Self::Absent,
+            core::CapabilityState::Present { raw } => Self::Present { raw },
+            core::CapabilityState::FileSystemUnsupported => Self::FileSystemUnsupported,
+            core::CapabilityState::PermissionDenied => Self::PermissionDenied,
+            core::CapabilityState::NotFound => Self::NotFound,
+            core::CapabilityState::InvalidFormat { reason } => Self::InvalidFormat { reason },
+            core::CapabilityState::Io { errno, message } => Self::Io { errno, message },
         }
-    };
-    while index < bytes.len() {
-        out.push((nibble(bytes[index])? << 4) | nibble(bytes[index + 1])?);
-        index += 2;
     }
-    validate_capability_xattr(&out)
-        .map_err(|reason| anyhow::anyhow!("security.capability metadata is invalid: {reason}"))?;
-    Ok(out)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExecCapabilities {
-    pub(crate) effective: bool,
-    pub(crate) permitted: [u32; 2],
-    pub(crate) inheritable: [u32; 2],
-    pub(crate) rootid: u32,
+/// Inspects `security.capability` on an already-open file descriptor.
+pub(crate) fn inspect_open_file(file: &File) -> FileCapabilityState {
+    core::inspect_open_file(file).into()
 }
 
-pub(crate) fn exec_capabilities(data: &[u8]) -> Result<ExecCapabilities> {
-    validate_capability_xattr(data)
-        .map_err(|reason| anyhow::anyhow!("security.capability metadata is invalid: {reason}"))?;
-    let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let revision = magic & 0xff00_0000;
-    let effective = magic & 0x0000_0001 != 0;
-    let word = |offset: usize| -> u32 {
-        if data.len() >= offset + 4 {
-            u32::from_le_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-            ])
-        } else {
-            0
-        }
-    };
-    let permitted = [word(4), if revision >= 0x0200_0000 { word(12) } else { 0 }];
-    let inheritable = [word(8), if revision >= 0x0200_0000 { word(16) } else { 0 }];
-    let rootid = if revision >= 0x0300_0000 { word(20) } else { 0 };
-    Ok(ExecCapabilities {
-        effective,
-        permitted,
-        inheritable,
-        rootid,
-    })
-}
-
-fn decode_base64(value: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(value: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut buffer = 0u32;
     let mut bits = 0u8;
@@ -202,6 +108,16 @@ fn decode_base64(value: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+pub(crate) fn encode_capability_hex(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(data.len() * 2);
+    for byte in data {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Extracts and validates `security.capability` from raw PAX records.
@@ -239,24 +155,6 @@ pub(crate) fn pax_body_security_capability(body: &[u8]) -> Result<Option<Vec<u8>
     Ok(found)
 }
 
-fn classify_xattr_errno(error: &io::Error) -> FileCapabilityState {
-    let errno = error.raw_os_error().unwrap_or(0);
-    if errno == libc::ENODATA {
-        FileCapabilityState::Absent
-    } else if errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP {
-        FileCapabilityState::FileSystemUnsupported
-    } else if errno == libc::EACCES || errno == libc::EPERM {
-        FileCapabilityState::PermissionDenied
-    } else if errno == libc::ENOENT {
-        FileCapabilityState::NotFound
-    } else {
-        FileCapabilityState::Io {
-            errno,
-            message: error.to_string(),
-        }
-    }
-}
-
 fn classify_open_error(error: &io::Error) -> FileCapabilityState {
     let errno = error.raw_os_error().unwrap_or(0);
     if errno == libc::ENOENT {
@@ -273,40 +171,6 @@ fn classify_open_error(error: &io::Error) -> FileCapabilityState {
             message: error.to_string(),
         }
     }
-}
-
-/// Inspects `security.capability` on an already-open file descriptor.
-pub(crate) fn inspect_fd(fd: RawFd) -> FileCapabilityState {
-    let name = CString::new(FILE_CAPABILITY_XATTR).expect("xattr name has no NUL");
-    let size = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) };
-    if size < 0 {
-        return classify_xattr_errno(&io::Error::last_os_error());
-    }
-    if size == 0 {
-        return FileCapabilityState::InvalidFormat {
-            reason: "empty capability value",
-        };
-    }
-    if size > 64 {
-        return FileCapabilityState::InvalidFormat {
-            reason: "capability value is implausibly large",
-        };
-    }
-    let mut buffer = vec![0u8; size as usize];
-    let got =
-        unsafe { libc::fgetxattr(fd, name.as_ptr(), buffer.as_mut_ptr().cast(), buffer.len()) };
-    if got < 0 {
-        return classify_xattr_errno(&io::Error::last_os_error());
-    }
-    buffer.truncate(got as usize);
-    match validate_capability_xattr(&buffer) {
-        Ok(()) => FileCapabilityState::Present { raw: buffer },
-        Err(reason) => FileCapabilityState::InvalidFormat { reason },
-    }
-}
-
-pub(crate) fn inspect_open_file(file: &File) -> FileCapabilityState {
-    inspect_fd(file.as_raw_fd())
 }
 
 /// Opens a path without following a final symlink and inspects the actual file object.
@@ -329,11 +193,7 @@ pub(crate) fn inspect_regular_path(path: &Path) -> FileCapabilityState {
     inspect_open_file(&file)
 }
 
-pub(crate) fn ensure_state_absent(
-    state: FileCapabilityState,
-    path: &Path,
-    context: &str,
-) -> Result<()> {
+fn ensure_local_state_absent(state: FileCapabilityState, path: &Path, context: &str) -> Result<()> {
     match state {
         FileCapabilityState::Absent => Ok(()),
         other => bail!(
@@ -348,12 +208,7 @@ pub(crate) fn ensure_state_absent(
 /// Any state other than a confirmed absence is treated as unsafe.
 pub(crate) fn ensure_absent(path: &Path, context: &str) -> Result<()> {
     let state = inspect_regular_path(path);
-    ensure_state_absent(state, path, context)
-}
-
-pub(crate) fn ensure_open_file_absent(file: &File, path: &Path, context: &str) -> Result<()> {
-    let state = inspect_open_file(file);
-    ensure_state_absent(state, path, context)
+    ensure_local_state_absent(state, path, context)
 }
 
 /// Walk every regular file under `root` and reject anything that does not confirm
@@ -414,24 +269,6 @@ pub(crate) fn is_security_capability_key(key: &[u8]) -> bool {
         || key == b"LIBARCHIVE.xattr.security.capability"
         || key == b"security.capability"
         || key.ends_with(b"xattr.security.capability")
-}
-
-/// Parses raw PAX records sufficiently to identify file capability metadata
-/// before the normal UTF-8 record parser rejects binary xattr values.
-pub(crate) fn pax_body_carries_security_capability(body: &[u8]) -> Result<bool> {
-    let mut cursor = 0;
-    while let Some(record) = next_pax_record(body, &mut cursor) {
-        if !record.newline_terminated {
-            return Ok(false);
-        }
-        if !record.has_separator || record.key.is_empty() {
-            continue;
-        }
-        if is_security_capability_key(record.key) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[repr(C)]
@@ -596,13 +433,6 @@ pub(crate) fn readlink_fd(file: &File) -> std::result::Result<PathBuf, FileCapab
         }
         buffer.truncate(length);
         return Ok(PathBuf::from(std::ffi::OsString::from_vec(buffer)));
-    }
-}
-
-pub(crate) fn inspect_regular_in_root(root: &Path, relative: &Path) -> FileCapabilityState {
-    match open_regular_in_root(root, relative) {
-        Ok(file) => inspect_open_file(&file),
-        Err(state) => state,
     }
 }
 

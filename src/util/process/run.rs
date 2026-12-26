@@ -277,7 +277,7 @@ fn resolve_program(program: &str) -> Result<String> {
                 .with_context(|| format!("reading {}", canonical.display()))?;
             if !crate::util::trusted_owner(resolved.uid()) || resolved.mode() & 0o022 != 0 {
                 bail!(
-                    "refusing to run {program} from {}: resolved target is not root-owned and non-writable",
+                    "refusing to run {program} from {}: resolved target is not owned by root or the current account, or is writable by another account",
                     canonical.display()
                 );
             }

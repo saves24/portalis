@@ -6,15 +6,15 @@ umask 022
 #
 #   sh install.sh                 install the latest release for this machine
 #   sh install.sh 1.2.3         install that release
-#   PORTALIS_PORTALISD=./portalisd PORTALIS_PSTRATUM=./pstratum \
-#   sh install.sh ./portalis       install local binaries
+#   PORTALIS_PSTRATUM=./pstratum sh install.sh ./portalis \
+#                               install local binaries
 #
 # REPO and PREFIX can be overridden from the environment.
 
 REPO=${REPO:-saves24/portalis}
 PREFIX=${PREFIX:-/usr}
-LIBDIR="$PREFIX/lib/portalis"
 BINDIR="$PREFIX/bin"
+OLDLIBDIR="$PREFIX/lib/portalis"
 UNITDIR=/etc/systemd/system
 CMD=moirse
 # The oldest release accepted when the caller asks for "latest".
@@ -133,6 +133,11 @@ version_at_least() {
 
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo sh install.sh)"
 
+# Public half of the release signing key.
+RELEASE_KEY='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAr1yGK4KJ3YlKFV+SVtKKvCeNbd8t2jPODwIgGC7fAQc=
+-----END PUBLIC KEY-----'
+
 # Remove the retired activation unit left by older installs.
 rm -f "$UNITDIR/portalis.service" \
     "$UNITDIR/shutdown.target.wants/portalis.service" \
@@ -174,16 +179,12 @@ trap cleanup EXIT INT TERM
 
 # Select the release binary and verify its version.
 binary=
-portalisd=
 pstratum=
 version=
 if [ -n "$argument" ] && [ -f "$argument" ]; then
     [ -x "$argument" ] || die "$argument is not executable"
     [ ! -L "$argument" ] || die "$argument must not be a symbolic link"
     binary=$argument
-    portalisd=${PORTALIS_PORTALISD:-}
-    [ -n "$portalisd" ] && [ -f "$portalisd" ] && [ ! -L "$portalisd" ] \
-        || die "a local install also needs PORTALIS_PORTALISD=/path/to/portalisd"
     pstratum=${PORTALIS_PSTRATUM:-}
     [ -n "$pstratum" ] && [ -f "$pstratum" ] && [ ! -L "$pstratum" ] \
         || die "a local install also needs PORTALIS_PSTRATUM=/path/to/pstratum"
@@ -198,6 +199,8 @@ fi
 if [ -z "$binary" ]; then
     command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 \
         || die "curl or wget is needed to download a release"
+    command -v openssl >/dev/null 2>&1 \
+        || die "openssl is needed to verify the release signature"
 
     fetch() {
         if command -v curl >/dev/null 2>&1; then
@@ -222,8 +225,17 @@ if [ -z "$binary" ]; then
         version_is_valid "$version" || die "the release tag names an unusable version: $tag"
         version_at_least "$MIN_VERSION" "$version" \
             || die "latest release v$version is older than the minimum v$MIN_VERSION; refusing a silent downgrade"
-        if [ -x "$LIBDIR/portalis" ]; then
-            installed=$(version_text "$LIBDIR/portalis" 2>/dev/null | sed -n '1s/.* //p')
+        if [ -x "$BINDIR/portalis" ]; then
+            installed=$(version_text "$BINDIR/portalis" 2>/dev/null | sed -n '1s/.* //p')
+            case "$installed" in
+                [0-9]*.[0-9]*.[0-9]*) ;;
+                *) installed= ;;
+            esac
+            if [ -n "$installed" ] && ! version_at_least "$installed" "$version"; then
+                die "latest release v$version is older than the installed $installed; refusing a silent downgrade"
+            fi
+        elif [ -x "$OLDLIBDIR/portalis" ]; then
+            installed=$(version_text "$OLDLIBDIR/portalis" 2>/dev/null | sed -n '1s/.* //p')
             case "$installed" in
                 [0-9]*.[0-9]*.[0-9]*) ;;
                 *) installed= ;;
@@ -242,6 +254,20 @@ if [ -z "$binary" ]; then
     fetch "$url" > "$tmpdir/$base" || die "cannot download $url"
     fetch "$url.sha256" > "$tmpdir/$base.sha256" \
         || die "cannot download the checksum for $base"
+    fetch "$url.sig" > "$tmpdir/$base.sig" \
+        || die "cannot download the signature for $base"
+
+    # Verify the signature over the checksum file, then the checksum.
+    printf '%s\n' "$RELEASE_KEY" > "$tmpdir/release.pub"
+    if ! openssl pkeyutl -verify -pubin -inkey "$tmpdir/release.pub" -rawin \
+        -in "$tmpdir/$base.sha256" -sigfile "$tmpdir/$base.sig" >/dev/null 2>&1; then
+        openssl_major=$(openssl version 2>/dev/null | sed -n 's/^OpenSSL \([0-9][0-9]*\).*/\1/p')
+        if [ -n "$openssl_major" ] && [ "$openssl_major" -lt 3 ]; then
+            die "checking the release signature needs OpenSSL 3 for Ed25519; this system has $openssl_major"
+        fi
+        die "the release signature for $base does not match the project key"
+    fi
+
     ( cd "$tmpdir" && sha256sum -c "$base.sha256" >/dev/null 2>&1 ) \
         || die "checksum mismatch for $base"
 
@@ -253,10 +279,6 @@ if [ -z "$binary" ]; then
     [ -f "$binary" ] && [ ! -L "$binary" ] \
         || die "the archive does not contain a portalis binary"
     [ -x "$binary" ] || die "the archived portalis is not executable"
-    portalisd="$tmpdir/portalisd"
-    [ -f "$portalisd" ] && [ ! -L "$portalisd" ] \
-        || die "the archive does not contain a portalisd binary"
-    [ -x "$portalisd" ] || die "the archived portalisd is not executable"
     pstratum="$tmpdir/pstratum"
     [ -f "$pstratum" ] && [ ! -L "$pstratum" ] \
         || die "the archive does not contain a pstratum binary"
@@ -266,84 +288,190 @@ fi
 # Create only the program and configuration layout. Persistent data below
 # /portalis is created by the binary on the first write command, after it has
 # validated the layout and while it can set the required ownership and modes.
-install -d "$LIBDIR" "$BINDIR" "$UNITDIR" \
+install -d "$BINDIR" "$UNITDIR" \
 chmod 750 /etc/portalis
+
+# Detect the old install layout before any main-program replacement.
+old_layout=0
+if [ -e "$OLDLIBDIR/portalis" ]; then
+    old_layout=1
+fi
 
 if [ -d /var/lib/portalis ] || [ -d /var/db/portalis ] || [ -d /var/log/portalis ]; then
     say "note: existing legacy Portalis data will be migrated to /portalis on the first write command"
 fi
 
-# Install portalisd beside the CLI. It lives outside /portalis so it can repair
-# a deleted data root and cannot be removed with the data directory.
-install -m711 "$portalisd" "$LIBDIR/.portalisd.new" \
-    || die "cannot stage portalisd"
-if ! mv -f "$LIBDIR/.portalisd.new" "$LIBDIR/portalisd"; then
-    rm -f "$LIBDIR/.portalisd.new"
-    die "cannot install portalisd"
-fi
-
-# pstratum is a distribution copy outside /portalis. portalisd copies and verifies
-# it into /portalis/runtime so a damaged data root can be repaired.
-install -m711 "$pstratum" "$LIBDIR/.pstratum.new" \
-    || die "cannot stage pstratum"
-if ! version_runs "$LIBDIR/.pstratum.new"; then
-    rm -f "$LIBDIR/.pstratum.new"
+# pstratum lives only under /portalis/runtime. The candidate is validated here
+# and installed later by install_runtime_pstratum once the service layout is
+# known; the $pstratum path stays valid until then.
+if ! version_runs "$pstratum"; then
     die "the new pstratum does not run on this machine"
-fi
-if ! mv -f "$LIBDIR/.pstratum.new" "$LIBDIR/pstratum"; then
-    rm -f "$LIBDIR/.pstratum.new"
-    die "cannot install pstratum"
 fi
 
 # Install beside the target, verify the candidate, then replace the old binary.
 # The previous binary stays available until the new one has been verified.
-old="$LIBDIR/.portalis.previous.$$"
+old="$BINDIR/.portalis.previous.$$"
 had_old=0
 restore_old() {
-    rm -f "$LIBDIR/portalis" "$LIBDIR/.portalis.new"
+    rm -f "$BINDIR/portalis" "$BINDIR/.portalis.new"
     if [ "$had_old" -eq 1 ] && [ -f "$old" ]; then
-        mv -f "$old" "$LIBDIR/portalis"
+        mv -f "$old" "$BINDIR/portalis"
     fi
 }
-if [ -e "$LIBDIR/portalis" ]; then
-    cp -p "$LIBDIR/portalis" "$old" \
+if [ -e "$BINDIR/portalis" ]; then
+    cp -p "$BINDIR/portalis" "$old" \
         || die "cannot preserve the installed binary; upgrade aborted"
     had_old=1
 fi
-install -m755 "$binary" "$LIBDIR/.portalis.new" \
+install -m755 "$binary" "$BINDIR/.portalis.new" \
     || { restore_old; die "cannot stage the new binary; upgrade aborted"; }
-if ! version_runs "$LIBDIR/.portalis.new"; then
+if ! version_runs "$BINDIR/.portalis.new"; then
     restore_old
     die "the new binary does not run on this machine; the installed binary was kept"
 fi
 if [ "$had_old" -eq 1 ]; then
-    mv -f "$LIBDIR/portalis" "$old.installed" \
+    mv -f "$BINDIR/portalis" "$old.installed" \
         || { restore_old; die "cannot move the old binary aside; upgrade aborted"; }
     if ! rm -f "$old"; then
-        if ! mv -f "$old.installed" "$LIBDIR/portalis"; then
+        if ! mv -f "$old.installed" "$BINDIR/portalis"; then
             die "cannot remove the previous binary and cannot restore it; the candidate remains staged"
         fi
         die "cannot remove the previous binary; the installed binary was restored"
     fi
     old="$old.installed"
 fi
-if ! mv -f "$LIBDIR/.portalis.new" "$LIBDIR/portalis"; then
+if ! mv -f "$BINDIR/.portalis.new" "$BINDIR/portalis"; then
     restore_old
     die "cannot install the new binary; the installed binary was restored"
 fi
-if ! ln -sf "$LIBDIR/portalis" "$BINDIR/$CMD"; then
+if ! ln -sf "$BINDIR/portalis" "$BINDIR/$CMD"; then
     restore_old
     die "cannot create $BINDIR/$CMD; the installed binary was restored"
 fi
-if ! version_runs "$LIBDIR/portalis"; then
+if ! version_runs "$BINDIR/portalis"; then
     restore_old
     die "the installed binary does not run on this machine; the previous binary was restored"
 fi
-rm -f "$old"
 
-# Portalisd owns data-root initialization. The release installer will start it
-# here; the CLI must not create data
-# directories and this script must not fall back to doing so.
+if ! command -v systemctl >/dev/null 2>&1; then
+    die "portalisd requires systemd to start and supervise the resident manager"
+fi
+
+# Keep the previous unit file so a failed service start can be rolled back
+# without any persistent state outside this run.
+if [ -z "$tmpdir" ]; then
+    tmpdir=$(mktemp -d)
+fi
+had_unit=0
+had_runtime_pstratum=0
+had_runtime_version=0
+runtime_touched=0
+if [ -f "$UNITDIR/portalisd.service" ]; then
+    cp -p "$UNITDIR/portalisd.service" "$tmpdir/portalisd.service.old" \
+        || die "cannot preserve the installed unit file; upgrade aborted"
+    had_unit=1
+fi
+
+# Install pstratum and its version marker under /portalis/runtime. The data
+# root must already exist: on upgrades it does; on fresh installs the daemon
+# creates it during initialization before this function runs.
+install_runtime_pstratum() {
+    [ -d /portalis/runtime ] || return 1
+    runtime_version=$(version_text "$BINDIR/portalis" 2>/dev/null | sed -n '1s/.* //p')
+    [ -n "$runtime_version" ] || return 1
+    digest=$(sha256sum "$pstratum" 2>/dev/null | sed -n 's/^\([0-9a-f]*\).*/\1/p')
+    [ -n "$digest" ] || return 1
+    if [ -e /portalis/runtime/pstratum ]; then
+        cp -p /portalis/runtime/pstratum "$tmpdir/pstratum.runtime.old" || return 1
+        had_runtime_pstratum=1
+    fi
+    if [ -e /portalis/runtime/pstratum.version ]; then
+        cp -p /portalis/runtime/pstratum.version "$tmpdir/pstratum.version.old" || return 1
+        had_runtime_version=1
+    fi
+    runtime_touched=1
+    install -m4755 "$pstratum" /portalis/runtime/.pstratum.new.$$ || return 1
+    chmod 4755 /portalis/runtime/.pstratum.new.$$ || return 1
+    mv -f /portalis/runtime/.pstratum.new.$$ /portalis/runtime/pstratum || return 1
+    printf '%s\n%s\n' "$runtime_version" "$digest" > /portalis/runtime/.pstratum.version.$$ || return 1
+    chmod 644 /portalis/runtime/.pstratum.version.$$ || return 1
+    mv -f /portalis/runtime/.pstratum.version.$$ /portalis/runtime/pstratum.version || return 1
+    return 0
+}
+
+rollback_unit() {
+    systemctl stop portalisd.service >/dev/null 2>&1 || true
+    # Undo the runtime pstratum install if this run touched it, so the old
+    # daemon never sees a marker it cannot verify.
+    if [ "$runtime_touched" -eq 1 ]; then
+        if [ "$had_runtime_pstratum" -eq 1 ]; then
+            cp -p "$tmpdir/pstratum.runtime.old" /portalis/runtime/pstratum || true
+        else
+            rm -f /portalis/runtime/pstratum
+        fi
+        if [ "$had_runtime_version" -eq 1 ]; then
+            cp -p "$tmpdir/pstratum.version.old" /portalis/runtime/pstratum.version || true
+        else
+            rm -f /portalis/runtime/pstratum.version
+        fi
+    fi
+    # Restore the old binary before restarting: the old unit's ExecStart points
+    # at the same path, which still holds the failed new binary until now.
+    if [ "$had_old" -eq 1 ]; then
+        restore_old
+    elif [ "$old_layout" -eq 1 ]; then
+        rm -f "$BINDIR/portalis"
+        if [ -e "$OLDLIBDIR/portalis" ]; then
+            ln -sf "$OLDLIBDIR/portalis" "$BINDIR/$CMD"
+        fi
+    fi
+    if [ "$had_unit" -eq 1 ]; then
+        cp -f "$tmpdir/portalisd.service.old" "$UNITDIR/portalisd.service" || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl start portalisd.service >/dev/null 2>&1 || true
+    else
+        systemctl disable portalisd.service >/dev/null 2>&1 || true
+        rm -f "$UNITDIR/portalisd.service"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+}
+
+# Restart the service and wait until it is active on a fresh socket. Returns
+# 0 on success, 1 on failure; the caller decides how to roll back.
+wait_for_daemon() {
+    old_socket_id=$(stat -c '%i' /run/portalis/portalisd.sock 2>/dev/null || true)
+    if ! systemctl restart portalisd.service; then
+        return 1
+    fi
+    # The new daemon must be active and serving its socket before old state is
+    # dropped; /portalis/.initialized may already exist from a previous install.
+    attempt=0
+    while :; do
+        new_socket_id=$(stat -c '%i' /run/portalis/portalisd.sock 2>/dev/null || true)
+        if systemctl is-active --quiet portalisd.service && [ -S /run/portalis/portalisd.sock ] && [ -n "$new_socket_id" ] && [ "$new_socket_id" != "$old_socket_id" ]; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        if [ "$attempt" -ge 30 ]; then
+            return 1
+        fi
+        sleep 1
+    done
+}
+
+# Detect whether this machine already ran an install: upgrades install the
+# runtime pstratum before restarting; fresh installs do it after the daemon
+# has initialized the data root.
+initialized_before=0
+if [ -f /portalis/.initialized ]; then
+    initialized_before=1
+fi
+if [ "$initialized_before" -eq 1 ]; then
+    if ! install_runtime_pstratum; then
+        rollback_unit
+        die "cannot install pstratum into /portalis/runtime"
+    fi
+fi
 
 # Install the resident manager. It owns data-root initialization; the CLI and
 # this script must not create /portalis themselves.
@@ -355,7 +483,8 @@ RequiresMountsFor=/etc/portalis
 
 [Service]
 Type=simple
-ExecStart="$LIBDIR/portalisd"
+ExecStart=@$BINDIR/portalis portalisd daemon
+SyslogIdentifier=portalisd
 Restart=on-failure
 NoNewPrivileges=yes
 ProtectSystem=full
@@ -370,29 +499,59 @@ RestrictAddressFamilies=AF_UNIX
 WantedBy=multi-user.target
 EOF
 
-if ! command -v systemctl >/dev/null 2>&1; then
-    die "portalisd requires systemd to start and supervise the resident manager"
+if ! systemctl daemon-reload; then
+    rollback_unit
+    die "cannot reload systemd after installing portalisd.service"
 fi
-systemctl daemon-reload \
-    || die "cannot reload systemd after installing portalisd.service"
-systemctl enable --now portalisd.service \
-    || die "cannot start portalisd.service"
-systemctl restart portalisd.service \
-    || die "cannot restart portalisd.service with the installed binary"
+if ! systemctl enable portalisd.service; then
+    rollback_unit
+    die "cannot enable portalisd.service"
+fi
+if ! wait_for_daemon; then
+    rollback_unit
+    die "portalisd did not become active with the installed binary"
+fi
+
+# On a fresh install the daemon initialized the data root without a runtime
+# pstratum; install it now and restart so the daemon can verify it.
+if [ "$initialized_before" -eq 0 ]; then
+    if ! install_runtime_pstratum; then
+        rollback_unit
+        die "cannot install pstratum into /portalis/runtime"
+    fi
+    if ! wait_for_daemon; then
+        rollback_unit
+        die "portalisd did not become active after installing pstratum"
+    fi
+fi
+
+# The standalone daemon binary is retired; the main program's daemon mode
+# replaces it. The old distribution copy of pstratum is likewise gone: it now
+# lives only under /portalis/runtime.
+rm -f "$BINDIR/portalisd"
+rm -f "$BINDIR/pstratum"
+rm -f "$OLDLIBDIR/portalisd"
+rm -f "$OLDLIBDIR/pstratum"
+rm -f "$OLDLIBDIR/portalis"
+rmdir "$OLDLIBDIR" 2>/dev/null || true
+rm -f "$old"
 
 # Wait for the initializer before showing the version. The version command is
 # intentionally read-only and does not create the data root itself.
 attempt=0
 while [ ! -f /portalis/.initialized ]; do
     attempt=$((attempt + 1))
-    [ "$attempt" -lt 30 ] || die "portalisd did not initialize /portalis"
+    if [ "$attempt" -ge 30 ]; then
+        rollback_unit
+        die "portalisd did not initialize /portalis"
+    fi
     sleep 1
 done
-"$LIBDIR/portalis" --version \
+"$BINDIR/portalis" --version \
     || die "cannot print the installed Portalis version"
 
-say "installed $LIBDIR/portalis"
-installed_version=$(version_text "$LIBDIR/portalis" 2>/dev/null | head -1)
+say "installed $BINDIR/portalis"
+installed_version=$(version_text "$BINDIR/portalis" 2>/dev/null | head -1)
 [ -n "$installed_version" ] || die "the installed binary could not prove its version as an unprivileged user"
 say "version   $installed_version"
 say "command   $BINDIR/$CMD"

@@ -29,6 +29,8 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: ProfileCommand,
     },
+    /// Run the Portalis management daemon
+    Daemon,
 }
 
 #[derive(Subcommand)]
@@ -43,10 +45,14 @@ pub(crate) enum ProfileCommand {
         #[arg(value_name = "ARCHIVE", required = true)]
         targets: Vec<String>,
     },
-    /// Remove installed software by name
+    /// Remove installed software by name, or every store with --all
     Remove {
+        /// Software name to remove; `all` here means the software named all
         #[arg(value_name = "NAME")]
-        name: String,
+        name: Option<String>,
+        /// Remove every installed store
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
     },
     /// List installed software
     #[command(alias = "list")]

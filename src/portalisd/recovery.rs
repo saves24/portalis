@@ -18,7 +18,6 @@ pub fn recover(paths: &Paths) -> Result<usize> {
     }
     let _lock = crate::util::lock_state(paths)?;
     let cleaned = recover_under_init_lock(paths)?;
-    crate::store::install::reconcile_pending_profile(paths, &_lock)?;
-    crate::profile::reconcile(paths, &_lock)?;
+    crate::install::recover_after_remove(paths, &_lock)?;
     Ok(cleaned)
 }

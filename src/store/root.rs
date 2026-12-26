@@ -6,7 +6,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use super::cas::CasStore;
-use super::plan::{PlanEntryKind, PlanEntryOrigin, StorePlan};
+use super::plan::{PlanEntryKind, StorePlan};
 
 pub(crate) fn assemble_scope(
     plan: &StorePlan,
@@ -59,7 +59,7 @@ pub(crate) fn assemble_scope(
             }
             PlanEntryKind::File { sha256 } => {
                 ensure_destination_absent(&destination)?;
-                if payload_cas || entry.origin == PlanEntryOrigin::Host {
+                if payload_cas {
                     let source = cas.root().join(sha256);
                     if !source.is_file() {
                         bail!("CAS entry is missing: {}", source.display());
@@ -191,27 +191,7 @@ pub(crate) fn validate_link(target_path: &str, target: &str) -> Result<()> {
         }
     }
     if absolute {
-        let text = resolved.to_string_lossy().to_string();
-        let top = text.trim_start_matches('/').split('/').next().unwrap_or("");
-        if !matches!(
-            top,
-            "usr"
-                | "etc"
-                | "opt"
-                | "srv"
-                | "var"
-                | "lib"
-                | "lib32"
-                | "lib64"
-                | "libx32"
-                | "bin"
-                | "sbin"
-        ) {
-            bail!("store symlink target leaves the package tree: {target_path} -> {target}");
-        }
-        if crate::policy::is_reserved_or_sensitive(&text) {
-            bail!("store symlink points at a host-sensitive path: {target_path} -> {target}");
-        }
+        crate::policy::validate_package_absolute_target(target_path, &resolved.to_string_lossy())?;
     }
     Ok(())
 }

@@ -41,7 +41,7 @@ pub(crate) struct ExecutionMetadata {
     pub(crate) uid: u32,
     pub(crate) gid: u32,
     pub(crate) mode: u32,
-    pub(crate) capabilities: Option<crate::file_capability::ExecCapabilities>,
+    pub(crate) capabilities: Option<crate::file_capability_exec::ExecCapabilities>,
     pub(crate) capability_raw: Option<Vec<u8>>,
 }
 
@@ -182,7 +182,7 @@ pub(crate) fn execution_metadata(
         None => None,
     };
     let capabilities = match &capability_raw {
-        Some(raw) => Some(crate::file_capability::exec_capabilities(raw)?),
+        Some(raw) => Some(crate::file_capability_exec::exec_capabilities(raw)?),
         None => None,
     };
     Ok(Some(ExecutionMetadata {

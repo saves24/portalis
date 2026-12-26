@@ -1,7 +1,4 @@
 //! Generation lifecycle for the default profile.
-//!
-//! Layout: `generations/<n>/` holds immutable snapshots (`manifest.json`,
-//! `sw/` tree); `current` -> `generations/<n>` selects the active generation.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -22,8 +19,6 @@ use super::model::{
 };
 use super::tree::build_tree;
 
-/// Returns the store id of the active member named `name`; `None` if none is
-/// active. Bails on duplicate active members.
 pub(crate) fn active_store_id(paths: &Paths, name: &str) -> Result<Option<String>> {
     let current = read_current_manifest(paths, &profile_name(paths))?;
     let mut active = current
@@ -37,7 +32,6 @@ pub(crate) fn active_store_id(paths: &Paths, name: &str) -> Result<Option<String
     Ok(first.map(|member| member.store_id))
 }
 
-/// Returns the store ids of all active members.
 pub(crate) fn active_store_ids(paths: &Paths) -> Result<std::collections::BTreeSet<String>> {
     let current = read_current_manifest(paths, &profile_name(paths))?;
     let ids = current
@@ -85,7 +79,29 @@ fn activate_generation(paths: &Paths, name: &str, generation: u64) -> Result<()>
     )
 }
 
-/// Returns the largest generation number below `current`, or `None` if none.
+/// Syncs host links, host integration, and /var directories.
+fn sync_host_state(paths: &Paths) -> Result<()> {
+    crate::profile::host_links::sync(paths)?;
+    crate::profile::var_dirs::preflight(paths)?;
+    let integrated = crate::profile::host_integration::apply(paths)?;
+    let var_dirs_result = crate::profile::var_dirs::sync(paths);
+    if let Err(error) = var_dirs_result {
+        if integrated {
+            return Err(error).context(
+                "var directory sync failed; sysusers/tmpfiles host registration may have already taken effect and will not be rolled back",
+            );
+        }
+        return Err(error).context("var directory sync failed");
+    }
+    Ok(())
+}
+
+/// Syncs host links and /var directories.
+fn reconcile_host_state(paths: &Paths) -> Result<()> {
+    crate::profile::host_links::sync(paths)?;
+    crate::profile::var_dirs::sync(paths)
+}
+
 fn previous_generation_number(
     paths: &Paths,
     name: &str,
@@ -98,7 +114,6 @@ fn previous_generation_number(
     Ok(generations.iter().rev().find(|n| **n < current).copied())
 }
 
-/// One row of the generation listing.
 #[derive(Debug, Clone)]
 pub(crate) struct GenerationRow {
     pub(crate) number: u64,
@@ -107,7 +122,6 @@ pub(crate) struct GenerationRow {
     pub(crate) created_at: Option<u64>,
 }
 
-/// Restores `link` to the given generation, or removes it when `None`.
 fn restore_symlink(link: &Path, generation: Option<u64>) -> Result<()> {
     match generation {
         Some(generation) => {
@@ -132,14 +146,10 @@ fn members_equal(a: &ProfileMember, b: &ProfileMember) -> bool {
         && a.priority == b.priority
 }
 
-/// Rebuilds the default profile from all active stores and commits a new
-/// generation when content changed.
 pub(crate) fn sync_after_store_change(paths: &Paths, _lock: &WriteLock) -> Result<()> {
     sync_after_store_change_with(paths, &[], _lock)
 }
 
-/// Reconciles the profile with the store: rebuilds when stores are missing
-/// or the profile is uninitialized, otherwise repairs host links.
 pub(crate) fn reconcile(paths: &Paths, _lock: &WriteLock) -> Result<()> {
     let name = profile_name(paths);
     let current = read_current_manifest(paths, &name)?;
@@ -155,13 +165,11 @@ pub(crate) fn reconcile(paths: &Paths, _lock: &WriteLock) -> Result<()> {
     if has_missing || needs_initial {
         sync_after_store_change(paths, _lock)?;
     } else {
-        crate::profile::host_links::sync(paths)?;
+        reconcile_host_state(paths)?;
     }
     Ok(())
 }
 
-/// Like `sync_after_store_change`, with preferred `(name, store_id)`
-/// overrides; missing preferred or vanished current stores bail.
 pub(crate) fn sync_after_store_change_with(
     paths: &Paths,
     preferred: &[(String, String)],
@@ -173,8 +181,6 @@ pub(crate) fn sync_after_store_change_with(
     let current = read_current_manifest(paths, &name)?;
     let all_entries = layout::list_entries(paths)?;
 
-    // Collect software names from store entries, manifest members, and
-    // preferred pairs, sorted and deduplicated.
     let mut names: Vec<String> = Vec::new();
     for entry in &all_entries {
         names.push(entry.manifest.plan.metadata.name.clone());
@@ -209,8 +215,6 @@ pub(crate) fn sync_after_store_change_with(
                 None => continue,
             }
         } else {
-            // Initial profile: the sole store with this name establishes the
-            // generation; zero skips, multiple bail as ambiguous.
             let same_name: Vec<&layout::StoreEntry> = all_entries
                 .iter()
                 .filter(|entry| entry.manifest.plan.metadata.name == name)
@@ -233,7 +237,6 @@ pub(crate) fn sync_after_store_change_with(
                 if preferred_id.is_some() {
                     bail!("preferred store {} for {} does not exist", store_id, name);
                 }
-                // Drops vanished active members; bails if another store shares the name.
                 let has_same_name = all_entries
                     .iter()
                     .any(|entry| entry.manifest.plan.metadata.name == name);
@@ -256,8 +259,11 @@ pub(crate) fn sync_after_store_change_with(
     members.sort_by(|a, b| a.name.cmp(&b.name));
 
     if members.is_empty() {
-        // Empty profile: remove the profile directory, then re-sync host
-        // links and opportunistically remove an empty profiles root.
+        if let Err(error) = super::cleanup_empty_profile(paths, &name) {
+            crate::util::warn(format_args!(
+                "profile var directory cleanup failed: {error:#}"
+            ));
+        }
         match fs::remove_dir_all(&dir) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -265,7 +271,7 @@ pub(crate) fn sync_after_store_change_with(
                 return Err(error).with_context(|| format!("removing {}", dir.display()));
             }
         }
-        crate::profile::host_links::sync(paths)?;
+        reconcile_host_state(paths)?;
         let _ = fs::remove_dir(profiles_root(paths));
         return Ok(());
     }
@@ -282,14 +288,13 @@ pub(crate) fn sync_after_store_change_with(
         None => false,
     };
     if unchanged {
-        crate::profile::host_links::sync(paths)?;
+        reconcile_host_state(paths)?;
         return Ok(());
     }
     if entries.is_empty() && current.is_none() && !dir.is_dir() {
         return Ok(());
     }
 
-    // Next generation number: one past the highest existing one.
     let mut generations = list_generations(paths, &name)?;
     let mut generation = generations.pop().map_or(1, |max| max + 1);
     while generation_dir(paths, &name, generation).exists() {
@@ -319,7 +324,7 @@ pub(crate) fn sync_after_store_change_with(
 
     let old_current = current_generation(paths, &name);
     activate_generation(paths, &name, generation)?;
-    if let Err(error) = crate::profile::host_links::sync(paths) {
+    if let Err(error) = sync_host_state(paths) {
         let restore = restore_symlink(&current_path(paths, &name), old_current);
         if let Err(sync_error) = crate::profile::host_links::sync(paths) {
             crate::util::warn(format_args!(
@@ -346,8 +351,6 @@ pub(crate) fn sync_after_store_change_with(
     Ok(())
 }
 
-/// Rebuilds a generation's `sw` tree from current on-disk stores, staging
-/// and swapping it in; on failure the old tree is left untouched.
 fn rebuild_generation_tree(
     paths: &Paths,
     name: &str,
@@ -394,8 +397,7 @@ fn rebuild_generation_tree(
                 old_sw.display()
             );
             if had_old {
-                // Restore the old tree from backup; report both errors and
-                // keep the backup when restoration fails.
+                // Keep the old backup if restore fails.
                 match fs::rename(&old_backup, &old_sw) {
                     Ok(()) => return Err(error),
                     Err(restore_error) => {
@@ -412,12 +414,10 @@ fn rebuild_generation_tree(
         Ok(())
     })();
     if let Err(error) = swap {
-        // Remove the staging tree; keep the old backup when restore failed.
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
     if let Err(error) = crate::util::sync_dir(&gen) {
-        // Sync failure: clean up staging, keep the old backup.
         let error = anyhow::anyhow!("syncing directory {}: {error}", gen.display());
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
@@ -429,9 +429,6 @@ fn rebuild_generation_tree(
     Ok(())
 }
 
-/// Switches the active generation to `generation`. The target manifest must
-/// exist, match the profile name and generation number, and have a real `sw`
-/// directory; broken trees are repaired via repair_current.
 pub(crate) fn switch_generation(paths: &Paths, generation: u64, _lock: &WriteLock) -> Result<()> {
     let name = profile_name(paths);
     let dir = generation_dir(paths, &name, generation);
@@ -456,7 +453,7 @@ pub(crate) fn switch_generation(paths: &Paths, generation: u64, _lock: &WriteLoc
         );
     }
 
-    // Verify every member store still exists on disk.
+    // Reject a generation whose member stores are missing.
     let entries = crate::store::layout::list_entries_strict(paths)?;
     for member in &manifest.members {
         if !entries.iter().any(|entry| entry.id == member.store_id) {
@@ -468,7 +465,6 @@ pub(crate) fn switch_generation(paths: &Paths, generation: u64, _lock: &WriteLoc
         }
     }
 
-    // Validate the target generation's `sw` directory without rebuilding it.
     let sw = dir.join("sw");
     match fs::symlink_metadata(&sw) {
         Ok(meta) if meta.is_dir() => {}
@@ -484,7 +480,7 @@ pub(crate) fn switch_generation(paths: &Paths, generation: u64, _lock: &WriteLoc
 
     let old_current = current_generation(paths, &name);
     activate_generation(paths, &name, generation)?;
-    if let Err(error) = crate::profile::host_links::sync(paths) {
+    if let Err(error) = sync_host_state(paths) {
         let restore = restore_symlink(&current_path(paths, &name), old_current);
         if let Err(sync_error) = crate::profile::host_links::sync(paths) {
             crate::util::warn(format_args!(
@@ -505,8 +501,6 @@ pub(crate) fn switch_generation(paths: &Paths, generation: u64, _lock: &WriteLoc
     Ok(())
 }
 
-/// Rebuilds the current generation's `sw` tree and re-syncs host links.
-/// Bails when no generation is active or the manifest mismatches.
 pub(crate) fn repair_current(paths: &Paths, _lock: &WriteLock) -> Result<u64> {
     let name = profile_name(paths);
     let current =
@@ -530,7 +524,7 @@ pub(crate) fn repair_current(paths: &Paths, _lock: &WriteLock) -> Result<u64> {
         );
     }
     rebuild_generation_tree(paths, &name, current, &manifest)?;
-    crate::profile::host_links::sync(paths)?;
+    reconcile_host_state(paths)?;
     let health = super::inspect::inspect(paths)?;
     let entry = health
         .iter()
@@ -544,7 +538,6 @@ pub(crate) fn repair_current(paths: &Paths, _lock: &WriteLock) -> Result<u64> {
     Ok(current)
 }
 
-/// Rolls back to the generation before the current one and returns it.
 pub(crate) fn rollback_generation(paths: &Paths, _lock: &WriteLock) -> Result<u64> {
     let name = profile_name(paths);
     let current = current_generation(paths, &name);
@@ -554,7 +547,6 @@ pub(crate) fn rollback_generation(paths: &Paths, _lock: &WriteLock) -> Result<u6
     Ok(target)
 }
 
-/// Lists all generations with their activation state.
 pub(crate) fn generation_rows(paths: &Paths) -> Result<Vec<GenerationRow>> {
     let name = profile_name(paths);
     let current = current_generation(paths, &name);
@@ -576,8 +568,6 @@ pub(crate) fn generation_rows(paths: &Paths) -> Result<Vec<GenerationRow>> {
     Ok(rows)
 }
 
-/// Removes old generations, keeping `current` and the newest `keep_old`
-/// non-current generations; returns the sorted numbers of removed ones.
 pub(crate) fn wipe_generations(
     paths: &Paths,
     keep_old: usize,

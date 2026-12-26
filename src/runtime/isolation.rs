@@ -1,5 +1,6 @@
 //! Reusable native isolation entry for pstratum runtimes.
-#![allow(dead_code)]
+use crate::landlock;
+use crate::util::process::sandbox::{install_socket_filter, socket_filter};
 use anyhow::{bail, Context, Result};
 use std::ffi::OsString;
 use std::fs;
@@ -7,13 +8,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
-
-#[allow(clippy::duplicate_mod)]
-#[path = "../landlock.rs"]
-mod landlock;
-#[allow(clippy::duplicate_mod)]
-#[path = "../util/process/sandbox/network.rs"]
-mod network;
 
 #[derive(Clone)]
 pub(crate) struct BindMount {
@@ -33,14 +27,8 @@ pub(crate) struct RootfsSpec {
     pub(crate) symlinks: Vec<(String, String)>,
 }
 
-pub(crate) struct FilesystemPolicy {
-    pub(crate) readable: Vec<PathBuf>,
-    pub(crate) writable: Vec<PathBuf>,
-}
-
 pub(crate) enum Filesystem {
     Unrestricted,
-    Restricted(FilesystemPolicy),
 }
 
 pub(crate) struct IsolationConfig {
@@ -56,34 +44,6 @@ pub(crate) struct IsolationConfig {
 }
 
 impl IsolationConfig {
-    pub(crate) fn runtime_default() -> Self {
-        Self {
-            filesystem: Filesystem::Unrestricted,
-            network: true,
-            private_tmp: false,
-            mount_namespace: false,
-            rootfs: None,
-            namespaces: 0,
-            pid_namespace: false,
-            user_namespace: false,
-            process_group: false,
-        }
-    }
-
-    pub(crate) fn container(readable: Vec<PathBuf>, writable: Vec<PathBuf>, network: bool) -> Self {
-        Self {
-            filesystem: Filesystem::Restricted(FilesystemPolicy { readable, writable }),
-            network,
-            private_tmp: true,
-            mount_namespace: false,
-            rootfs: None,
-            namespaces: 0,
-            pid_namespace: false,
-            user_namespace: false,
-            process_group: true,
-        }
-    }
-
     pub(crate) fn rootfs(spec: RootfsSpec, network: bool) -> Self {
         Self {
             filesystem: Filesystem::Unrestricted,
@@ -98,11 +58,6 @@ impl IsolationConfig {
             user_namespace: false,
             process_group: true,
         }
-    }
-
-    pub(crate) fn with_private_mount_namespace(mut self) -> Self {
-        self.mount_namespace = true;
-        self
     }
 }
 
@@ -145,35 +100,13 @@ fn child_state(child: &Child) -> ChildState {
 
 impl Isolation {
     pub(crate) fn create(config: IsolationConfig) -> Result<Self> {
-        if matches!(config.filesystem, Filesystem::Restricted(_)) && !landlock::available() {
-            bail!("landlock is not available; cannot create the requested isolation");
-        }
         let ruleset = match &config.filesystem {
             Filesystem::Unrestricted => None,
-            Filesystem::Restricted(policy) => {
-                for path in policy.readable.iter().chain(policy.writable.iter()) {
-                    if !path.is_absolute()
-                        || path
-                            .components()
-                            .any(|part| matches!(part, std::path::Component::ParentDir))
-                    {
-                        bail!(
-                            "isolation path must be clean and absolute: {}",
-                            path.display()
-                        );
-                    }
-                }
-                Some(landlock::Ruleset::for_build(
-                    &policy.writable,
-                    &policy.readable,
-                    config.network,
-                )?)
-            }
         };
         let filter = if config.network {
             None
         } else {
-            Some(network::socket_filter()?)
+            Some(socket_filter()?)
         };
         let scratch = if config.private_tmp {
             Some(
@@ -255,7 +188,7 @@ impl Isolation {
                     landlock::restrict(fd)?;
                 }
                 if let Some(filter) = filter.as_mut() {
-                    network::install_socket_filter(filter)?;
+                    install_socket_filter(filter)?;
                 }
                 if let Some(root) = &root {
                     let root_c = std::ffi::CString::new(root.as_os_str().as_bytes())?;
@@ -273,13 +206,6 @@ impl Isolation {
             });
         }
         Ok(command)
-    }
-
-    pub(crate) fn start(&self, program: &Path, args: &[OsString]) -> Result<Child> {
-        let mut command = self.command(program, args)?;
-        command
-            .spawn()
-            .with_context(|| format!("starting {}", program.display()))
     }
 
     pub(crate) fn wait(&self, child: &mut Child) -> Result<ExitStatus> {
@@ -301,32 +227,6 @@ impl Isolation {
             libc::kill(-pid, libc::SIGKILL);
         }
         child.wait().context("waiting for an isolated process")
-    }
-
-    pub(crate) fn stop(&self, child: &mut Child) -> Result<()> {
-        let pid = child.id() as i32;
-        if self.process_group {
-            // Do not try_wait() first: it would reap the leader, allowing
-            // pid reuse before the group kill.
-            if child_state(child) == ChildState::Running {
-                // Safety: the group id is the child's pid, set up before exec.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
-            let _ = child.wait();
-            return Ok(());
-        }
-        if child.try_wait()?.is_none() {
-            child.kill().context("stopping an isolated process")?;
-        }
-        let _ = child.wait();
-        Ok(())
-    }
-
-    pub(crate) fn execute(&self, program: &Path, args: &[OsString]) -> Result<ExitStatus> {
-        let mut child = self.start(program, args)?;
-        self.wait(&mut child)
     }
 
     pub(crate) fn destroy(mut self) -> Result<()> {

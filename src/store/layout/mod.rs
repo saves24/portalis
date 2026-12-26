@@ -17,8 +17,8 @@ pub(crate) use manifest::{
     read_manifest_file, record_runtime_capability, write_manifest_at_with_host_payload,
 };
 
-pub(crate) use store_paths::{active_store_path, directory_name, launcher_commands, stores};
-
 pub(crate) use store_paths::fingerprinted_store_id;
+
+pub(crate) use store_paths::{active_store_path, directory_name, launcher_commands, stores};
 
 pub(crate) use types::{printable, selector, short_id, Manifest, StoreEntry};

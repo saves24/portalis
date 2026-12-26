@@ -4,11 +4,11 @@ use anyhow::{bail, Context, Result};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use super::fd::{apply_metadata_fd, create_symlink_at, open_root, set_directory_modes};
 use super::stream::MemberMode;
-use crate::tar::extract::{ensure_dirs, ensure_link_stays_inside, open_member_at, safe_parts};
+use crate::tar::extract::{ensure_dirs, open_member_at, safe_parts};
 use crate::tar::{max_unpacked_bytes, MAX_MEMBERS, MAX_PATH_COMPONENTS};
 
 /// ZIP local, empty-archive, and spanned markers.
@@ -368,11 +368,7 @@ pub(crate) fn member_modes(source: &mut File) -> Result<Vec<MemberMode>> {
 /// Unpacks every member below `dest`.
 pub(crate) fn unpack(source: &mut File, dest: &Path) -> Result<()> {
     let mut archive = open(source)?;
-    let root = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(dest)
-        .with_context(|| format!("opening {}", dest.display()))?;
+    let root = open_root(dest)?;
     let root_fd = root.as_raw_fd();
     let mut created = 0usize;
     let mut unpacked: u64 = 0;
@@ -419,7 +415,18 @@ pub(crate) fn unpack(source: &mut File, dest: &Path) -> Result<()> {
                 create_directory(dir.as_raw_fd(), &name_c, &entry, &parts, &mut directories)?;
             }
             MemberKind::Symlink => {
-                create_symlink(&mut entry, dir.as_raw_fd(), &name_c, &path)?;
+                let mut data = Vec::new();
+                (&mut entry)
+                    .take(4097)
+                    .read_to_end(&mut data)
+                    .with_context(|| format!("reading the link target of {path:?}"))?;
+                if data.len() > 4096 {
+                    bail!("ZIP member {path:?} has an oversized link target");
+                }
+                let target = String::from_utf8(data).map_err(|_| {
+                    anyhow::anyhow!("ZIP member {path:?} has a non-UTF-8 link target")
+                })?;
+                create_symlink_at(dir.as_raw_fd(), &name_c, &path, &target, None, None, None)?;
             }
             MemberKind::File => {
                 create_file(&mut entry, dir.as_raw_fd(), &name_c, &path)?;
@@ -428,15 +435,7 @@ pub(crate) fn unpack(source: &mut File, dest: &Path) -> Result<()> {
         created += 1;
     }
 
-    directories.sort_by_key(|(parts, _)| std::cmp::Reverse(parts.len()));
-    for (parts, mode) in directories {
-        let fd = ensure_dirs(root_fd, &parts)?;
-        let mode = if mode & 0o777 == 0 { 0o755 } else { mode };
-        // Safety: the descriptor belongs to this directory; fchmod only reads it.
-        if unsafe { libc::fchmod(fd.as_raw_fd(), mode) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
+    set_directory_modes(root_fd, &directories)?;
     Ok(())
 }
 
@@ -476,47 +475,7 @@ fn create_file(
         bail!("ZIP member {path:?} changed size while it was being unpacked");
     }
     file.flush()?;
-    // Safety: fchmod only reads the descriptor and the mode.
-    if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-fn create_symlink(
-    entry: &mut ::zip::read::ZipFile<'_, &mut File>,
-    dir_fd: RawFd,
-    name: &std::ffi::CString,
-    path: &str,
-) -> Result<()> {
-    let mut data = Vec::new();
-    (&mut *entry)
-        .take(4097)
-        .read_to_end(&mut data)
-        .with_context(|| format!("reading the link target of {path:?}"))?;
-    if data.len() > 4096 {
-        bail!("ZIP member {path:?} has an oversized link target");
-    }
-    let target = String::from_utf8(data)
-        .map_err(|_| anyhow::anyhow!("ZIP member {path:?} has a non-UTF-8 link target"))?;
-    ensure_link_stays_inside(path, &target)?;
-    let target_c = std::ffi::CString::new(target)?;
-    // Safety: symlinkat only reads both strings.
-    let rc = unsafe { libc::symlinkat(target_c.as_ptr(), dir_fd, name.as_ptr()) };
-    if rc != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(error.into());
-        }
-        // Safety: name and dir_fd are valid for the entry just created.
-        if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // Safety: the same strings and directory descriptor as the first call.
-        let retry = unsafe { libc::symlinkat(target_c.as_ptr(), dir_fd, name.as_ptr()) };
-        if retry != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
+    // Safety: apply_metadata_fd only reads the descriptor and the mode.
+    apply_metadata_fd(file.as_raw_fd(), mode, None, None, None)?;
     Ok(())
 }

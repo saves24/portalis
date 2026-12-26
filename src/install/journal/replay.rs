@@ -9,7 +9,7 @@ use std::path::Path;
 /// Undoes one record a command wrote before it rewrote the tree; answers how
 /// many paths it put back and keeps the record when one cannot be.
 pub(crate) fn replay_record(path: &Path, target_root: &Path, backup_root: &Path) -> Result<usize> {
-    replay_file(path, target_root, backup_root, true)
+    replay_file(path, target_root, backup_root)
 }
 
 /// Rejects a journal that is not a root-owned regular file.
@@ -54,12 +54,7 @@ fn clean_stale_staging_links(text: &str, target_root: &Path) -> Result<()> {
 }
 
 /// Undoes one journal, and answers how many paths it put back.
-pub(super) fn replay_file(
-    journal: &Path,
-    target_root: &Path,
-    backup_root: &Path,
-    reverse: bool,
-) -> Result<usize> {
+pub(super) fn replay_file(journal: &Path, target_root: &Path, backup_root: &Path) -> Result<usize> {
     checked_journal(journal)?;
     let mut restored = 0usize;
     {
@@ -94,9 +89,7 @@ pub(super) fn replay_file(
                 lines.pop();
             }
         }
-        if reverse {
-            lines.reverse();
-        }
+        lines.reverse();
         for line in lines {
             let plan = match serde_json::from_str::<Entry>(line) {
                 Ok(plan) => plan,
@@ -110,7 +103,7 @@ pub(super) fn replay_file(
                     continue;
                 }
             };
-            match undo(&plan, target_root, backup_root, reverse, &stores) {
+            match undo(&plan, target_root, backup_root, &stores) {
                 Ok(count) => restored += count,
                 Err(error) => {
                     failed = true;
@@ -153,13 +146,7 @@ pub(super) fn replay_file(
     Ok(restored)
 }
 
-fn undo(
-    plan: &Entry,
-    target_root: &Path,
-    backup_root: &Path,
-    recreate: bool,
-    stores: &[String],
-) -> Result<usize> {
+fn undo(plan: &Entry, target_root: &Path, backup_root: &Path, stores: &[String]) -> Result<usize> {
     let live = try_live_path(target_root, &plan.path)?;
     let installed = matches!(
         fs::symlink_metadata(&live).map(|meta| meta.file_type().is_symlink()),
@@ -170,7 +157,7 @@ fn undo(
             undo_displaced(target_root, backup_root, plan, backup, &live, stores)
         }
         Previous::Restored { backup } => {
-            undo_restored(target_root, backup_root, plan, backup, &live, recreate)
+            undo_restored(target_root, backup_root, plan, backup, &live)
         }
         Previous::Symlink { target } => {
             undo_symlink(target_root, plan, target, &live, installed, stores)
@@ -319,7 +306,6 @@ fn undo_restored(
     plan: &Entry,
     backup: &str,
     live: &Path,
-    recreate: bool,
 ) -> Result<usize> {
     let backup = checked_backup(backup_root, backup)?;
     let backup = backup.as_path();
@@ -356,7 +342,6 @@ fn undo_restored(
             .with_context(|| format!("reading backup {}", backup.display()))?;
         if backup_meta.file_type().is_file()
             && crate::util::sha256_file(live)? == crate::util::sha256_file(backup)?
-            && recreate
         {
             remove_in_live(target_root, &plan.path)
                 .with_context(|| format!("removing {}", live.display()))?;

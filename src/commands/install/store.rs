@@ -148,7 +148,7 @@ fn materialize_host_dependency(
         }],
     };
     let cas = crate::store::cas::CasStore::new(crate::store::layout::cas(paths));
-    let plan = crate::store::plan::build_plan(&metadata, host.as_ref(), &cas)?;
+    let plan = crate::store::plan::build_plan(&metadata, host.as_ref())?;
     if !plan.is_complete() {
         let missing = plan
             .missing
@@ -300,14 +300,21 @@ fn install_source_store_mode(
         };
         guard.set_identity(&recipe.package.name, &recipe.package.version, kind);
     }
-    if upgrade {
-        ensure_store_upgrade(
+    let upgrade_current = if upgrade {
+        Some(ensure_store_upgrade(
             paths,
             &recipe.package.name,
             &recipe.package.version,
-            &archive_sha256,
-        )?;
-    }
+        )?)
+    } else {
+        None
+    };
+    let same_version = upgrade_current.as_ref().is_some_and(|current| {
+        crate::resolve::compare_versions(
+            &recipe.package.version,
+            &current.manifest.plan.metadata.version,
+        ) == Some(std::cmp::Ordering::Equal)
+    });
     let dep_stores = dependency_stores(paths, &recipe, db, _lock)?;
     json::phase("build", &recipe.package.name, &recipe.package.version);
     let outcome = build::build(build::BuildRequest {
@@ -353,20 +360,31 @@ fn install_source_store_mode(
         }
     }
     crate::policy::validate_at(&recipe, &outcome, &paths.root)?;
+    let host = source_store_host(paths);
+    let installed = crate::store::source::install(paths, &recipe, &outcome, host.as_ref(), _lock)?;
+    let published_directory = crate::store::layout::directory_name(
+        &installed.plan.metadata.name,
+        &installed.plan.metadata.version,
+        &installed.id,
+    );
+    let published_path = crate::store::layout::active_store_path(
+        paths,
+        &installed.plan.metadata.name,
+        &published_directory,
+    );
     if let Err(error) = db.record_build_dependency(
         &recipe.package.name,
         &recipe.package.version,
-        &outcome.store_path.to_string_lossy(),
+        &published_path.to_string_lossy(),
         &recipe.package.depends,
     ) {
         crate::util::warn(format_args!("build dependency was not recorded: {error:#}"));
     }
-    let host = source_store_host(paths);
-    let installed = crate::store::source::install(paths, &recipe, &outcome, host.as_ref(), _lock)?;
     if let Some(guard) = &guard {
         guard.finish();
     }
     report::report_store(paths, &installed);
+    report::report_same_version_new_store(&installed, same_version);
     if let Some(guard) = &guard {
         guard.success(
             &installed.plan.metadata.name,
@@ -406,14 +424,7 @@ fn install_store_archive_with_digest(
     match crate::store::PackageFormat::detect(archive) {
         Some(crate::store::PackageFormat::Deb) => {
             let host = deb_store_host(paths);
-            crate::store::install::install(
-                paths,
-                archive,
-                archive_sha256,
-                host.as_ref(),
-                mode,
-                _lock,
-            )
+            crate::store::deb::install(paths, archive, archive_sha256, host.as_ref(), mode, _lock)
         }
         Some(crate::store::PackageFormat::Arch) => {
             let host = source_store_host(paths);
@@ -572,16 +583,13 @@ fn choose_store_for_upgrade(paths: &Paths, name: &str) -> Result<crate::store::l
     )
 }
 
+// Same-version installs are allowed through; the caller falls back to the reinstall path.
 fn ensure_store_upgrade(
     paths: &Paths,
     name: &str,
     next_version: &str,
-    next_digest: &str,
 ) -> Result<crate::store::layout::StoreEntry> {
     let current = choose_store_for_upgrade(paths, name)?;
-    if current.manifest.archive_sha256 == next_digest {
-        bail!("{name} already has this archive installed");
-    }
     let users = crate::proc::processes_using_scoped(&current.path, paths.is_user())?;
     if !users.is_empty() {
         let who: Vec<String> = users
@@ -595,14 +603,13 @@ fn ensure_store_upgrade(
         );
     }
     let current_version = &current.manifest.plan.metadata.version;
-    match crate::resolve::compare_versions(next_version, current_version) {
-        Some(std::cmp::Ordering::Equal) => bail!(
-            "{name} is already at version {current_version}; {next_version} is not a new version"
-        ),
-        Some(std::cmp::Ordering::Less) => bail!(
+    if matches!(
+        crate::resolve::compare_versions(next_version, current_version),
+        Some(std::cmp::Ordering::Less)
+    ) {
+        bail!(
             "{name} {next_version} would be a downgrade from {current_version}; use `moirse rollback {name} {next_version}` instead"
-        ),
-        _ => {}
+        );
     }
     Ok(current)
 }
@@ -623,23 +630,33 @@ pub(crate) fn upgrade_store_archive(paths: &Paths, target: &str, _lock: &WriteLo
         progress::set_store_flow(true);
     }
     let metadata = crate::store::install::archive_metadata(archive)?;
-    let current = ensure_store_upgrade(paths, &metadata.name, &metadata.version, &digest)?;
-    if let Some(lifecycle) = current.manifest.plan.package_lifecycle.first() {
-        if !lifecycle.scripts.is_empty() || !lifecycle.triggers.is_empty() {
-            let work = tempfile::tempdir_in(paths.state_dir())
-                .context("creating an upgrade script directory")?;
-            let old_root = work.path().join("old-root");
-            crate::store::lifecycle::copy_store_root(&current.path, &old_root)?;
-            crate::store::lifecycle::run_old_upgrade_lifecycle(
-                paths,
-                lifecycle,
-                &old_root,
-                &metadata.version,
-            )?;
+    let current = ensure_store_upgrade(paths, &metadata.name, &metadata.version)?;
+    let same_version = crate::resolve::compare_versions(
+        &metadata.version,
+        &current.manifest.plan.metadata.version,
+    ) == Some(std::cmp::Ordering::Equal);
+    if !same_version {
+        if let Some(lifecycle) = current.manifest.plan.package_lifecycle.first() {
+            if !lifecycle.scripts.is_empty() || !lifecycle.triggers.is_empty() {
+                let work = tempfile::tempdir_in(paths.state_dir())
+                    .context("creating an upgrade script directory")?;
+                let old_root = work.path().join("old-root");
+                crate::store::lifecycle::copy_store_root(&current.path, &old_root)?;
+                crate::store::lifecycle::run_old_upgrade_lifecycle(
+                    paths,
+                    lifecycle,
+                    &old_root,
+                    &metadata.version,
+                )?;
+            }
         }
     }
-    let mode = crate::store::lifecycle::LifecycleMode::Upgrade {
-        old_version: current.manifest.plan.metadata.version.clone(),
+    let mode = if same_version {
+        crate::store::lifecycle::LifecycleMode::Install
+    } else {
+        crate::store::lifecycle::LifecycleMode::Upgrade {
+            old_version: current.manifest.plan.metadata.version.clone(),
+        }
     };
     let installed = install_store_archive_with_digest(paths, archive, &digest, &mode, _lock)?;
     if guard.is_some() {
@@ -649,6 +666,7 @@ pub(crate) fn upgrade_store_archive(paths: &Paths, target: &str, _lock: &WriteLo
         guard.finish();
     }
     report::report_store(paths, &installed);
+    report::report_same_version_new_store(&installed, same_version);
     if let Some(guard) = &guard {
         guard.success(
             &installed.plan.metadata.name,

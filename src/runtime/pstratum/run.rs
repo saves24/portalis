@@ -4,7 +4,6 @@ use crate::cli::resolve_link;
 use crate::config::absolute;
 use crate::exec::{validate_execution_plan_mode, ExecutableFormat, ExecutionPlan};
 use crate::inspect::store_library_dirs;
-use crate::isolation;
 use crate::protection;
 use crate::protocol;
 use crate::record::{self, PstratumConfig};
@@ -14,12 +13,7 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::Path;
 
-pub(crate) fn run_host_view(
-    config: &PstratumConfig,
-    target: &str,
-    args: &[String],
-    _isolation: &isolation::Isolation,
-) -> Result<i32> {
+pub(crate) fn run_host_view(config: &PstratumConfig, target: &str, args: &[String]) -> Result<i32> {
     use std::os::unix::process::CommandExt;
     let root = absolute(&config.root, "store root")?;
     let root = fs::canonicalize(&root)
@@ -183,7 +177,7 @@ pub(crate) fn run_host_view(
     let child = command.spawn().map_err(|error| {
         anyhow::anyhow!(
             "{}",
-            super::lsm::explain_failure(&format!("spawning {target}"), &error)
+            crate::lsm::explain_failure(&format!("spawning {target}"), &error)
         )
     })?;
     let child_pid = child.id();

@@ -30,6 +30,23 @@ pub(crate) fn referenced_store_ids(paths: &Paths) -> Result<BTreeSet<String>> {
     Ok(ids)
 }
 
+/// Stores referenced by profile generations, plus published stores whose exact
+/// path is recorded by build_dependencies.
+pub(crate) fn protected_store_ids(paths: &Paths) -> Result<BTreeSet<String>> {
+    let entries = crate::store::layout::list_entries(paths)?;
+    let mut protected = referenced_store_ids(paths)?;
+    if paths.db_file().exists() {
+        let db = crate::db::Db::open(paths, crate::db::Access::Read)?;
+        for row in db.build_dependencies()? {
+            let recorded = std::path::PathBuf::from(&row.store_path);
+            if let Some(entry) = entries.iter().find(|entry| entry.path == recorded) {
+                protected.insert(entry.id.clone());
+            }
+        }
+    }
+    Ok(protected)
+}
+
 fn profile_names(paths: &Paths) -> Result<Vec<String>> {
     let root = profiles_root(paths);
     let entries = match fs::read_dir(&root) {

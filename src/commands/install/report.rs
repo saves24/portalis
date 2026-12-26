@@ -31,8 +31,23 @@ pub(super) fn report_store(paths: &Paths, installed: &crate::store::install::Ins
         let actual = paths.under_path(std::path::Path::new(entry));
         say!("entry     {}", actual.display());
     }
+    if installed.reinstalled {
+        say!("reinstall same store");
+    }
     let runtime_reasons = crate::store::runtime_status::unavailable_reasons(paths, &installed.plan);
     if !runtime_reasons.is_empty() {
         say!("runtime   unavailable: {}", runtime_reasons.join("; "));
+    }
+}
+
+pub(super) fn report_same_version_new_store(
+    installed: &crate::store::install::Installed,
+    same_version: bool,
+) {
+    if same_version && !installed.reinstalled {
+        say!(
+            "note      same version produced a new store {}",
+            crate::store::layout::selector(&installed.plan.metadata.name, &installed.id)
+        );
     }
 }

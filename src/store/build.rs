@@ -18,7 +18,7 @@ pub(crate) fn build(
     user_scope: bool,
 ) -> Result<StorePlan> {
     let metadata = deb::read_metadata(archive)?;
-    let mut plan = plan::build_plan(&metadata, host, cas)?;
+    let mut plan = plan::build_plan(&metadata, host)?;
     if !plan.missing.is_empty() {
         let missing = plan
             .missing

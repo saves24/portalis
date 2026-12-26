@@ -9,6 +9,7 @@ mod collect;
 mod copy;
 mod cpio;
 mod directory;
+pub(crate) mod fd;
 mod paths;
 mod stream;
 mod unpack;
@@ -31,5 +32,5 @@ pub(crate) use cpio::{
     apply_metadata, extract_cpio, extract_stripped_cpio, host_group_exists, host_user_exists,
     resolve_owner, RpmPayloadFile,
 };
-pub(crate) use directory::{create_directory_at, ensure_directory_path};
+pub(crate) use directory::create_directory_at;
 pub(crate) use unpack::unpack_archive;

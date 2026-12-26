@@ -11,6 +11,38 @@ pub(crate) fn is_deb(archive: &Path) -> bool {
     read_metadata(archive).is_ok()
 }
 
+pub(crate) fn install(
+    paths: &crate::paths::Paths,
+    archive: &Path,
+    archive_sha256: &str,
+    host: &dyn super::host::HostIndex,
+    mode: &super::lifecycle::LifecycleMode,
+    _lock: &crate::util::WriteLock,
+) -> Result<super::install::Installed> {
+    let input = crate::distro::copy_package(archive, "package.deb")?;
+    let archive = input.archive.as_path();
+    crate::util::set_limits(crate::util::default_limits(&paths.state_dir()));
+    let archive_sha256 = archive_sha256.to_string();
+    let metadata = read_metadata(archive)?;
+    let (staging, cas) = super::install::staging_setup(paths)?;
+    let mut plan = super::build::build(
+        archive,
+        host,
+        &cas,
+        &staging.path().join("root"),
+        paths.is_user(),
+    )?;
+    if crate::progress::store_flow_active() {
+        crate::progress::enter_phase(2);
+    }
+    let lifecycle = super::lifecycle::inspect_debian(archive, &metadata.name, &metadata.version)?;
+    if crate::progress::store_flow_active() {
+        crate::progress::enter_phase(3);
+    }
+    plan.package_lifecycle = vec![lifecycle];
+    super::install::finalize(paths, &staging, archive_sha256, plan, mode, _lock)
+}
+
 pub(crate) fn read_metadata(archive: &Path) -> Result<PackageMetadata> {
     let work = tempfile::tempdir().with_context(|| "creating a control-file directory")?;
     let text = crate::distro::deb::control_text(archive, work.path())?

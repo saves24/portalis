@@ -82,11 +82,13 @@ pub(super) fn restore_stage_ownership(
 }
 
 pub(super) fn add_bind(args: &mut Vec<String>, source: &Path, target: &str, read_only: bool) {
-    args.push("--dir".into());
-    args.push(target.to_string());
-    args.push(if read_only { "--ro-bind" } else { "--bind" }.into());
-    args.push(source.to_string_lossy().to_string());
-    args.push(target.to_string());
+    crate::util::bwrap::dir(args, target.to_string());
+    let source = source.to_string_lossy().to_string();
+    if read_only {
+        crate::util::bwrap::ro_bind(args, source, target.to_string());
+    } else {
+        crate::util::bwrap::bind(args, source, target.to_string());
+    }
 }
 
 pub(super) fn identity_database(
@@ -189,6 +191,31 @@ pub(super) fn host_multiarch() -> Option<String> {
         return Some(candidate.to_string());
     }
     None
+}
+
+pub(super) fn host_perl_directories() -> Vec<(String, String)> {
+    let mut dirs = Vec::new();
+    if Path::new("/usr/share/perl").is_dir() {
+        dirs.push((
+            "/usr/share/perl".to_string(),
+            "/host-tools/share/perl".to_string(),
+        ));
+    }
+    if Path::new("/usr/share/perl5").is_dir() {
+        dirs.push((
+            "/usr/share/perl5".to_string(),
+            "/host-tools/share/perl5".to_string(),
+        ));
+    }
+    if let Some(multiarch) = host_multiarch() {
+        for component in ["perl-base", "perl5", "perl"] {
+            let host = format!("/usr/lib/{multiarch}/{component}");
+            if Path::new(&host).is_dir() {
+                dirs.push((host, format!("/host-tools/lib/{multiarch}/{component}")));
+            }
+        }
+    }
+    dirs
 }
 
 pub(super) fn multiarch_dirs() -> Vec<&'static str> {

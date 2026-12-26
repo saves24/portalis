@@ -9,12 +9,13 @@ use std::time::Instant;
 
 use super::ownership::{
     add_bind, apply_ownership, ensure_stage_parent_confined, host_loader, host_multiarch,
-    identity_database, multiarch_dirs, relax_stage_ownership, resolve_ownership,
-    restore_stage_ownership,
+    host_perl_directories, identity_database, multiarch_dirs, relax_stage_ownership,
+    resolve_ownership, restore_stage_ownership,
 };
 use super::reconcile::{guest_to_host, host_to_guest, rootfs_from_bwrap_args};
 use super::sandbox::Sandbox;
 use super::types::*;
+use crate::util::bwrap;
 
 impl Sandbox {
     pub(super) fn invoke_with_sources(
@@ -105,103 +106,66 @@ impl Sandbox {
             "/home",
             "/scripts",
         ] {
-            args_cmd.push("--dir".into());
-            args_cmd.push(dir.into());
+            bwrap::dir(&mut args_cmd, dir);
         }
-        args_cmd.extend([
-            "--proc".into(),
-            "/proc".into(),
-            "--dev".into(),
-            "/dev".into(),
-            "--tmpfs".into(),
-            "/tmp".into(),
-            "--tmpfs".into(),
-            "/run".into(),
-            "--dir".into(),
-            "/run/portalis-log".into(),
-            "--ro-bind".into(),
+        bwrap::proc(&mut args_cmd, "/proc");
+        bwrap::dev(&mut args_cmd, "/dev");
+        bwrap::tmpfs(&mut args_cmd, "/tmp");
+        bwrap::tmpfs(&mut args_cmd, "/run");
+        bwrap::dir(&mut args_cmd, "/run/portalis-log");
+        bwrap::ro_bind(
+            &mut args_cmd,
             self.runlog.to_string_lossy().to_string(),
-            "/run/portalis-log".into(),
-            "--bind".into(),
+            "/run/portalis-log",
+        );
+        bwrap::bind(
+            &mut args_cmd,
             self.runlog
                 .join("service-actions.log")
                 .to_string_lossy()
                 .to_string(),
-            "/run/portalis-log/service-actions.log".into(),
-            "--bind".into(),
+            "/run/portalis-log/service-actions.log",
+        );
+        bwrap::bind(
+            &mut args_cmd,
             self.runlog
                 .join("ownership.log")
                 .to_string_lossy()
                 .to_string(),
-            "/run/portalis-log/ownership.log".into(),
-            "--ro-bind".into(),
+            "/run/portalis-log/ownership.log",
+        );
+        bwrap::ro_bind(
+            &mut args_cmd,
             self.shims.to_string_lossy().to_string(),
-            "/shims".into(),
-            "--ro-bind".into(),
+            "/shims",
+        );
+        bwrap::ro_bind(
+            &mut args_cmd,
             self.scripts.to_string_lossy().to_string(),
-            "/scripts".into(),
-            "--ro-bind".into(),
-            "/usr/bin".into(),
-            "/host-tools/bin".into(),
-            "--ro-bind".into(),
-            "/usr/sbin".into(),
-            "/host-tools/sbin".into(),
-            "--symlink".into(),
-            "/host-tools/bin".into(),
-            "/bin".into(),
-            "--symlink".into(),
-            "/host-tools/sbin".into(),
-            "/sbin".into(),
-        ]);
+            "/scripts",
+        );
+        bwrap::ro_bind(&mut args_cmd, "/usr/bin", "/host-tools/bin");
+        bwrap::ro_bind(&mut args_cmd, "/usr/sbin", "/host-tools/sbin");
+        bwrap::symlink(&mut args_cmd, "/host-tools/bin", "/bin");
+        bwrap::symlink(&mut args_cmd, "/host-tools/sbin", "/sbin");
         let host_dpkg_data = Path::new("/usr/share/dpkg").is_dir();
         if host_dpkg_data {
-            args_cmd.extend([
-                "--dir".into(),
-                "/host-tools/share".into(),
-                "--dir".into(),
-                "/host-tools/share/dpkg".into(),
-                "--ro-bind".into(),
-                "/usr/share/dpkg".into(),
-                "/host-tools/share/dpkg".into(),
-            ]);
+            bwrap::dir(&mut args_cmd, "/host-tools/share");
+            bwrap::dir(&mut args_cmd, "/host-tools/share/dpkg");
+            bwrap::ro_bind(&mut args_cmd, "/usr/share/dpkg", "/host-tools/share/dpkg");
         }
         let mut perl_paths = Vec::new();
-        for (host, guest) in [
-            ("/usr/share/perl", "/host-tools/share/perl"),
-            ("/usr/share/perl5", "/host-tools/share/perl5"),
-        ] {
-            if Path::new(host).is_dir() {
-                args_cmd.extend([
-                    "--dir".into(),
-                    "/host-tools/share".into(),
-                    "--dir".into(),
-                    guest.to_string(),
-                    "--ro-bind".into(),
-                    host.to_string(),
-                    guest.to_string(),
-                ]);
-                perl_paths.push(guest.to_string());
+        for (host, guest) in host_perl_directories() {
+            if guest.starts_with("/host-tools/share/") {
+                bwrap::dir(&mut args_cmd, "/host-tools/share");
+                bwrap::dir(&mut args_cmd, guest.clone());
+                bwrap::ro_bind(&mut args_cmd, host.clone(), guest.clone());
+                perl_paths.push(guest);
+            } else {
+                perl_paths.push(guest);
             }
         }
         if let Some(multiarch) = host_multiarch() {
-            for (host, guest) in [
-                (
-                    format!("/usr/lib/{multiarch}/perl-base"),
-                    format!("/host-tools/lib/{multiarch}/perl-base"),
-                ),
-                (
-                    format!("/usr/lib/{multiarch}/perl5"),
-                    format!("/host-tools/lib/{multiarch}/perl5"),
-                ),
-                (
-                    format!("/usr/lib/{multiarch}/perl"),
-                    format!("/host-tools/lib/{multiarch}/perl"),
-                ),
-            ] {
-                if Path::new(&host).is_dir() {
-                    perl_paths.push(guest);
-                }
-            }
             for kind in ["perl", "perl5"] {
                 if let Ok(entries) = fs::read_dir(format!("/usr/lib/{multiarch}/{kind}")) {
                     for entry in entries.flatten() {
@@ -225,37 +189,28 @@ impl Sandbox {
             }
         }
         if let Some(multiarch) = host_multiarch() {
-            args_cmd.extend([
-                "--dir".into(),
-                "/lib".into(),
-                "--dir".into(),
-                format!("/lib/{multiarch}"),
-                "--ro-bind".into(),
+            bwrap::dir(&mut args_cmd, "/lib");
+            bwrap::dir(&mut args_cmd, format!("/lib/{multiarch}"));
+            bwrap::ro_bind(
+                &mut args_cmd,
                 format!("/lib/{multiarch}"),
                 format!("/lib/{multiarch}"),
-                "--dir".into(),
-                "/host-tools/lib".into(),
-                "--ro-bind".into(),
-                "/usr/lib".into(),
-                "/host-tools/lib".into(),
-            ]);
+            );
+            bwrap::dir(&mut args_cmd, "/host-tools/lib");
+            bwrap::ro_bind(&mut args_cmd, "/usr/lib", "/host-tools/lib");
         }
         if let Some(loader) = host_loader(&multiarch_dirs()) {
             if let Some(parent) = Path::new(&loader.target).parent() {
-                args_cmd.push("--dir".into());
-                args_cmd.push(parent.to_string_lossy().to_string());
+                bwrap::dir(&mut args_cmd, parent.to_string_lossy().to_string());
             }
-            args_cmd.push("--ro-bind".into());
-            args_cmd.push(loader.source.to_string_lossy().to_string());
-            args_cmd.push(loader.target);
+            bwrap::ro_bind(
+                &mut args_cmd,
+                loader.source.to_string_lossy().to_string(),
+                loader.target,
+            );
         } else if Path::new("/lib64").exists() {
-            args_cmd.extend([
-                "--dir".into(),
-                "/lib64".into(),
-                "--ro-bind".into(),
-                "/lib64".into(),
-                "/lib64".into(),
-            ]);
+            bwrap::dir(&mut args_cmd, "/lib64");
+            bwrap::ro_bind(&mut args_cmd, "/lib64", "/lib64");
         }
         let path_env = "/shims:/host-tools/bin:/host-tools/sbin:/usr/bin:/usr/sbin:/bin:/sbin";
         let library_path = host_multiarch()
@@ -281,12 +236,9 @@ impl Sandbox {
             environment.push(("PERL5LIB", perl_paths.join(":")));
         }
         for (key, value) in &environment {
-            args_cmd.push("--setenv".into());
-            args_cmd.push((*key).into());
-            args_cmd.push(value.clone());
+            bwrap::setenv(&mut args_cmd, *key, value.clone());
         }
-        args_cmd.push("--chdir".into());
-        args_cmd.push("/".into());
+        bwrap::chdir(&mut args_cmd, "/");
         args_cmd.push("--".into());
         args_cmd.push(shell.into());
         args_cmd.push(format!("/scripts/{main_name}"));

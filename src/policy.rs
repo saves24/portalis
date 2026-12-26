@@ -22,6 +22,39 @@ pub(crate) fn is_reserved_or_sensitive(path: &str) -> bool {
     targets::is_forbidden_package_path(path)
 }
 
+/// Validates an absolute package symlink target against the package namespace
+/// and the host-sensitive path table.
+pub(crate) fn validate_package_absolute_target(
+    target_path: &str,
+    resolved: &str,
+) -> anyhow::Result<()> {
+    let top = resolved
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("");
+    if !matches!(
+        top,
+        "usr"
+            | "etc"
+            | "opt"
+            | "srv"
+            | "var"
+            | "lib"
+            | "lib32"
+            | "lib64"
+            | "libx32"
+            | "bin"
+            | "sbin"
+    ) {
+        anyhow::bail!("store symlink target leaves the package tree: {target_path} -> {resolved}");
+    }
+    if is_reserved_or_sensitive(resolved) {
+        anyhow::bail!("store symlink points at a host-sensitive path: {target_path} -> {resolved}");
+    }
+    Ok(())
+}
+
 /// Validates a manifest against the live root it will be installed into.
 pub fn validate_at(recipe: &Recipe, outcome: &BuildOutcome, target_root: &Path) -> Result<()> {
     for file in &outcome.manifest.files {
@@ -152,6 +185,9 @@ fn validate_link(
         bail!("manifest link points at the live root: {path}");
     }
     let inside_own_store = Path::new(&target).starts_with(store_path);
+    if parsed.is_absolute() && !inside_own_store {
+        validate_package_absolute_target(path, &target)?;
+    }
     if !inside_own_store && is_forbidden_package_path(&target) {
         bail!("manifest link points at a host-sensitive path: {path} -> {target}");
     }

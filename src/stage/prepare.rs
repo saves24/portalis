@@ -315,6 +315,7 @@ pub(crate) fn install_binary(job: BinaryJob<'_>) -> Result<BuildOutcome> {
         bail!("binary stage became a symlink; refusing to package it");
     }
     unwrap_single_directory(&stage)?;
+    crate::elf::ensure_compatible_tree(&stage)?;
     crate::progress::enter_phase(2);
     let analysis = match crate::archive_analysis::analyze_stage(&stage, &recipe.package.name) {
         Ok(analysis) => Some(analysis),

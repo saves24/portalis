@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
+pub(crate) mod bwrap;
 mod config;
 mod limits;
 pub(crate) mod process;

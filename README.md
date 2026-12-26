@@ -4,7 +4,7 @@
 
 ## What it is
 
-Portalis is a package manager for Linux. It installs software from local archives, creates host launchers for installed commands, and supports upgrade, rollback and removal. The installed command is `moirse`.
+Portalis is a lightweight package manager for Linux, designed for embedded systems and servers. It installs software from local archives, creates host launchers for installed commands, and supports upgrade, rollback and removal. The installed command is `moirse`.
 
 Dependencies of a prebuilt archive are placed with the software in its own directory and are not installed into the host package manager. Source archives are built in their own directory. Installation reports the services associated with the software; enabling, disabling or removing them remains the user's choice.
 
@@ -64,8 +64,8 @@ All user-facing commands are provided by `moirse`:
 | --- | --- |
 | `moirse profile install ARCHIVE...` | Install one or more source or prebuilt archives. |
 | `moirse profile upgrade ARCHIVE...` | Upgrade installed software from one or more archives. |
-| `moirse profile remove NAME` | Remove all stores for a software name; use `moirse profile remove all` to remove every store. |
-| `moirse profile ls` | List installed application stores and command launchers. |
+| `moirse profile remove NAME` | Remove all stores for a software name; `moirse profile remove --all` removes every store, and `moirse profile remove all` removes only the software named all. |
+| `moirse profile ls` | List installed software and command launchers. |
 | `moirse profile which SOFTWARE` | Show the installed store selected for a software name. |
 | `moirse profile rollback NAME VERSION` | Switch a software name back to an archived version. |
 | `moirse profile clean` | Show collectible stores; `moirse profile clean --yes` removes them. |

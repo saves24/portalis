@@ -39,6 +39,41 @@ impl Db {
         }))
     }
 
+    /// Returns every recorded build dependency row.
+    pub fn build_dependencies(&self) -> Result<Vec<BuildDependencyRow>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, version, store_path, depends FROM build_dependencies")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let depends: String = row.get(3)?;
+            out.push(BuildDependencyRow {
+                name: row.get(0)?,
+                version: row.get(1)?,
+                store_path: row.get(2)?,
+                depends: serde_json::from_str(&depends)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Removes build_dependencies rows whose recorded store_path no longer exists.
+    pub fn prune_missing_build_dependencies(&self) -> Result<usize> {
+        let rows = self.build_dependencies()?;
+        let mut removed = 0usize;
+        for row in rows {
+            if !std::path::Path::new(&row.store_path).exists() {
+                let changed = self.conn.execute(
+                    "DELETE FROM build_dependencies WHERE name = ?1 AND store_path = ?2",
+                    rusqlite::params![row.name, row.store_path],
+                )?;
+                removed += changed;
+            }
+        }
+        Ok(removed)
+    }
+
     /// True when a source-build dependency still references this store path.
     pub fn store_referenced(&self, store: &std::path::Path) -> Result<bool> {
         let mut stmt = self

@@ -128,8 +128,7 @@ fn pstratum_version_for(paths: &Paths, candidate: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-fn read_pstratum_marker(paths: &Paths) -> Option<(String, String)> {
-    let text = std::fs::read_to_string(paths.pstratum_version()).ok()?;
+pub(crate) fn parse_pstratum_marker(text: &str) -> Option<(String, String)> {
     let mut lines = text.lines();
     let version = lines.next()?.trim();
     let digest = lines.next()?.trim();
@@ -144,7 +143,16 @@ fn read_pstratum_marker(paths: &Paths) -> Option<(String, String)> {
     Some((version.to_string(), digest.to_string()))
 }
 
-fn validate_pstratum_integrity(path: &Path, expected: &str) -> Result<()> {
+pub(crate) fn read_pstratum_marker(paths: &Paths) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(paths.pstratum_version()).ok()?;
+    parse_pstratum_marker(&text)
+}
+
+pub(crate) fn pstratum_marker_version(paths: &Paths) -> Option<String> {
+    marker_version(&paths.pstratum_version())
+}
+
+pub(crate) fn validate_pstratum_integrity(path: &Path, expected: &str) -> Result<()> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
     if !actual.eq_ignore_ascii_case(expected) {
@@ -153,7 +161,11 @@ fn validate_pstratum_integrity(path: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_pstratum(path: &Path, metadata: &std::fs::Metadata, require_root: bool) -> Result<()> {
+pub(crate) fn validate_pstratum(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    require_root: bool,
+) -> Result<()> {
     if metadata.file_type().is_symlink() {
         bail!("{} must not be a symbolic link", path.display());
     }

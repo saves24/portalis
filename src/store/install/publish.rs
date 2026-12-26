@@ -20,6 +20,8 @@ pub(super) struct PublishJournal {
     pub(super) profile_synced: bool,
     pub(super) id: String,
     pub(super) name: String,
+    #[serde(default)]
+    pub(super) store_directory: Option<String>,
 }
 
 const PUBLISH_PREFIX: &str = ".publish-tx-";
@@ -42,7 +44,7 @@ fn validate_user_scope_plan(
         .collect();
     if !privileged.is_empty() {
         bail!(
-            "user scope cannot install setuid/setgid or capability targets ({})；请在 system/root 作用域安装",
+            "user scope cannot install setuid/setgid or capability targets ({}); install them from the system/root scope",
             privileged.join(", ")
         );
     }
@@ -51,7 +53,7 @@ fn validate_user_scope_plan(
             || !lifecycle.triggers.is_empty()
             || !lifecycle.intercepted_services.is_empty()
     }) {
-        bail!("user scope cannot run system package lifecycle hooks；请在 system/root 作用域安装");
+        bail!("user scope cannot run system package lifecycle hooks; install from the system/root scope");
     }
     let mut integration = Vec::new();
     for (label, items) in [
@@ -82,7 +84,7 @@ fn validate_user_scope_plan(
     }
     if !integration.is_empty() {
         bail!(
-            "user scope only supports self-contained software; system integration is not supported ({})；请在 system/root 作用域安装",
+            "user scope only supports self-contained software; system integration is not supported ({}); install from the system/root scope",
             integration.join("; ")
         );
     }
@@ -118,7 +120,31 @@ pub(crate) fn publish_store(
     if let Some(parent) = destination.parent() {
         layout::ensure_store_parent(paths, parent)?;
     }
-    ensure_store_destination_absent(&destination)?;
+    let all_entries = layout::list_entries(paths)?;
+    let existing_same = all_entries.iter().find(|entry| entry.id == id).cloned();
+    if let Some(existing) = &existing_same {
+        if existing.path != destination {
+            bail!(
+                "store {} already exists at a different location: {}",
+                layout::selector(&name, &existing.id),
+                existing.path.display()
+            );
+        }
+        let users = crate::proc::processes_using_scoped(&existing.path, paths.is_user())?;
+        if !users.is_empty() {
+            let who: Vec<String> = users
+                .iter()
+                .take(5)
+                .map(|(pid, command)| format!("{command}({pid})"))
+                .collect();
+            bail!(
+                "{name} is in use by {}; close the running processes before reinstalling",
+                who.join(", ")
+            );
+        }
+    } else {
+        ensure_store_destination_absent(&destination)?;
+    }
 
     if let Err(error) = write_config_baseline(paths, &name, &id, &payload) {
         crate::util::warn(format_args!(
@@ -132,24 +158,22 @@ pub(crate) fn publish_store(
             manifest_problems.join("; ")
         );
     }
-    let all_entries = layout::list_entries(paths)?;
-    if let Some(same) = all_entries.iter().find(|entry| entry.id == id) {
-        bail!(
-            "store {} already exists (active); refusing to create a duplicate",
-            layout::selector(&name, &same.id)
-        );
-    }
-    let previous = crate::profile::active_store_id(paths, &name)?.and_then(|previous_id| {
-        all_entries
-            .iter()
-            .find(|entry| entry.id == previous_id)
-            .cloned()
-    });
+    let previous = if let Some(existing) = &existing_same {
+        Some(existing.clone())
+    } else {
+        crate::profile::active_store_id(paths, &name)?.and_then(|previous_id| {
+            all_entries
+                .iter()
+                .find(|entry| entry.id == previous_id)
+                .cloned()
+        })
+    };
     let record = PublishJournal {
         committed: false,
         profile_synced: false,
         id: id.clone(),
         name: name.clone(),
+        store_directory: existing_same.as_ref().map(|_| directory.clone()),
     };
     let transaction = create_publish_transaction(paths, &record)?;
     if let Some(previous) = previous.as_ref() {
@@ -187,6 +211,20 @@ pub(crate) fn publish_store(
     {
         return Err(fail_publish(paths, &transaction, &record, error));
     }
+    if existing_same.is_some() {
+        let backup = transaction.join("previous");
+        if let Err(error) = fs::rename(&destination, &backup) {
+            return Err(fail_publish(
+                paths,
+                &transaction,
+                &record,
+                anyhow::anyhow!("moving the existing store aside for reinstall: {error}"),
+            ));
+        }
+        if let Err(error) = crate::util::sync_dir(&layout::stores(paths)) {
+            return Err(fail_publish(paths, &transaction, &record, error.into()));
+        }
+    }
     if let Err(error) = std::fs::rename(&payload, &destination) {
         return Err(fail_publish(
             paths,
@@ -219,7 +257,12 @@ pub(crate) fn publish_store(
             transaction.display()
         ));
     }
-    Ok(Installed { id, plan, entry })
+    Ok(Installed {
+        id,
+        plan,
+        entry,
+        reinstalled: existing_same.is_some(),
+    })
 }
 
 fn mark_profile_synced(_paths: &Paths, transaction: &Path, record: &PublishJournal) -> Result<()> {
@@ -312,6 +355,11 @@ fn validate_publish_journal(record: &PublishJournal) -> Result<()> {
             record.name
         );
     }
+    if let Some(dir) = &record.store_directory {
+        if !valid_publish_id(dir) {
+            bail!("invalid store directory in publication journal: {:?}", dir);
+        }
+    }
     Ok(())
 }
 
@@ -328,6 +376,34 @@ fn remove_path_if_present(path: &Path) -> Result<()> {
 
 fn rollback_publish(paths: &Paths, transaction: &Path, record: &PublishJournal) -> Result<()> {
     validate_publish_journal(record)?;
+    if let Some(directory) = &record.store_directory {
+        let destination = layout::active_store_path(paths, &record.name, directory);
+        let backup = transaction.join("previous");
+        match fs::symlink_metadata(&backup) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                if let Some(parent) = destination.parent() {
+                    layout::ensure_store_parent(paths, parent)?;
+                }
+                remove_path_if_present(&destination)?;
+                fs::rename(&backup, &destination).with_context(|| {
+                    format!("restoring the previous store to {}", destination.display())
+                })?;
+                if let Some(parent) = destination.parent() {
+                    crate::util::sync_dir(parent)?;
+                }
+            }
+            Ok(_) => bail!(
+                "previous store backup is not a directory: {}",
+                backup.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspecting {}", backup.display()))
+            }
+        }
+        crate::util::sync_dir(&layout::stores(paths))?;
+        return remove_publish_transaction(transaction);
+    }
     let destination = if let Some(entry) = layout::list_active_entries(paths)?
         .into_iter()
         .find(|entry| entry.id == record.id)
