@@ -61,7 +61,7 @@ pub(crate) fn analyze_stage(root: &Path, package_name: &str) -> Result<ArchiveAn
 
     let mut unit_files = Vec::new();
     for entry in &entries {
-        if !is_unit_file(entry) {
+        if !is_unit_file(entry)? {
             continue;
         }
         let source = logical(&entry.rel);

@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STATE_FILE: &str = "integrity.state";
@@ -193,13 +193,7 @@ fn write(paths: &Paths, record: &IntegrityState) -> Result<()> {
     let _ = fs::remove_file(&temporary);
     let body = serde_json::to_vec(record).context("encoding the integrity state")?;
     {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temporary)
-            .with_context(|| format!("creating {}", temporary.display()))?;
+        let mut file = crate::util::create_private(&temporary)?;
         file.write_all(&body)
             .with_context(|| format!("writing {}", temporary.display()))?;
         file.write_all(b"\n")

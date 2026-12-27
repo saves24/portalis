@@ -1,7 +1,6 @@
 //! Exec-bit decoding of validated `security.capability` values.
 //!
-//! Compiled into both the library (test-only, via `file_capability.rs`) and
-//! pstratum (via `#[path]`).
+//! Compiled into pstratum via #[path]; the library does not include it.
 
 use crate::file_capability::validate_capability_xattr;
 use anyhow::Result;

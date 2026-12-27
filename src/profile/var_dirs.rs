@@ -1,11 +1,9 @@
 //! Syncs package-owned /var directories for the active profile.
 
-use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -52,33 +50,8 @@ fn state_path(paths: &Paths) -> PathBuf {
 }
 
 fn load_state(paths: &Paths) -> Result<VarDirState> {
-    load_state_file(&state_path(paths)).map(Option::unwrap_or_default)
-}
-
-// Sidecar must be a regular file owned by euid, not group/other writable, with matching version.
-fn load_state_file(path: &Path) -> Result<Option<VarDirState>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("stat {}", path.display()));
-        }
-    };
-    check_trusted_state_meta(path, &meta)?;
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    let opened_meta = file
-        .metadata()
-        .with_context(|| format!("stat {}", path.display()))?;
-    check_trusted_state_meta(path, &opened_meta)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .with_context(|| format!("reading {}", path.display()))?;
-    let state: VarDirState =
-        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    let path = state_path(paths);
+    let state: VarDirState = super::state::read_state_file(&path)?.unwrap_or_default();
     if state.version != VAR_DIR_STATE_VERSION {
         bail!(
             "{}: unexpected state version {} (expected {})",
@@ -87,71 +60,17 @@ fn load_state_file(path: &Path) -> Result<Option<VarDirState>> {
             VAR_DIR_STATE_VERSION
         );
     }
-    Ok(Some(state))
-}
-
-fn check_trusted_state_meta(path: &Path, meta: &fs::Metadata) -> Result<()> {
-    if !meta.is_file() {
-        bail!(
-            "{}: not a regular file ({:?})",
-            path.display(),
-            meta.file_type()
-        );
-    }
-    let euid = unsafe { libc::geteuid() };
-    if meta.uid() != euid {
-        bail!(
-            "{}: untrusted owner (uid {}, expected euid {})",
-            path.display(),
-            meta.uid(),
-            euid
-        );
-    }
-    if meta.mode() & 0o022 != 0 {
-        bail!(
-            "{}: group/other writable (mode {:o})",
-            path.display(),
-            meta.mode() & 0o7777
-        );
-    }
-    Ok(())
+    Ok(state)
 }
 
 fn save_state(paths: &Paths, state: &VarDirState) -> Result<()> {
     let path = state_path(paths);
-    let dir = path.parent().unwrap().to_path_buf();
     if state.created.is_empty() {
-        match fs::remove_file(&path) {
-            Ok(()) => sync_dir(&dir),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
-        }
+        super::state::remove_state_file(&path)
     } else {
-        let tmp = dir.join(format!(".var-dirs-{}.tmp", std::process::id()));
         let data = serde_json::to_vec_pretty(state).context("serializing var dir state")?;
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o644)
-            .open(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
-        file.write_all(&data)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing {}", tmp.display()))?;
-        drop(file);
-        fs::rename(&tmp, &path)
-            .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
-            .with_context(|| format!("setting permissions on {}", path.display()))?;
-        sync_dir(&dir)
+        super::state::write_state_file(&path, &data)
     }
-}
-
-fn sync_dir(dir: &Path) -> Result<()> {
-    let file = fs::File::open(dir).with_context(|| format!("opening {}", dir.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing {}", dir.display()))
 }
 
 fn collect_specs(paths: &Paths) -> Result<BTreeMap<String, DirSpec>> {
@@ -216,6 +135,7 @@ struct DirPlan {
     all_specs: BTreeMap<String, DirSpec>,
     missing: Vec<(String, DirSpec)>,
     host_paths: BTreeMap<String, PathBuf>,
+    declared: BTreeSet<String>,
 }
 
 fn build_plan(paths: &Paths) -> Result<Option<DirPlan>> {
@@ -269,6 +189,7 @@ fn build_plan(paths: &Paths) -> Result<Option<DirPlan>> {
     let mut missing: Vec<(String, DirSpec)> = Vec::new();
     let mut host_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (target, spec) in &all_specs {
+        let declared = specs.contains_key(target.as_str());
         let target_path = Path::new(target.as_str());
         let mut prefix = PathBuf::from("/");
         let mut chain = Vec::new();
@@ -304,18 +225,38 @@ fn build_plan(paths: &Paths) -> Result<Option<DirPlan>> {
                         meta.file_type()
                     );
                 }
-                let actual = DirSpec {
-                    uid: meta.uid(),
-                    gid: meta.gid(),
-                    mode: meta.mode() & 0o7777,
-                };
-                if actual != *spec {
-                    bail!(
-                        "metadata mismatch for {}: expected {:?}, actual {:?}",
-                        host.display(),
-                        spec,
-                        actual
-                    );
+                if declared {
+                    let actual = DirSpec {
+                        uid: meta.uid(),
+                        gid: meta.gid(),
+                        mode: meta.mode() & 0o7777,
+                    };
+                    if actual != *spec {
+                        bail!(
+                            "metadata mismatch for {}: expected {:?}, actual {:?}",
+                            host.display(),
+                            spec,
+                            actual
+                        );
+                    }
+                } else {
+                    // Undeclared ancestors: root-owned real dirs, no group/other
+                    // write unless sticky.
+                    if meta.uid() != 0 {
+                        bail!(
+                            "undeclared ancestor {} must be owned by root, actual uid {}",
+                            host.display(),
+                            meta.uid()
+                        );
+                    }
+                    let mode = meta.mode() & 0o7777;
+                    if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+                        bail!(
+                            "undeclared ancestor {} has mode {:04o}: group/other writable without sticky bit",
+                            host.display(),
+                            mode
+                        );
+                    }
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -328,10 +269,12 @@ fn build_plan(paths: &Paths) -> Result<Option<DirPlan>> {
         host_paths.insert(target.clone(), host);
     }
 
+    let declared: BTreeSet<String> = specs.keys().cloned().collect();
     Ok(Some(DirPlan {
         all_specs,
         missing,
         host_paths,
+        declared,
     }))
 }
 
@@ -351,6 +294,7 @@ pub(crate) fn sync(paths: &Paths) -> Result<()> {
         all_specs,
         missing,
         host_paths,
+        declared,
     } = plan;
 
     let mut missing_sorted: Vec<&(String, DirSpec)> = missing.iter().collect();
@@ -362,11 +306,29 @@ pub(crate) fn sync(paths: &Paths) -> Result<()> {
             fs::create_dir(host)
                 .with_context(|| format!("creating directory {}", host.display()))?;
             created.push((target.clone(), host.clone()));
-            // Set ownership before mode.
-            set_owner(host, spec.uid, spec.gid)
-                .with_context(|| format!("setting ownership on {}", host.display()))?;
-            set_mode(host, spec.mode)
-                .with_context(|| format!("setting mode on {}", host.display()))?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(host)
+                .with_context(|| format!("opening {}", host.display()))?;
+            let meta = file.metadata()?;
+            if !meta.is_dir() {
+                bail!("{} is not a directory", host.display());
+            }
+            if meta.uid() != 0 {
+                bail!("{} is not owned by root", host.display());
+            }
+            let fd = file.as_raw_fd();
+            let rc = unsafe { libc::fchown(fd, spec.uid, spec.gid) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("fchown {}", host.display()));
+            }
+            let rc = unsafe { libc::fchmod(fd, spec.mode as libc::mode_t) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("fchmod {}", host.display()));
+            }
             verify_one(host, *spec).with_context(|| format!("verifying {}", host.display()))?;
         }
         Ok(())
@@ -378,6 +340,11 @@ pub(crate) fn sync(paths: &Paths) -> Result<()> {
 
     if let Err(err) = (|| -> Result<()> {
         for (target, spec) in &all_specs {
+            // Re-checks declared and newly created directories only.
+            let is_new = missing.iter().any(|(t, _)| t == target);
+            if !declared.contains(target) && !is_new {
+                continue;
+            }
             verify_one(&host_paths[target], *spec)
                 .with_context(|| format!("final check {}", host_paths[target].display()))?;
         }
@@ -521,7 +488,7 @@ pub(crate) fn cleanup_unused(paths: &Paths) -> Result<()> {
 pub(crate) fn cleanup_empty_profile(paths: &Paths, name: &str) -> Result<()> {
     let dir = super::model::profile_dir(paths, name);
     let path = dir.join("var-dirs.json");
-    let mut state: VarDirState = match load_state_file(&path)? {
+    let mut state: VarDirState = match super::state::read_state_file(&path)? {
         Some(state) => state,
         None => return Ok(()),
     };
@@ -538,16 +505,7 @@ pub(crate) fn cleanup_empty_profile(paths: &Paths, name: &str) -> Result<()> {
         let host = paths.under_path(Path::new(target));
         prune_record(&host, record);
     }
-    match fs::remove_file(&path) {
-        Ok(()) => {
-            let file =
-                fs::File::open(&dir).with_context(|| format!("opening {}", dir.display()))?;
-            file.sync_all()
-                .with_context(|| format!("syncing {}", dir.display()))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
-    }
+    super::state::remove_state_file(&path)
 }
 
 fn validate_target(target: &str) -> Result<()> {
@@ -598,25 +556,6 @@ fn validate_cleanup_target(paths: &Paths, target: &str) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn set_owner(path: &Path, uid: u32, gid: u32) -> Result<()> {
-    let bytes = path.as_os_str().as_bytes();
-    let c_path = CString::new(bytes).context("path contains NUL")?;
-    let rc = unsafe { libc::lchown(c_path.as_ptr(), uid, gid) };
-    if rc != 0 {
-        bail!(
-            "lchown {} failed: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        );
-    }
-    Ok(())
-}
-
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .with_context(|| format!("chmod {}", path.display()))
 }
 
 fn verify_one(host: &Path, spec: DirSpec) -> Result<()> {

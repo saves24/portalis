@@ -31,7 +31,17 @@ impl Sandbox {
         let log_file = self.runlog.join(format!("script-{id}.log"));
         let is_wrapper = wrapper != source.body;
         let source_name = format!("source-{id}");
-        let main_name = format!("main-{id}");
+        let main_name = match self.debconf_package.as_deref() {
+            Some(package) => {
+                if let Some(templates) = self.debconf_templates.as_deref() {
+                    let templates_path = self.scripts.join(format!("{package}.templates"));
+                    fs::write(&templates_path, templates.as_bytes())?;
+                    fs::set_permissions(&templates_path, fs::Permissions::from_mode(0o644))?;
+                }
+                format!("{package}.{label}")
+            }
+            None => format!("main-{id}"),
+        };
         let source_path = self.scripts.join(&source_name);
         fs::write(&source_path, source.body.as_bytes())?;
         fs::set_permissions(&source_path, fs::Permissions::from_mode(0o755))?;

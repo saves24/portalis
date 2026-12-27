@@ -6,7 +6,6 @@
 use anyhow::{Context, Result};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::paths::Paths;
@@ -233,23 +232,10 @@ fn remove_file_if_present(path: &Path) -> Result<()> {
     }
 }
 
-fn sync_dir(path: &Path) -> Result<()> {
-    std::fs::File::open(path)
-        .with_context(|| format!("opening {} for sync", path.display()))?
-        .sync_all()
-        .with_context(|| format!("syncing {}", path.display()))?;
-    Ok(())
-}
-
 fn ensure_database_file(paths: &Paths) -> Result<()> {
     let db = paths.db_file();
     if !db.is_file() {
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&db)
-            .with_context(|| format!("creating {}", db.display()))?;
+        crate::util::create_private(&db)?;
     }
     let conn =
         rusqlite::Connection::open(&db).with_context(|| format!("opening {}", db.display()))?;
@@ -268,17 +254,12 @@ fn write_marker(path: &Path) -> Result<()> {
             .unwrap_or("marker"),
         std::process::id()
     ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .with_context(|| format!("creating {}", temporary.display()))?;
+    let mut file = crate::util::create_private(&temporary)?;
     file.write_all(b"1\n")?;
     file.sync_all()?;
     fs::rename(&temporary, path).with_context(|| format!("publishing {}", path.display()))?;
     if let Some(parent) = path.parent() {
-        sync_dir(parent)?;
+        crate::util::sync_dir(parent).with_context(|| format!("syncing {}", parent.display()))?;
     }
     Ok(())
 }

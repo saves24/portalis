@@ -117,6 +117,7 @@ pub(crate) fn run_old_upgrade_lifecycle(
     let started = Instant::now();
     match lifecycle.format {
         PackageFormat::Debian => {
+            sandbox.set_debconf(&lifecycle.name, lifecycle.templates.as_deref());
             if let Some(script) = lifecycle.script("prerm") {
                 sandbox.run_script(
                     script,
@@ -244,6 +245,12 @@ pub(crate) fn run_remove_lifecycle(
     require_lifecycle_runtime("remove", lifecycle)?;
     let mut sandbox = Sandbox::new(paths, stage_root, &lifecycle.name, &[])?;
     let started = Instant::now();
+    match lifecycle.format {
+        PackageFormat::Debian => {
+            sandbox.set_debconf(&lifecycle.name, lifecycle.templates.as_deref());
+        }
+        PackageFormat::Rpm | PackageFormat::Arch | PackageFormat::Alpine => {}
+    }
     run_format_lifecycle(
         &mut sandbox,
         lifecycle,
@@ -281,6 +288,7 @@ pub(super) fn run_format_lifecycle(
 ) -> Result<()> {
     match lifecycle.format {
         PackageFormat::Debian => {
+            sandbox.set_debconf(&lifecycle.name, lifecycle.templates.as_deref());
             let script = |name: &str| lifecycle.script(name);
             let args: Vec<String> = match operation {
                 Operation::Install => {

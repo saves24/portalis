@@ -1,4 +1,4 @@
-//! Shared modules for portalisd, tests and shared helpers.
+//! Shared modules for the CLI, the management daemon and pstratum.
 
 #[macro_use]
 mod json;
@@ -37,6 +37,8 @@ pub(crate) mod stage;
 pub(crate) mod steps;
 pub(crate) mod store;
 pub(crate) mod tar;
+pub(crate) mod usrmerge;
+pub(crate) mod usrmerge_core;
 pub(crate) mod util;
 
 pub use paths::Paths;

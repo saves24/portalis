@@ -6,9 +6,7 @@ use crate::paths::Paths;
 
 /// Replays interrupted store mutation records under the caller's lock.
 pub fn recover_under_init_lock(paths: &Paths) -> Result<usize> {
-    crate::store::remove::recover_pending(paths)?;
-    let cleaned = crate::profile::recover(paths)?;
-    Ok(cleaned)
+    crate::install::recover_interrupted(paths)
 }
 
 /// Takes the same write lock as CLI writers, then replays interrupted records.
@@ -17,7 +15,5 @@ pub fn recover(paths: &Paths) -> Result<usize> {
         return Ok(0);
     }
     let _lock = crate::util::lock_state(paths)?;
-    let cleaned = recover_under_init_lock(paths)?;
-    crate::install::recover_after_remove(paths, &_lock)?;
-    Ok(cleaned)
+    crate::install::recover_before_write(paths, &_lock)
 }

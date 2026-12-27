@@ -48,6 +48,8 @@ pub(crate) struct PackageLifecycle {
     pub(crate) config_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) intercepted_services: Vec<String>,
+    #[serde(skip)]
+    pub(crate) templates: Option<String>,
 }
 
 impl PackageLifecycle {
@@ -120,6 +122,8 @@ pub(crate) fn inspect_debian(
             }
         }
     }
+    let templates =
+        crate::distro::deb::control_member(archive, "templates")?.map(|bytes| text(&bytes));
     Ok(PackageLifecycle {
         format: PackageFormat::Debian,
         name: name.to_string(),
@@ -128,6 +132,7 @@ pub(crate) fn inspect_debian(
         triggers,
         config_files,
         intercepted_services: Vec::new(),
+        templates,
     })
 }
 
@@ -140,6 +145,7 @@ pub(crate) fn inspect_rpm_lifecycle(package: &crate::distro::rpm::RpmPackage) ->
         triggers: package.triggers.clone(),
         config_files: Vec::new(),
         intercepted_services: Vec::new(),
+        templates: None,
     }
 }
 
@@ -213,6 +219,7 @@ pub(crate) fn inspect_arch(root: &Path, name: &str, version: &str) -> Result<Pac
         triggers,
         config_files: Vec::new(),
         intercepted_services: Vec::new(),
+        templates: None,
     })
 }
 
@@ -266,5 +273,6 @@ pub(crate) fn inspect_alpine(
         triggers,
         config_files: Vec::new(),
         intercepted_services: Vec::new(),
+        templates: None,
     })
 }

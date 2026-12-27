@@ -231,12 +231,7 @@ impl CasStore {
             );
         }
         input.seek(SeekFrom::Start(0))?;
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(destination)
+        let mut output = crate::util::create_private(destination)
             .with_context(|| format!("creating store file {}", destination.display()))?;
         std::io::copy(&mut input, &mut output)
             .with_context(|| format!("copying CAS entry to {}", destination.display()))?;

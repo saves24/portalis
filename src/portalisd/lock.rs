@@ -21,15 +21,9 @@ impl InitLock {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        let file = crate::util::open_private(&path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
         let started = Instant::now();
         loop {
             // Safety: flock only inspects the valid file descriptor; the lock is
@@ -72,7 +66,8 @@ impl ReadLock {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path)
             .with_context(|| format!("opening {} for reading", path.display()))?;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
         // Safety: flock only inspects a valid descriptor; READ locks are
         // released when ReadLock and its file descriptor are dropped.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };

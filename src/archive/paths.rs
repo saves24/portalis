@@ -159,6 +159,7 @@ pub(super) fn resolve_within(root: &Path, link: &Path, allow_absolute: bool) -> 
         .strip_prefix(root)
         .with_context(|| format!("symlink outside the tree: {}", link.display()))?;
     let target = std::fs::read_link(link)?;
+    let mut absolute = target.is_absolute();
     let mut pending: std::collections::VecDeque<Part> = std::collections::VecDeque::new();
     if target.is_absolute() {
         if !allow_absolute {
@@ -168,6 +169,7 @@ pub(super) fn resolve_within(root: &Path, link: &Path, allow_absolute: bool) -> 
                 target.display()
             );
         }
+        absolute = true;
         // an absolute target is read from the installed root, which is this tree
         for part in parts_of(&target)? {
             pending.push_back(part);
@@ -230,12 +232,23 @@ pub(super) fn resolve_within(root: &Path, link: &Path, allow_absolute: bool) -> 
                         );
                     }
                     resolved.clear();
+                    absolute = true;
                 }
                 for part in parts_of(&inner)?.into_iter().rev() {
                     pending.push_front(part);
                 }
             }
         }
+    }
+    if absolute {
+        let mut resolved_path = std::path::PathBuf::from("/");
+        for part in &resolved {
+            resolved_path.push(part);
+        }
+        crate::policy::validate_package_absolute_target(
+            &link.strip_prefix(root)?.to_string_lossy(),
+            &resolved_path.to_string_lossy(),
+        )?;
     }
     Ok(())
 }

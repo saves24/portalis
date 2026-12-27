@@ -129,6 +129,7 @@ pub fn write_run_record(store_root: &Path, record: &RunRecord) -> Result<()> {
         path.file_name().unwrap_or_default().to_string_lossy(),
         std::process::id()
     ));
+    // Open the record file privately: create_new, 0600, O_NOFOLLOW.
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

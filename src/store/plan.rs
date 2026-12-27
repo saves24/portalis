@@ -152,7 +152,15 @@ fn command_group_can_merge(entries: &[PlanEntry], group: &[usize]) -> bool {
                     return false;
                 };
                 if left_id != right_id {
-                    return false;
+                    // Distinct inodes merge only for identical command files
+                    // from the same package.
+                    let same_package = first.origin == PlanEntryOrigin::Package
+                        && other.origin == PlanEntryOrigin::Package
+                        && first.package.is_some()
+                        && first.package == other.package;
+                    if !same_package {
+                        return false;
+                    }
                 }
             }
             (PlanEntryKind::Symlink { target: left }, PlanEntryKind::Symlink { target: right }) => {

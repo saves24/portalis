@@ -347,6 +347,14 @@ impl<'a> StoreDebHost<'a> {
         let root = entry.path.clone();
         let mut files = Vec::new();
         for item in &entry.manifest.plan.entries {
+            // Keeps only entries owned by this store package.
+            if item
+                .package
+                .as_deref()
+                .is_some_and(|package| package != entry.manifest.plan.metadata.name)
+            {
+                continue;
+            }
             if !item.target.starts_with('/') || item.target == "/" {
                 continue;
             }

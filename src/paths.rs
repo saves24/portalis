@@ -158,7 +158,7 @@ impl Paths {
         }
     }
 
-    /// Builds a path set rooted at `root`, used by tests and sandboxes.
+    /// Builds a path set rooted at `root`, used for alternate roots and sandboxes.
     pub fn at(root: impl Into<PathBuf>) -> Self {
         Self::system_at(root.into())
     }

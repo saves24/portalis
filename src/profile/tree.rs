@@ -18,21 +18,23 @@ fn mapped_target(target: &str) -> Option<String> {
     {
         return None;
     }
-    const PREFIXES: &[(&str, &str)] = &[
-        ("/usr/bin/", "bin/"),
-        ("/usr/sbin/", "sbin/"),
-        ("/usr/lib/", "lib/"),
-        ("/usr/lib64/", "lib64/"),
+    // Map both `/usr/<name>/...` and `/<name>/...` targets to `<name>/...`.
+    for (name, canonical) in crate::usrmerge::USRMERGE_DIRS {
+        for prefix in [format!("{canonical}/"), format!("/{name}/")] {
+            if let Some(rest) = target.strip_prefix(prefix.as_str()) {
+                if !rest.is_empty() {
+                    return Some(format!("{name}/{rest}"));
+                }
+            }
+        }
+    }
+    const SW_PREFIXES: &[(&str, &str)] = &[
         ("/usr/libexec/", "libexec/"),
         ("/usr/share/", "share/"),
-        ("/bin/", "bin/"),
-        ("/sbin/", "sbin/"),
-        ("/lib/", "lib/"),
-        ("/lib64/", "lib64/"),
         ("/opt/", "opt/"),
         ("/srv/", "srv/"),
     ];
-    for (prefix, mapped) in PREFIXES {
+    for (prefix, mapped) in SW_PREFIXES {
         if let Some(rest) = target.strip_prefix(prefix) {
             if !rest.is_empty() {
                 return Some(format!("{mapped}{rest}"));

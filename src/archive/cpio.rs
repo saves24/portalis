@@ -201,6 +201,7 @@ pub(crate) fn extract_cpio<R: Read>(reader: &mut R, root: &Path) -> Result<usize
         apply_metadata_fd(fd.as_raw_fd(), mode, Some(uid), Some(gid), Some(mtime))?;
     }
     drop(root_file);
+    crate::archive::validate_tree_links(root, true)?;
     Ok(members)
 }
 

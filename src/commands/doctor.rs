@@ -17,6 +17,10 @@ impl Report {
         say!("[ OK ] {label:<24} {detail}");
     }
 
+    fn info(&self, label: &str, detail: impl std::fmt::Display) {
+        say!("[INFO] {label:<24} {detail}");
+    }
+
     fn warn(&mut self, label: &str, detail: impl std::fmt::Display) {
         self.warnings += 1;
         say!("[WARN] {label:<24} {detail}");
@@ -46,12 +50,12 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
     if paths.is_user() {
         return doctor_user(paths, &mut report);
     }
-    say!("Portalis Doctor\n");
+    say!("Portalis Doctor (system scope)\n");
 
     check_portalisd(paths, &mut report);
 
     check_layout(paths, &mut report);
-    check_runtime(&mut report);
+    check_runtime(paths, &mut report);
     check_stores(paths, &mut report);
     check_reclaimable(paths, &mut report);
     check_run_records(paths, &mut report);
@@ -243,18 +247,40 @@ fn check_layout(paths: &Paths, report: &mut Report) {
     }
 }
 
-fn check_runtime(report: &mut Report) {
-    match crate::runtime::backend::status() {
+fn check_runtime(paths: &Paths, report: &mut Report) {
+    let scope = if paths.is_user() { "user" } else { "system" };
+    match crate::runtime::backend::status_for(paths) {
         Ok(Some(selection)) => {
             let detail = format!(
-                "pstratum at {} ({})",
+                "{scope} scope: pstratum at {} ({})",
                 selection.path.display(),
                 selection.version_text()
             );
             report.ok("runtime", detail);
         }
-        Ok(None) => report.fail("runtime", "pstratum is missing"),
-        Err(error) => report.fail("runtime", format!("{error:#}")),
+        Ok(None) if paths.is_user() => {
+            let runtime = paths.pstratum();
+            let source = paths.pstratum_source();
+            let looked = if source == runtime {
+                runtime.display().to_string()
+            } else {
+                format!("{} and {}", runtime.display(), source.display())
+            };
+            report.info(
+                "runtime",
+                format!(
+                    "user scope: no user pstratum configured; system /portalis/runtime/pstratum is not used (looked for {looked})"
+                ),
+            );
+        }
+        Ok(None) => report.fail(
+            "runtime",
+            format!(
+                "system scope: pstratum is missing (looked for {})",
+                paths.pstratum().display()
+            ),
+        ),
+        Err(error) => report.fail("runtime", format!("{scope} scope: {error:#}")),
     }
 }
 
@@ -495,33 +521,7 @@ fn doctor_user(paths: &Paths, report: &mut Report) -> Result<()> {
             "user layout is not initialized; run a write command such as install",
         );
     }
-    match crate::runtime::backend::status_for(paths) {
-        Ok(Some(selection)) => {
-            report.ok(
-                "runtime",
-                format!(
-                    "pstratum at {} ({})",
-                    selection.path.display(),
-                    selection.version_text()
-                ),
-            );
-        }
-        Ok(None) => {
-            let runtime = paths.pstratum();
-            let source = paths.pstratum_source();
-            let message = if source == runtime {
-                format!("pstratum not found (looked for {})", runtime.display())
-            } else {
-                format!(
-                    "pstratum not found (looked for {} and {})",
-                    runtime.display(),
-                    source.display()
-                )
-            };
-            report.fail("runtime", message);
-        }
-        Err(error) => report.fail("runtime", format!("{error:#}")),
-    }
+    check_runtime(paths, report);
     check_stores(paths, report);
     check_profiles(paths, report);
     check_sandbox(paths, report);

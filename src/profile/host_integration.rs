@@ -67,6 +67,23 @@ pub(crate) fn apply(paths: &Paths) -> Result<bool> {
             ));
             continue;
         }
+        let text = match std::fs::read_to_string(&host) {
+            Ok(text) => text,
+            Err(error) => {
+                crate::util::warn(format_args!(
+                    "sysusers config {} is not valid UTF-8 ({error}); skipping",
+                    host.display()
+                ));
+                continue;
+            }
+        };
+        if let Err(error) = sysusers_config_rules(&text) {
+            crate::util::warn(format_args!(
+                "sysusers config {} rejected: {error}; skipping",
+                host.display()
+            ));
+            continue;
+        }
         sysusers_hosts.push(host);
     }
 
@@ -409,6 +426,197 @@ pub(super) fn tmpfiles_config_dir_rules(text: &str) -> Result<Vec<String>> {
         }
     }
     Ok(dirs)
+}
+
+fn sysusers_name_ok(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first == '_') {
+        return false;
+    }
+    name.len() <= 32
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn sysusers_id_ok(id: &str) -> bool {
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if id == "-" || numeric(id) {
+        return true;
+    }
+    if let Some((head, tail)) = id.split_once(':') {
+        let head_ok = head == "-" || numeric(head);
+        let tail_ok = tail == "-" || numeric(tail) || sysusers_name_ok(tail);
+        return head_ok && tail_ok;
+    }
+    false
+}
+
+pub(super) fn sysusers_config_rules(text: &str) -> Result<()> {
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        let number = index + 1;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.contains(['\'', '"', '\\', '*', '?', '[', ']', '{', '}', '%']) {
+            bail!(
+                "line {} uses quoting, escapes, or glob/specifier characters",
+                number
+            );
+        }
+        if line.chars().any(char::is_control) {
+            bail!("line {} contains control characters", number);
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        match fields[0] {
+            "u" => {
+                if !(3..=6).contains(&fields.len()) {
+                    bail!(
+                        "line {} is a u rule with {} fields; expected 3..=6",
+                        number,
+                        fields.len()
+                    );
+                }
+                match fields[1].split_once(':') {
+                    Some((name, group)) => {
+                        if !sysusers_name_ok(name) {
+                            bail!(
+                                "line {} has user name {name}; expected [a-z_][a-z0-9_-]{{0,31}}",
+                                number
+                            );
+                        }
+                        if !sysusers_name_ok(group) {
+                            bail!(
+                                "line {} has group name {group}; expected [a-z_][a-z0-9_-]{{0,31}}",
+                                number
+                            );
+                        }
+                    }
+                    None => {
+                        if !sysusers_name_ok(fields[1]) {
+                            bail!(
+                                "line {} has user name {}; expected [a-z_][a-z0-9_-]{{0,31}}",
+                                number,
+                                fields[1]
+                            );
+                        }
+                    }
+                }
+                if !sysusers_id_ok(fields[2]) {
+                    bail!(
+                        "line {} has ID field {}; expected -, a numeric ID, or uid:gid/uid:group",
+                        number,
+                        fields[2]
+                    );
+                }
+                if let Some(home) = fields.get(4) {
+                    if *home != "-" {
+                        if !home.starts_with("/var/") {
+                            bail!(
+                                "line {} has home {home}; it must be - or under /var/",
+                                number
+                            );
+                        }
+                        let components: Vec<Component<'_>> = Path::new(home).components().collect();
+                        if !matches!(components.first(), Some(Component::RootDir))
+                            || components
+                                .iter()
+                                .any(|component| matches!(component, Component::ParentDir))
+                        {
+                            bail!(
+                                "line {} has home {home} with relative or empty components",
+                                number
+                            );
+                        }
+                    }
+                }
+                if let Some(shell) = fields.get(5) {
+                    if !matches!(*shell, "-" | "/usr/sbin/nologin" | "/sbin/nologin") {
+                        bail!(
+                            "line {} has shell {shell}; only -, /usr/sbin/nologin, or /sbin/nologin are allowed",
+                            number
+                        );
+                    }
+                }
+            }
+            "g" => {
+                if !(2..=3).contains(&fields.len()) {
+                    bail!(
+                        "line {} is a g rule with {} fields; expected 2..=3",
+                        number,
+                        fields.len()
+                    );
+                }
+                if !sysusers_name_ok(fields[1]) {
+                    bail!(
+                        "line {} has group name {}; expected [a-z_][a-z0-9_-]{{0,31}}",
+                        number,
+                        fields[1]
+                    );
+                }
+                if let Some(id) = fields.get(2) {
+                    if !sysusers_id_ok(id) {
+                        bail!(
+                            "line {} has ID field {}; expected -, a numeric ID, or uid:gid",
+                            number,
+                            id
+                        );
+                    }
+                }
+            }
+            "r" => {
+                if fields.len() != 3 {
+                    bail!(
+                        "line {} is an r rule with {} fields; expected 3",
+                        number,
+                        fields.len()
+                    );
+                }
+                if fields[1] != "-" {
+                    bail!(
+                        "line {} has range user field {}; only - is allowed",
+                        number,
+                        fields[1]
+                    );
+                }
+                let numeric =
+                    |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+                match fields[2].split_once('-') {
+                    Some((low, high)) => {
+                        if !numeric(low) || !numeric(high) {
+                            bail!(
+                                "line {} has range {}; expected a number or number-number",
+                                number,
+                                fields[2]
+                            );
+                        }
+                    }
+                    None => {
+                        if !numeric(fields[2]) {
+                            bail!(
+                                "line {} has range {}; expected a number or number-number",
+                                number,
+                                fields[2]
+                            );
+                        }
+                    }
+                }
+            }
+            other => {
+                bail!(
+                    "line {} uses rule type {other}; only u, g, and r are allowed",
+                    number
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn sysusers_config_is_allowed(text: &str) -> Result<()> {
+    sysusers_config_rules(text)
 }
 
 pub(super) fn tmpfiles_config_is_allowed(text: &str) -> Result<()> {

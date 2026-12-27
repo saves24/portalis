@@ -108,6 +108,7 @@ fn extract_with_times<R: Read>(reader: &mut R, root: &Path, preserve_times: bool
     }
 
     drop(root_file);
+    crate::archive::validate_tree_links(root, true)?;
     Ok(created)
 }
 

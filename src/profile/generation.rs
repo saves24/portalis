@@ -2,7 +2,6 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -43,27 +42,6 @@ pub(crate) fn active_store_ids(paths: &Paths) -> Result<std::collections::BTreeS
     Ok(ids)
 }
 
-/// Atomically replaces the symlink at `link` with one pointing at `target`
-/// via a temporary symlink and rename.
-fn write_symlink_atomic(target: &OsStr, link: &Path) -> Result<()> {
-    let tmp = link.with_file_name(format!(
-        ".{}.tmp-{}",
-        link.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "link".to_string()),
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&tmp);
-    symlink(target, &tmp).with_context(|| format!("creating symlink {}", tmp.display()))?;
-    fs::rename(&tmp, link)
-        .with_context(|| format!("renaming {} to {}", tmp.display(), link.display()))?;
-    if let Some(parent) = link.parent() {
-        crate::util::sync_dir(parent)
-            .with_context(|| format!("syncing directory {}", parent.display()))?;
-    }
-    Ok(())
-}
-
 fn generation_target(generation: u64) -> String {
     format!("generations/{generation}")
 }
@@ -73,10 +51,50 @@ fn activate_generation(paths: &Paths, name: &str, generation: u64) -> Result<()>
     if current_generation(paths, name) == Some(generation) {
         return Ok(());
     }
-    write_symlink_atomic(
+    crate::util::replace_symlink_atomic(
         OsStr::new(&generation_target(generation)),
         &current_path(paths, name),
     )
+}
+
+/// Activates `generation`, syncs host state, and rolls back to `old_current`
+/// on failure. When `orphan_dir` is `Some`, removes it after a successful
+/// rollback if `current` no longer points at `generation`.
+fn activate_and_sync(
+    paths: &Paths,
+    name: &str,
+    generation: u64,
+    old_current: Option<u64>,
+    orphan_dir: Option<&Path>,
+) -> Result<()> {
+    activate_generation(paths, name, generation)?;
+    if let Err(error) = sync_host_state(paths) {
+        let restore = restore_symlink(&current_path(paths, name), old_current);
+        if let Err(sync_error) = crate::profile::host_links::sync(paths) {
+            crate::util::warn(format_args!(
+                "profile rollback could not restore host links: {sync_error:#}"
+            ));
+        }
+        match restore {
+            Ok(()) => {
+                if let Some(orphan_dir) = orphan_dir {
+                    // Remove the orphaned newly created generation directory.
+                    if current_generation(paths, name) != Some(generation) {
+                        let _ = fs::remove_dir_all(orphan_dir);
+                    }
+                }
+                return Err(error).context("profile activation was rolled back");
+            }
+            Err(restore_error) => {
+                // Current may still point at the new generation; do not
+                // remove it here.
+                return Err(anyhow::anyhow!(
+                    "profile activation rollback failed: restoring the current symlink failed: {restore_error}; host links sync failed: {error}; current may still point at generation {generation}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Syncs host links, host integration, and /var directories.
@@ -125,7 +143,7 @@ pub(crate) struct GenerationRow {
 fn restore_symlink(link: &Path, generation: Option<u64>) -> Result<()> {
     match generation {
         Some(generation) => {
-            write_symlink_atomic(OsStr::new(&generation_target(generation)), link)?;
+            crate::util::replace_symlink_atomic(OsStr::new(&generation_target(generation)), link)?;
         }
         None => match fs::remove_file(link) {
             Ok(()) => {}
@@ -323,31 +341,7 @@ pub(crate) fn sync_after_store_change_with(
         .with_context(|| format!("syncing directory {}", generations_parent.display()))?;
 
     let old_current = current_generation(paths, &name);
-    activate_generation(paths, &name, generation)?;
-    if let Err(error) = sync_host_state(paths) {
-        let restore = restore_symlink(&current_path(paths, &name), old_current);
-        if let Err(sync_error) = crate::profile::host_links::sync(paths) {
-            crate::util::warn(format_args!(
-                "profile rollback could not restore host links: {sync_error:#}"
-            ));
-        }
-        match restore {
-            Ok(()) => {
-                // Remove the orphaned newly created generation directory.
-                if current_generation(paths, &name) != Some(generation) {
-                    let _ = fs::remove_dir_all(&target);
-                }
-                return Err(error).context("profile activation was rolled back");
-            }
-            Err(restore_error) => {
-                // Current may still point at the new generation; do not
-                // remove it here.
-                return Err(anyhow::anyhow!(
-                    "profile activation rollback failed: restoring the current symlink failed: {restore_error}; host links sync failed: {error}; current may still point at generation {generation}"
-                ));
-            }
-        }
-    }
+    activate_and_sync(paths, &name, generation, old_current, Some(&target))?;
     Ok(())
 }
 
@@ -479,25 +473,7 @@ pub(crate) fn switch_generation(paths: &Paths, generation: u64, _lock: &WriteLoc
     }
 
     let old_current = current_generation(paths, &name);
-    activate_generation(paths, &name, generation)?;
-    if let Err(error) = sync_host_state(paths) {
-        let restore = restore_symlink(&current_path(paths, &name), old_current);
-        if let Err(sync_error) = crate::profile::host_links::sync(paths) {
-            crate::util::warn(format_args!(
-                "profile rollback could not restore host links: {sync_error:#}"
-            ));
-        }
-        match restore {
-            Ok(()) => {
-                return Err(error).context("profile activation was rolled back");
-            }
-            Err(restore_error) => {
-                return Err(anyhow::anyhow!(
-                    "profile activation rollback failed: restoring the current symlink failed: {restore_error}; host links sync failed: {error}; current may still point at generation {generation}"
-                ));
-            }
-        }
-    }
+    activate_and_sync(paths, &name, generation, old_current, None)?;
     Ok(())
 }
 

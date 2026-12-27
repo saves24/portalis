@@ -26,6 +26,27 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     handle.sync_all()
 }
 
+/// Atomically replaces the symlink at `link` with one pointing at `target`
+/// via a temporary symlink and rename, then syncs the parent directory.
+pub fn replace_symlink_atomic(target: &std::ffi::OsStr, link: &Path) -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let tmp = link.with_file_name(format!(
+        ".{}.tmp-{}",
+        link.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "link".to_string()),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    symlink(target, &tmp).with_context(|| format!("creating symlink {}", tmp.display()))?;
+    std::fs::rename(&tmp, link)
+        .with_context(|| format!("renaming {} to {}", tmp.display(), link.display()))?;
+    if let Some(parent) = link.parent() {
+        sync_dir(parent).with_context(|| format!("syncing directory {}", parent.display()))?;
+    }
+    Ok(())
+}
+
 /// Free bytes on the filesystem holding `path`, or None when it cannot be read.
 pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
     use std::ffi::CString;

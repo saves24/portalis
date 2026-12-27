@@ -436,6 +436,7 @@ pub(crate) fn unpack(source: &mut File, dest: &Path) -> Result<()> {
     }
 
     set_directory_modes(root_fd, &directories)?;
+    crate::archive::validate_tree_links(dest, true)?;
     Ok(())
 }
 

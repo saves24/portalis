@@ -404,19 +404,11 @@ pub(crate) fn usrmerge_interpreter_alias(interpreter: &str) -> Option<String> {
     {
         return None;
     }
-    for (alias, canonical) in [
-        ("/bin/", "/usr/bin/"),
-        ("/sbin/", "/usr/sbin/"),
-        ("/lib/", "/usr/lib/"),
-        ("/lib64/", "/usr/lib64/"),
-    ] {
-        if let Some(rest) = interpreter.strip_prefix(alias) {
-            if !rest.is_empty() {
-                return Some(format!("{canonical}{rest}"));
-            }
-        }
+    let alias = crate::usrmerge::canonical_usrmerge_target(interpreter)?;
+    if alias.ends_with('/') {
+        return None;
     }
-    None
+    Some(alias)
 }
 
 pub(crate) fn resolve_interpreter_candidate(

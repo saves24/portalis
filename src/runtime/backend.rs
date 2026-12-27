@@ -19,10 +19,6 @@ impl RuntimeSelection {
     }
 }
 
-pub(crate) fn select() -> Result<Option<RuntimeSelection>> {
-    select_for(&Paths::new())
-}
-
 pub(crate) fn select_for(paths: &Paths) -> Result<Option<RuntimeSelection>> {
     if paths.is_user() {
         let mut candidates = vec![paths.pstratum(), paths.pstratum_source()];
@@ -87,10 +83,6 @@ pub(crate) fn available_for(paths: &Paths) -> bool {
             || std::fs::symlink_metadata(paths.pstratum_source()).is_ok();
     }
     std::fs::symlink_metadata(paths.pstratum()).is_ok()
-}
-
-pub(crate) fn status() -> Result<Option<RuntimeSelection>> {
-    select()
 }
 
 pub(crate) fn status_for(paths: &Paths) -> Result<Option<RuntimeSelection>> {

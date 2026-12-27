@@ -24,8 +24,11 @@ pub(super) struct Sandbox {
     pub(super) trigger_ms: u128,
     pub(super) temporary_links: Vec<PathBuf>,
     pub(super) temporary_dirs: Vec<PathBuf>,
+    pub(super) temporary_files: Vec<PathBuf>,
     pub(super) unshare: Option<PathBuf>,
     pub(super) cas_root: PathBuf,
+    pub(super) debconf_package: Option<String>,
+    pub(super) debconf_templates: Option<String>,
 }
 
 impl Drop for Sandbox {
@@ -90,6 +93,17 @@ impl Sandbox {
         }
         let mut temporary_links = Vec::new();
         let mut temporary_dirs = Vec::new();
+        let mut temporary_files = Vec::new();
+        for name in ["passwd", "group", "nsswitch.conf"] {
+            let staged = stage_root.join("etc").join(name);
+            let host = Path::new("/etc").join(name);
+            if fs::symlink_metadata(&staged).is_err() && host.is_file() {
+                fs::copy(&host, &staged)
+                    .with_context(|| format!("copying /etc/{name} into the stage root"))?;
+                fs::set_permissions(&staged, fs::Permissions::from_mode(0o644))?;
+                temporary_files.push(staged);
+            }
+        }
         let usr_bin = stage_root.join("usr/bin");
         if let Ok(metadata) = fs::symlink_metadata(&usr_bin) {
             if metadata.is_dir() && !metadata.file_type().is_symlink() {
@@ -161,9 +175,17 @@ impl Sandbox {
             trigger_ms: 0,
             temporary_links,
             temporary_dirs,
+            temporary_files,
             unshare,
             cas_root: crate::store::layout::cas(paths),
+            debconf_package: None,
+            debconf_templates: None,
         })
+    }
+
+    pub(super) fn set_debconf(&mut self, package: &str, templates: Option<&str>) {
+        self.debconf_package = Some(package.to_string());
+        self.debconf_templates = templates.map(str::to_string);
     }
 
     pub(super) fn cleanup_temporary_links(&mut self) {
@@ -177,6 +199,9 @@ impl Sandbox {
         }
         while let Some(path) = self.temporary_dirs.pop() {
             let _ = fs::remove_dir(&path);
+        }
+        while let Some(path) = self.temporary_files.pop() {
+            let _ = fs::remove_file(&path);
         }
     }
 

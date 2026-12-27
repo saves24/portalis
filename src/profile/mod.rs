@@ -5,6 +5,7 @@ mod host_integration;
 mod host_links;
 mod inspect;
 mod model;
+mod state;
 mod tree;
 mod var_dirs;
 

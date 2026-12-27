@@ -162,15 +162,5 @@ pub(crate) fn add_usrmerge_host_links(plan: &mut StorePlan) -> Result<()> {
 }
 
 pub(super) fn canonical_usrmerge_target(target: String) -> String {
-    for (alias, canonical) in [
-        ("/bin/", "/usr/bin/"),
-        ("/sbin/", "/usr/sbin/"),
-        ("/lib/", "/usr/lib/"),
-        ("/lib64/", "/usr/lib64/"),
-    ] {
-        if let Some(rest) = target.strip_prefix(alias) {
-            return format!("{canonical}{rest}");
-        }
-    }
-    target
+    crate::usrmerge::canonical_usrmerge_target(&target).unwrap_or(target)
 }

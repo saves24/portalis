@@ -2,10 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{symlink, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -15,8 +13,8 @@ use crate::paths::Paths;
 use super::model::{current_path, profile_dir, profile_name};
 
 const LINK_DIRS: &[(&str, &str)] = &[
-    ("bin", "/usr/bin"),
-    ("sbin", "/usr/sbin"),
+    crate::usrmerge::USRMERGE_DIRS[0],
+    crate::usrmerge::USRMERGE_DIRS[1],
     ("lib/systemd/system", "/usr/lib/systemd/system"),
     ("libexec", "/usr/libexec"),
     ("lib/sysusers.d", "/usr/lib/sysusers.d"),
@@ -36,25 +34,10 @@ const LINK_DIRS: &[(&str, &str)] = &[
 
 fn link_dirs(paths: &Paths) -> &'static [(&'static str, &'static str)] {
     if paths.is_user() {
-        &[("bin", "/usr/bin"), ("sbin", "/usr/sbin")]
+        &crate::usrmerge::USRMERGE_DIRS[0..2]
     } else {
         LINK_DIRS
     }
-}
-
-fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
-    let tmp = link.with_file_name(format!(
-        ".{}.tmp-{}",
-        link.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "link".to_string()),
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&tmp);
-    symlink(target, &tmp).with_context(|| format!("creating symlink {}", tmp.display()))?;
-    fs::rename(&tmp, link)
-        .with_context(|| format!("renaming {} to {}", tmp.display(), link.display()))?;
-    Ok(())
 }
 
 const LEGACY_LAUNCHER_MAGIC: &[u8] = b"#!/bin/sh\n# moirse launcher for ";
@@ -143,6 +126,25 @@ fn desired_links(paths: &Paths, tree_root: &Path) -> Result<Vec<Desired>> {
                     continue;
                 }
             }
+            if *rel_dir == "lib/sysusers.d" {
+                let text = match fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        crate::util::warn(format_args!(
+                            "skipping unsafe sysusers config {}: cannot read ({error}); not linking into /usr/lib/sysusers.d",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                };
+                if let Err(error) = super::host_integration::sysusers_config_is_allowed(&text) {
+                    crate::util::warn(format_args!(
+                        "skipping unsafe sysusers config {}: {error}; not linking into /usr/lib/sysusers.d",
+                        path.display()
+                    ));
+                    continue;
+                }
+            }
             desired.push(Desired {
                 host: host_dir.join(&rel_name),
                 host_name: rel_name,
@@ -189,58 +191,16 @@ fn state_path(paths: &Paths, name: &str) -> PathBuf {
 
 fn read_state(paths: &Paths, name: &str) -> Result<HostLinkState> {
     let path = state_path(paths, name);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(HostLinkState::default());
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("reading {}", path.display()));
-        }
-    };
-    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+    Ok(super::state::read_state_file(&path)?.unwrap_or_default())
 }
 
 fn write_state(paths: &Paths, name: &str, state: &HostLinkState) -> Result<()> {
     let path = state_path(paths, name);
     if state.skipped.is_empty() {
-        match fs::remove_file(&path) {
-            Ok(()) => sync_profile_dir(paths, name),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
-        }
+        super::state::remove_state_file(&path)
     } else {
-        let dir = profile_dir(paths, name);
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".host-links-{}-{}.tmp", std::process::id(), unique));
         let data = serde_json::to_vec_pretty(state).context("serializing host link state")?;
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o644)
-            .open(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
-        file.write_all(&data)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing {}", tmp.display()))?;
-        drop(file);
-        fs::rename(&tmp, &path)
-            .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
-            .with_context(|| format!("setting permissions on {}", path.display()))?;
-        sync_profile_dir(paths, name)
-    }
-}
-
-fn sync_profile_dir(paths: &Paths, name: &str) -> Result<()> {
-    let dir = profile_dir(paths, name);
-    match fs::File::open(&dir) {
-        Ok(file) => file
-            .sync_all()
-            .with_context(|| format!("syncing {}", dir.display())),
-        Err(error) => Err(error).with_context(|| format!("opening {}", dir.display())),
+        super::state::write_state_file(&path, &data)
     }
 }
 
@@ -269,7 +229,7 @@ fn ensure_links(
                     }
                     if existing.starts_with(profile_root) {
                         // Replace only links owned by this profile.
-                        replace_symlink(&want.target, &want.host)?;
+                        crate::util::replace_symlink_atomic(want.target.as_os_str(), &want.host)?;
                         changed = true;
                     } else {
                         // Foreign paths are never replaced.

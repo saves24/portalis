@@ -90,36 +90,38 @@ pub(super) fn standard_unit_path(rel: &str) -> bool {
         || lower.starts_with("etc/systemd/system/")
 }
 
-pub(super) fn read_prefix(path: &Path, limit: u64) -> Vec<u8> {
+pub(super) fn read_prefix(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let Ok(file) = fs::File::open(path) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut bytes = Vec::new();
-    let _ = file.take(limit).read_to_end(&mut bytes);
-    bytes
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(bytes)
 }
 
-pub(super) fn is_script(path: &Path) -> bool {
-    let bytes = read_prefix(path, 512);
+pub(super) fn is_script(path: &Path) -> Result<bool> {
+    let bytes = read_prefix(path, 512)?;
     let first = bytes.split(|byte| *byte == b'\n').next().unwrap_or(&[]);
-    std::str::from_utf8(first)
+    Ok(std::str::from_utf8(first)
         .ok()
         .map(str::trim)
-        .is_some_and(|line| line.starts_with("#!"))
+        .is_some_and(|line| line.starts_with("#!")))
 }
 
-pub(super) fn is_unit_file(entry: &EntryInfo) -> bool {
+pub(super) fn is_unit_file(entry: &EntryInfo) -> Result<bool> {
     if entry.is_dir || entry.is_symlink || !is_unit_suffix(&entry.rel) {
-        return false;
+        return Ok(false);
     }
-    let bytes = read_prefix(&entry.path, 256 * 1024);
+    let bytes = read_prefix(&entry.path, 256 * 1024)?;
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return false;
+        return Ok(false);
     };
-    text.lines().any(|line| {
+    Ok(text.lines().any(|line| {
         let line = line.trim();
         line == "[Unit]" || line == "[Service]" || line == "[Socket]" || line == "[Timer]"
-    })
+    }))
 }
 
 pub(super) fn command_name_for(file_name: &str) -> String {
@@ -137,7 +139,7 @@ pub(super) fn is_installer_name(name: &str) -> bool {
 
 pub(super) fn executable_path_kind(path: &Path) -> Result<Option<bool>> {
     if !crate::elf::is_elf(path) {
-        return Ok(Some(is_script(path)).filter(|script| *script));
+        return Ok(Some(is_script(path)?).filter(|script| *script));
     }
     let Some(info) = crate::elf::elf_info(path) else {
         bail!("cannot read ELF header of {}", path.display());

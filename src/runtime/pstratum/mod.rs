@@ -8,6 +8,8 @@ mod file_capability_exec;
 mod lsm;
 #[path = "../protocol.rs"]
 mod protocol;
+#[path = "../../usrmerge_core.rs"]
+mod usrmerge;
 
 mod cli;
 mod config;
