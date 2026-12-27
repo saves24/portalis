@@ -346,15 +346,7 @@ impl<'a> StoreDebHost<'a> {
         }
         let root = entry.path.clone();
         let mut files = Vec::new();
-        for item in &entry.manifest.plan.entries {
-            // Keeps only entries owned by this store package.
-            if item
-                .package
-                .as_deref()
-                .is_some_and(|package| package != entry.manifest.plan.metadata.name)
-            {
-                continue;
-            }
+        for item in entry.manifest.package_entries() {
             if !item.target.starts_with('/') || item.target == "/" {
                 continue;
             }
@@ -390,7 +382,7 @@ impl HostIndex for StoreDebHost<'_> {
         }
         // Always resolve via packages: even on hosts without native dpkg,
         // .deb dependencies are resolvable through the installed store and
-        // downloads, so never silently drop them here.
+        // downloads; never silently drop them here.
         let resolved = if name.starts_with("so:") {
             crate::distro::apk::resolve_so(name)?
         } else if name.starts_with('/') || name.contains('(') {

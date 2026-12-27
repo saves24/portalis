@@ -15,27 +15,36 @@ pub(crate) struct InactiveStores {
 
 pub(crate) fn inactive_stores(paths: &Paths) -> Result<InactiveStores> {
     let entries = layout::list_entries(paths)?;
-    let protected = crate::profile::protected_store_ids(paths)?;
+    let roots = super::gc::roots(paths)?;
     let mut result = InactiveStores {
         reclaimable: Vec::new(),
         in_use: Vec::new(),
     };
     let candidates: Vec<layout::StoreEntry> = entries
         .into_iter()
-        .filter(|entry| !protected.contains(&entry.id))
+        .filter(|entry| !roots.store_ids.contains(&entry.id))
         .collect();
-    if !candidates.is_empty() {
-        let store_paths: Vec<&Path> = candidates
-            .iter()
-            .map(|entry| entry.path.as_path())
-            .collect();
-        let usage = crate::proc::processes_using_many_scoped(&store_paths, paths.is_user())?;
-        for (entry, users) in candidates.into_iter().zip(usage) {
-            if users.is_empty() {
-                result.reclaimable.push(entry);
-            } else {
-                result.in_use.push((entry, users));
-            }
+    if candidates.is_empty() {
+        return Ok(result);
+    }
+    if roots.pending_transaction {
+        for entry in candidates {
+            result
+                .in_use
+                .push((entry, vec![(0, "pending store transaction".to_string())]));
+        }
+        return Ok(result);
+    }
+    let store_paths: Vec<&Path> = candidates
+        .iter()
+        .map(|entry| entry.path.as_path())
+        .collect();
+    let usage = crate::proc::processes_using_many_scoped(&store_paths, paths.is_user())?;
+    for (entry, users) in candidates.into_iter().zip(usage) {
+        if users.is_empty() {
+            result.reclaimable.push(entry);
+        } else {
+            result.in_use.push((entry, users));
         }
     }
     Ok(result)
@@ -111,8 +120,12 @@ pub(crate) fn inactive_build_cache(paths: &Paths) -> Result<InactiveBuildCache> 
 }
 
 /// Reports and removes temporary build caches; shared by the clean flow.
-fn clean_build_cache(paths: &Paths, yes: bool, _lock: Option<&WriteLock>) -> Result<()> {
-    let cache = inactive_build_cache(paths)?;
+fn clean_build_cache(
+    paths: &Paths,
+    yes: bool,
+    _lock: Option<&WriteLock>,
+    cache: &InactiveBuildCache,
+) -> Result<()> {
     for (path, users) in &cache.in_use {
         say!(
             "in use   build cache {} (skipped: used by {})",
@@ -170,6 +183,10 @@ pub(crate) fn clean(paths: &Paths, yes: bool, _lock: Option<&WriteLock>) -> Resu
             manifest_problems.join("; ")
         );
     }
+    let gc_plan = super::gc::plan(paths)?;
+    if gc_plan.roots.pending_transaction {
+        say!("store transaction pending; skipping store cleanup");
+    }
     let stale = super::runtime_status::stale_records(paths)?;
     if stale.is_empty() {
         // nothing stale in this scope
@@ -197,18 +214,18 @@ pub(crate) fn clean(paths: &Paths, yes: bool, _lock: Option<&WriteLock>) -> Resu
     let entries = layout::list_entries(paths)?;
     if entries.is_empty() {
         say!("no stores");
-        clean_build_cache(paths, yes, _lock)?;
+        clean_build_cache(paths, yes, _lock, &gc_plan.build_cache)?;
         if yes {
             reclaim_cas(paths)?;
         }
         return Ok(());
     }
-    let candidates = inactive_stores(paths)?;
+    let candidates = gc_plan.inactive;
     for (entry, users) in &candidates.in_use {
-        let selector = layout::selector(&entry.manifest.plan.metadata.name, &entry.id);
+        let selector = layout::selector(entry.name(), &entry.id);
         say!(
             "in use   {selector} {} (skipped: used by {})",
-            entry.manifest.plan.metadata.version,
+            entry.version(),
             describe_users(users)
         );
     }
@@ -226,17 +243,11 @@ pub(crate) fn clean(paths: &Paths, yes: bool, _lock: Option<&WriteLock>) -> Resu
             )?;
         }
         for entry in &inactive {
-            let selector = layout::selector(&entry.manifest.plan.metadata.name, &entry.id);
+            let selector = layout::selector(entry.name(), &entry.id);
             if yes {
-                say!(
-                    "removed  {selector} {}",
-                    entry.manifest.plan.metadata.version
-                );
+                say!("removed  {selector} {}", entry.version());
             } else {
-                say!(
-                    "inactive {selector} {}",
-                    entry.manifest.plan.metadata.version
-                );
+                say!("inactive {selector} {}", entry.version());
             }
         }
         if yes {
@@ -246,7 +257,7 @@ pub(crate) fn clean(paths: &Paths, yes: bool, _lock: Option<&WriteLock>) -> Resu
             say!("re-run with --yes to delete");
         }
     }
-    clean_build_cache(paths, yes, _lock)?;
+    clean_build_cache(paths, yes, _lock, &gc_plan.build_cache)?;
     if yes {
         reclaim_cas(paths)?;
     }

@@ -64,7 +64,7 @@ Portalis 的所有用户命令都通过 `moirse` 提供：
 | --- | --- |
 | `moirse profile install ARCHIVE...` | 安装一个或多个源码归档或预构建归档。 |
 | `moirse profile upgrade ARCHIVE...` | 使用一个或多个归档升级已安装软件。 |
-| `moirse profile remove NAME` | 删除某个软件名下的所有 Store；`moirse profile remove --all` 删除全部 Store，`moirse profile remove all` 只删除名为 all 的软件。 |
+| `moirse profile remove NAME` | 删除某个软件名下的所有 Store；`moirse profile remove --all` 删除全部 Store。 |
 | `moirse profile ls` | 列出已安装的应用 Store 和命令入口。 |
 | `moirse profile which SOFTWARE` | 显示某软件当前选中的已安装 Store。 |
 | `moirse profile rollback NAME VERSION` | 将软件切换回某个归档版本。 |

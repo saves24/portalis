@@ -29,7 +29,7 @@ fn checked_journal(path: &Path) -> Result<()> {
 }
 
 /// Removes staging links a crash left in the live directories named by a
-/// journal. The journal plan is written before any link is created, so every
+/// journal. The journal plan is written before any link is created; every
 /// interrupted activation has the directories recorded here.
 fn clean_stale_staging_links(text: &str, target_root: &Path) -> Result<()> {
     let mut dirs = HashSet::new();

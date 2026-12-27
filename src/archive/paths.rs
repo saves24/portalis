@@ -44,8 +44,9 @@ fn parts_of(path: &Path) -> Result<Vec<Part>> {
     Ok(parts)
 }
 
-pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result<()> {
+pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result<usize> {
     let stage_root = format!("{BUILD_ROOT}/stage");
+    let mut rewritten = 0usize;
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .follow_root_links(false)
@@ -89,8 +90,9 @@ pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result
         let relative = relative_target(parent, &rest)?;
         std::fs::remove_file(link)?;
         std::os::unix::fs::symlink(&relative, link)?;
+        rewritten += 1;
     }
-    Ok(())
+    Ok(rewritten)
 }
 
 /// True when every component of `rel` exists below `root` and no intermediate

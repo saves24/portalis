@@ -107,6 +107,19 @@ pub fn recover_missing_root(paths: &Paths) -> Result<Option<InitOutcome>> {
 }
 
 pub fn verify_required_layout(paths: &Paths) -> Result<()> {
+    verify_required_layout_without_store(paths)?;
+    let software = crate::portalisd::integrity::failures(paths)?;
+    if !software.is_empty() {
+        anyhow::bail!(
+            "Portalis software integrity check failed:\n{}",
+            software.join("\n")
+        );
+    }
+    Ok(())
+}
+
+/// All startup layout checks except the store integrity scan.
+pub(crate) fn verify_required_layout_without_store(paths: &Paths) -> Result<()> {
     for path in required_directories(paths) {
         if !path.is_dir() {
             anyhow::bail!("required Portalis directory is missing: {}", path.display());
@@ -139,13 +152,6 @@ pub fn verify_required_layout(paths: &Paths) -> Result<()> {
         verify_database(&db)?;
     } else if !paths.is_user() {
         anyhow::bail!("Portalis database is missing: {}", db.display());
-    }
-    let software = crate::portalisd::integrity::failures(paths)?;
-    if !software.is_empty() {
-        anyhow::bail!(
-            "Portalis software integrity check failed:\n{}",
-            software.join("\n")
-        );
     }
     Ok(())
 }

@@ -129,10 +129,6 @@ pub(super) fn apply_runtime_limits(limits: RuntimeLimits) -> std::io::Result<()>
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// pre_exec sandbox: no_new_privs, capability clearing, minimal seccomp-bpf.
-// ---------------------------------------------------------------------------
-
 /// Linux capability v3 header/data layout used by the capset syscall.
 #[repr(C)]
 struct CapHeader {
@@ -215,7 +211,7 @@ const BLOCKED_SYSCALLS: &[i64] = &[
 ];
 
 /// Install a seccomp-bpf filter: kill on arch mismatch, EPERM for blocked
-/// syscalls, allow otherwise.
+/// syscalls, and allow all others.
 pub(super) fn install_minimal_seccomp() -> std::io::Result<()> {
     const N: usize = 6 + BLOCKED_SYSCALLS.len();
     let n = BLOCKED_SYSCALLS.len();

@@ -46,6 +46,7 @@ pub(crate) mod deb;
 pub(crate) mod depends;
 pub(crate) mod detect;
 pub(crate) mod elf;
+pub(crate) mod gc;
 pub(crate) mod host;
 pub(crate) mod install;
 pub(crate) mod layout;

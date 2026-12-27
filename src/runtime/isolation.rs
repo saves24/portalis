@@ -4,7 +4,6 @@ use crate::util::process::sandbox::{install_socket_filter, socket_filter};
 use anyhow::{bail, Context, Result};
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
@@ -167,6 +166,10 @@ impl Isolation {
             )
         });
         let mount_data = specs.as_ref().map(prepare_mount_data).transpose()?;
+        let root_c = root.as_ref().map(|path| cstring_path(path)).transpose()?;
+        // Safety: the pre_exec closure runs only in the forked child before
+        // exec, and only calls async-signal-safe libc functions plus helpers
+        // built on them; no heap allocations occur inside the closure.
         unsafe {
             command.pre_exec(move || {
                 if process_group && libc::setsid() < 0 {
@@ -190,13 +193,11 @@ impl Isolation {
                 if let Some(filter) = filter.as_mut() {
                     install_socket_filter(filter)?;
                 }
-                if let Some(root) = &root {
-                    let root_c = std::ffi::CString::new(root.as_os_str().as_bytes())?;
+                if let Some(root_c) = &root_c {
                     if libc::chroot(root_c.as_ptr()) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    let slash = std::ffi::CString::new("/")?;
-                    if libc::chdir(slash.as_ptr()) != 0 {
+                    if libc::chdir(c"/".as_ptr()) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -288,12 +289,10 @@ fn apply_private_mount_namespace(namespaces: i32, pid: bool) -> std::io::Result<
     if unsafe { libc::unshare(libc::CLONE_NEWNS | extra) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let source = std::ffi::CString::new("/")?;
-    let target = std::ffi::CString::new("/")?;
     if unsafe {
         libc::mount(
-            source.as_ptr(),
-            target.as_ptr(),
+            c"/".as_ptr(),
+            c"/".as_ptr(),
             std::ptr::null(),
             libc::MS_REC | libc::MS_PRIVATE,
             std::ptr::null(),

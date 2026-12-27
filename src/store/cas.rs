@@ -313,7 +313,7 @@ impl CasStore {
         result
     }
     /// Removes unreferenced content entries. The caller supplies the hashes
-    /// used by every published store, so another store's cache is
+    /// used by every published store; another store's cache is
     /// never removed.
     pub(crate) fn gc(&self, referenced: &std::collections::HashSet<String>) -> Result<usize> {
         if self.root.exists() {
@@ -374,7 +374,7 @@ pub(crate) fn hash_verified_source(source: &Path) -> Result<String> {
 }
 
 /// Mutable store state paths are verified through their manifest mode,
-/// type and runtime rules rather than by requiring a CAS object.
+/// type and runtime rules, not by requiring a CAS object.
 pub(crate) fn manifest_path_tracks_cas(target: &str) -> bool {
     const MUTABLE_ROOTS: [&str; 9] = [
         "/etc", "/var", "/tmp", "/run", "/home", "/root", "/proc", "/sys", "/dev",
@@ -408,7 +408,7 @@ pub(crate) fn gc(paths: &crate::paths::Paths) -> Result<usize> {
     CasStore::new(crate::store::layout::cas(paths)).gc(&referenced)
 }
 
-fn has_pending_transaction(paths: &crate::paths::Paths) -> Result<bool> {
+pub(crate) fn has_pending_transaction(paths: &crate::paths::Paths) -> Result<bool> {
     let directory = crate::store::layout::stores(paths);
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,

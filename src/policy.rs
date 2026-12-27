@@ -89,9 +89,39 @@ const TOP_LEVEL: [&str; 20] = [
     "mnt", "media", "root", "home", "proc", "sys", "dev", "run",
 ];
 
+/// Normalizes a path for top-level system directory comparisons.
+pub(crate) fn normalize_target(path: &str) -> String {
+    normalize(path)
+}
+
+/// True when `path` names a top-level system directory after normalization.
+pub(crate) fn is_system_top_level_path(path: &str) -> bool {
+    TOP_LEVEL.contains(&normalize_target(path).as_str())
+}
+
+/// True when a single-component store root name is one of the classic
+/// system top-level directories (no normalization applied).
+pub(crate) fn is_store_root_system_path(top: &str) -> bool {
+    matches!(
+        top,
+        "usr"
+            | "etc"
+            | "opt"
+            | "srv"
+            | "var"
+            | "home"
+            | "root"
+            | "boot"
+            | "run"
+            | "proc"
+            | "sys"
+            | "dev"
+    )
+}
+
 fn validate_path(path: &str) -> Result<()> {
     validate_path_components(path)?;
-    if TOP_LEVEL.contains(&normalize(path).as_str()) {
+    if is_system_top_level_path(path) {
         bail!("manifest path names a system directory: {path}");
     }
     Ok(())

@@ -212,15 +212,7 @@ pub(crate) fn build_tree(
     };
 
     for (member, store_root, manifest) in ordered {
-        for entry in &manifest.plan.entries {
-            // Skip dependency-layer entries.
-            if entry
-                .package
-                .as_deref()
-                .is_some_and(|package| package != manifest.plan.metadata.name)
-            {
-                continue;
-            }
+        for entry in manifest.package_entries() {
             let Some(canonical) = mapped_target(&entry.target) else {
                 continue;
             };

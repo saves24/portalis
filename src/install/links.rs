@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use std::fs;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 /// Moves a file; when `rename` fails, copies or links it to the destination and
@@ -37,12 +37,15 @@ pub(super) fn move_file(from: &Path, to: &Path) -> Result<()> {
             crate::archive::copy_tree(from, &temporary)?;
         } else {
             fs::copy(from, &temporary)?;
-            std::fs::set_permissions(&temporary, meta.permissions())?;
-            std::os::unix::fs::chown(&temporary, Some(meta.uid()), Some(meta.gid()))?;
             let file = fs::OpenOptions::new()
                 .read(true)
-                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&temporary)?;
+            // Safety: fchown only reads the descriptor and the given ids.
+            if unsafe { libc::fchown(file.as_raw_fd(), meta.uid(), meta.gid()) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            file.set_permissions(meta.permissions())?;
             let times = [
                 libc::timespec {
                     tv_sec: meta.atime(),

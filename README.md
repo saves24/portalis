@@ -64,7 +64,7 @@ All user-facing commands are provided by `moirse`:
 | --- | --- |
 | `moirse profile install ARCHIVE...` | Install one or more source or prebuilt archives. |
 | `moirse profile upgrade ARCHIVE...` | Upgrade installed software from one or more archives. |
-| `moirse profile remove NAME` | Remove all stores for a software name; `moirse profile remove --all` removes every store, and `moirse profile remove all` removes only the software named all. |
+| `moirse profile remove NAME` | Remove all stores for a software name; `moirse profile remove --all` removes every store. |
 | `moirse profile ls` | List installed software and command launchers. |
 | `moirse profile which SOFTWARE` | Show the installed store selected for a software name. |
 | `moirse profile rollback NAME VERSION` | Switch a software name back to an archived version. |

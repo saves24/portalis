@@ -33,8 +33,20 @@ impl IntegrityFindings {
 }
 
 pub fn findings(paths: &Paths) -> Result<IntegrityFindings> {
+    Ok(classify(crate::store::verify::inspect_cached(paths)?))
+}
+
+/// One uncached store scan (no hash cache read/write) returning both the raw
+/// messages and the classified findings.
+pub(crate) fn scan_uncached(paths: &Paths) -> Result<(Vec<String>, IntegrityFindings)> {
+    let messages = crate::store::verify::inspect(paths)?;
+    let findings = classify(messages.clone());
+    Ok((messages, findings))
+}
+
+fn classify(messages: Vec<String>) -> IntegrityFindings {
     let mut report = IntegrityFindings::default();
-    for message in crate::store::verify::inspect_cached(paths)? {
+    for message in messages {
         if message.starts_with("unverified:") {
             report.unverified.push(message);
         } else if message.starts_with("manifest-missing:") {
@@ -43,7 +55,7 @@ pub fn findings(paths: &Paths) -> Result<IntegrityFindings> {
             report.failures.push(message);
         }
     }
-    Ok(report)
+    report
 }
 
 /// Only definite tampering, missing files or broken manifest/live-link state.

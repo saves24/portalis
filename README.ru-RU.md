@@ -64,7 +64,7 @@ moirse --version
 | --- | --- |
 | `moirse profile install ARCHIVE...` | Установить один или несколько исходных или готовых архивов. |
 | `moirse profile upgrade ARCHIVE...` | Обновить установленные программы из одного или нескольких архивов. |
-| `moirse profile remove NAME` | Удалить все хранилища программы по имени; `moirse profile remove --all` удаляет все хранилища, `moirse profile remove all` удаляет только программу с именем all. |
+| `moirse profile remove NAME` | Удалить все хранилища программы по имени; `moirse profile remove --all` удаляет все хранилища. |
 | `moirse profile ls` | Показать установленные хранилища приложений и лаунчеры команд. |
 | `moirse profile which SOFTWARE` | Показать выбранное установленное хранилище для программы. |
 | `moirse profile rollback NAME VERSION` | Переключить программу назад на архивную версию. |

@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 
 use crate::paths::Paths;
 use crate::portalisd::client::socket_path;
-use crate::portalisd::init::{initialize_locked, recover_missing_root, verify_required_layout};
+use crate::portalisd::init::{
+    initialize_locked, recover_missing_root, verify_required_layout,
+    verify_required_layout_without_store,
+};
 use crate::portalisd::lock::{InitLock, ReadLock};
 use crate::portalisd::protocol::{
     decode_header, decode_request, encode_response, InspectionStatus, Request, Response,
@@ -215,7 +218,7 @@ fn serve(paths: &Paths) -> Result<()> {
 
     let maintenance_paths = paths.clone();
     std::thread::spawn(move || {
-        // Stagger wake-up to avoid colliding with the integrity monitor's lock.
+        // Stagger the first wake-up 20 seconds past the integrity monitor's lock.
         std::thread::sleep(std::time::Duration::from_secs(20));
         loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
@@ -403,26 +406,26 @@ fn handle(mut stream: UnixStream, paths: &Paths) -> Result<()> {
                 );
             };
             let mut problems = Vec::new();
-            let layout_ok = match verify_required_layout(paths) {
+            let layout_ok = match verify_required_layout_without_store(paths) {
                 Ok(()) => true,
                 Err(error) => {
                     problems.push(format!("{error:#}"));
                     false
                 }
             };
-            if !paths.etc().join("layout-initialized").is_file() {
-                problems.push("external initialization marker is missing".into());
-            }
-            match crate::portalisd::integrity::problems(paths) {
-                Ok(mut software) => problems.append(&mut software),
-                Err(error) => problems.push(format!("software integrity scan failed: {error:#}")),
-            }
+            let (problems, initialized) = apply_store_findings(
+                problems,
+                layout_ok,
+                crate::portalisd::integrity::scan_uncached(paths),
+            );
+            let mut problems = problems;
+            problems.extend(crate::profile::integrity_problems(paths));
             match pending::problems(paths) {
                 Ok(mut staged) => problems.append(&mut staged),
                 Err(error) => problems.push(format!("pending state scan failed: {error:#}")),
             }
             Response::Verify(VerifyReport {
-                initialized: layout_ok,
+                initialized,
                 needs_reinstall: paths.data_root().join("needs-reinstall").is_file(),
                 busy: false,
                 problems,
@@ -430,6 +433,33 @@ fn handle(mut stream: UnixStream, paths: &Paths) -> Result<()> {
         }
     };
     write_response(&mut stream, &response)
+}
+
+/// Applies a single uncached store scan to the verify problems: only definite
+/// failures clear `initialized`; unverified/manifest-missing stay informational.
+fn apply_store_findings(
+    mut problems: Vec<String>,
+    initialized: bool,
+    scan: Result<(Vec<String>, crate::portalisd::integrity::IntegrityFindings)>,
+) -> (Vec<String>, bool) {
+    let mut initialized = initialized;
+    match scan {
+        Ok((messages, findings)) => {
+            problems.extend(messages);
+            if !findings.failures.is_empty() {
+                initialized = false;
+                problems.push(format!(
+                    "Portalis software integrity check failed:\n{}",
+                    findings.failures.join("\n")
+                ));
+            }
+        }
+        Err(error) => {
+            initialized = false;
+            problems.push(format!("software integrity scan failed: {error:#}"));
+        }
+    }
+    (problems, initialized)
 }
 
 fn write_response(stream: &mut UnixStream, response: &Response) -> Result<()> {

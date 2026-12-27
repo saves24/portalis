@@ -147,23 +147,7 @@ pub(crate) fn assemble_scope(
 pub(crate) fn validate_link(target_path: &str, target: &str) -> Result<()> {
     let path = Path::new(target_path);
     let top = target_path.trim_start_matches('/');
-    if !top.contains('/')
-        && matches!(
-            top,
-            "usr"
-                | "etc"
-                | "opt"
-                | "srv"
-                | "var"
-                | "home"
-                | "root"
-                | "boot"
-                | "run"
-                | "proc"
-                | "sys"
-                | "dev"
-        )
-    {
+    if !top.contains('/') && crate::policy::is_store_root_system_path(top) {
         bail!("store root would replace a system directory with a symlink: {target_path}");
     }
     if target.is_empty() || target == "/" {
@@ -419,8 +403,8 @@ pub(crate) fn lexical_store_resolve(
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                // Pop the last component after the store root prefix; error
-                // when popping would escape the root.
+                // Pop the last component after the store root prefix; bail
+                // when the pop escapes the root.
                 if resolved.len() <= root_components.len() {
                     bail!("store target escapes store root: {target}");
                 }

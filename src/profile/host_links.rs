@@ -23,13 +23,7 @@ const LINK_DIRS: &[(&str, &str)] = &[
     ("lib/dbus-1/system.d", "/usr/lib/dbus-1/system.d"),
     ("lib/polkit-1/actions", "/usr/lib/polkit-1/actions"),
     ("lib/systemd/user", "/usr/lib/systemd/user"),
-    ("share/applications", "/usr/share/applications"),
-    (
-        "share/dbus-1/system-services",
-        "/usr/share/dbus-1/system-services",
-    ),
-    ("share/polkit-1/actions", "/usr/share/polkit-1/actions"),
-    ("share/udev", "/usr/share/udev"),
+    ("share", "/usr/share"),
 ];
 
 fn link_dirs(paths: &Paths) -> &'static [(&'static str, &'static str)] {

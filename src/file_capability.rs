@@ -309,7 +309,7 @@ fn classify_openat2_error(error: &io::Error) -> FileCapabilityState {
 }
 
 /// Opens a regular file relative to the store root with `openat2` and
-/// `RESOLVE_IN_ROOT`, so absolute and relative symlinks are resolved inside the
+/// `RESOLVE_IN_ROOT`; absolute and relative symlinks resolve inside the
 /// root and paths cannot escape to the host.
 fn open_relative_in_root(
     root: &Path,

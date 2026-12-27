@@ -1,7 +1,7 @@
 //! Shared core of Linux `security.capability` xattr detection.
 //!
 //! Compiled into both the library (`file_capability.rs`) and pstratum
-//! (via `#[path]`), so everything here must be self-contained.
+//! (via `#[path]`); keep everything here self-contained.
 
 use anyhow::{bail, Result};
 use std::ffi::CString;

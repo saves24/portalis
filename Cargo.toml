@@ -1,6 +1,6 @@
 [package]
 name = "portalis"
-version = "0.1.38"
+version = "0.1.39"
 edition = "2021"
 description = "Lightweight offline package manager for embedded Linux and servers"
 license = "MIT"

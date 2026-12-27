@@ -308,26 +308,18 @@ fn check_stores(paths: &Paths, report: &mut Report) {
 
 /// Estimates inactive stores that `clean --yes` could reclaim (read-only).
 fn check_reclaimable(paths: &Paths, report: &mut Report) {
-    let candidates = match crate::store::clean::inactive_stores(paths) {
-        Ok(candidates) => candidates,
+    let plan = match crate::store::gc::plan(paths) {
+        Ok(plan) => plan,
         Err(error) => {
             report.warn(
                 "reclaimable",
-                format!("cannot compute reclaimable stores: {error:#}"),
+                format!("cannot compute reclaimable plan: {error:#}"),
             );
             return;
         }
     };
-    let caches = match crate::store::clean::inactive_build_cache(paths) {
-        Ok(caches) => caches,
-        Err(error) => {
-            report.warn(
-                "reclaimable",
-                format!("cannot compute reclaimable build caches: {error:#}"),
-            );
-            return;
-        }
-    };
+    let candidates = plan.inactive;
+    let caches = plan.build_cache;
     let mut inactive = 0usize;
     let mut bytes = 0u64;
     for entry in &candidates.reclaimable {

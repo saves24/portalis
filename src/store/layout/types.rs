@@ -28,11 +28,52 @@ fn default_payload_cas() -> bool {
     true
 }
 
+impl Manifest {
+    /// Plan entries belonging to this store's package: entries without a
+    /// package attribution, plus entries owned by the manifest's package.
+    /// Dependency-layer entries from other packages are filtered out.
+    pub(crate) fn package_entries(&self) -> impl Iterator<Item = &crate::store::plan::PlanEntry> {
+        let name = self.plan.metadata.name.as_str();
+        self.plan.entries.iter().filter(move |entry| {
+            entry
+                .package
+                .as_deref()
+                .is_none_or(|package| package == name)
+        })
+    }
+
+    /// CAS blob references of file entries, when the payload lives in CAS.
+    pub(crate) fn cas_references(&self) -> impl Iterator<Item = &str> {
+        let payload_cas = self.payload_cas;
+        self.plan.entries.iter().filter_map(move |entry| {
+            if !payload_cas {
+                return None;
+            }
+            match &entry.kind {
+                crate::store::plan::PlanEntryKind::File { sha256 } => Some(sha256.as_str()),
+                _ => None,
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StoreEntry {
     pub(crate) id: String,
     pub(crate) manifest: Manifest,
     pub(crate) path: PathBuf,
+}
+
+impl StoreEntry {
+    /// The manifest's package name.
+    pub(crate) fn name(&self) -> &str {
+        &self.manifest.plan.metadata.name
+    }
+
+    /// The manifest's package version.
+    pub(crate) fn version(&self) -> &str {
+        &self.manifest.plan.metadata.version
+    }
 }
 
 /// The user-facing selector for a store: `<name>@<short-id>`.

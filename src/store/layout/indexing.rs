@@ -15,13 +15,7 @@ use crate::paths::Paths;
 pub(crate) fn referenced_cas(paths: &Paths) -> Result<HashSet<String>> {
     let mut referenced = HashSet::new();
     for entry in list_entries_strict(paths)? {
-        for planned in &entry.manifest.plan.entries {
-            if entry.manifest.payload_cas {
-                if let crate::store::plan::PlanEntryKind::File { sha256 } = &planned.kind {
-                    referenced.insert(sha256.clone());
-                }
-            }
-        }
+        referenced.extend(entry.manifest.cas_references().map(str::to_string));
     }
     Ok(referenced)
 }
@@ -195,9 +189,7 @@ pub(crate) fn active_id(paths: &Paths, name: &str) -> Result<Option<String>> {
 /// Finds one store by its user-facing selector.
 pub(crate) fn find_selector(paths: &Paths, value: &str) -> Result<StoreEntry> {
     let (name, short) = parse_selector(value)?;
-    let matches = |entry: &&StoreEntry| {
-        entry.manifest.plan.metadata.name == name && short_id(&entry.id) == short
-    };
+    let matches = |entry: &&StoreEntry| entry.name() == name && short_id(&entry.id) == short;
     let entries = list_entries(paths)?;
     let active: Vec<_> = entries.iter().filter(matches).collect();
     match active.len() {

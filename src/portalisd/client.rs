@@ -129,6 +129,30 @@ fn connect_timeout(socket: &Path, timeout: Duration) -> Result<UnixStream> {
     Ok(unsafe { UnixStream::from_raw_fd(fd) })
 }
 
+/// Reads a response chunk, mapping socket read timeouts to an explicit error
+/// while preserving context for other failures.
+fn read_response(
+    stream: &mut UnixStream,
+    buffer: &mut [u8],
+    timeout: Duration,
+    what: &str,
+) -> Result<()> {
+    match stream.read_exact(buffer) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err(anyhow::anyhow!(
+                "timed out waiting for portalisd response after {timeout:?} (reading portalisd {what})"
+            ))
+        }
+        Err(error) => Err(error).with_context(|| format!("reading portalisd {what}")),
+    }
+}
+
 fn request(paths: &Paths, request: Request, timeout: Duration) -> Result<Response> {
     let socket = socket_path(paths);
     let mut stream = connect_timeout(&socket, timeout)?;
@@ -144,13 +168,9 @@ fn request(paths: &Paths, request: Request, timeout: Duration) -> Result<Respons
         .context("writing portalisd request")?;
 
     let mut header = [0u8; HEADER_LEN];
-    stream
-        .read_exact(&mut header)
-        .context("reading portalisd header")?;
+    read_response(&mut stream, &mut header, timeout, "header")?;
     let (_, kind, length) = decode_header(&header).map_err(anyhow::Error::msg)?;
     let mut payload = vec![0u8; length];
-    stream
-        .read_exact(&mut payload)
-        .context("reading portalisd payload")?;
+    read_response(&mut stream, &mut payload, timeout, "payload")?;
     decode_response(kind, &payload).map_err(anyhow::Error::msg)
 }

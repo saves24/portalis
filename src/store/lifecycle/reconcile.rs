@@ -2,6 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -197,6 +198,81 @@ pub(crate) fn reconcile_plan(
             kind,
             origin: crate::store::plan::PlanEntryOrigin::Package,
         })?;
+    }
+    Ok(())
+}
+
+/// Copy host uid/gid/mode onto stage var directories left at default root:root 0755.
+pub(super) fn align_stage_var_dirs(
+    paths: &crate::paths::Paths,
+    plan: &crate::store::plan::StorePlan,
+    stage_root: &Path,
+) -> Result<()> {
+    let var_root = stage_root.join("var");
+    let Ok(metadata) = fs::symlink_metadata(&var_root) else {
+        return Ok(());
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    align_var_dirs_recursive(paths, plan, &var_root, "/var")
+}
+
+fn align_var_dirs_recursive(
+    paths: &crate::paths::Paths,
+    plan: &crate::store::plan::StorePlan,
+    dir: &Path,
+    target: &str,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("scanning lifecycle var dir {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("inspecting lifecycle var dir {}", path.display()))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let child_target = format!("{}/{}", target, entry.file_name().to_string_lossy());
+        let in_plan = plan
+            .entries
+            .iter()
+            .any(|entry| entry.target == child_target);
+        if !in_plan
+            && metadata.uid() == 0
+            && metadata.gid() == 0
+            && metadata.permissions().mode() & 0o7777 == 0o755
+        {
+            let host_path = paths.under_path(Path::new(&child_target));
+            match fs::symlink_metadata(&host_path) {
+                Ok(host_metadata)
+                    if host_metadata.is_dir() && !host_metadata.file_type().is_symlink() =>
+                {
+                    if unsafe { libc::geteuid() } == 0 {
+                        let host_uid = host_metadata.uid();
+                        let host_gid = host_metadata.gid();
+                        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+                            .with_context(|| format!("non-UTF-8 path {}", path.display()))?;
+                        // Safety: c_path is a valid NUL-terminated CString holding the
+                        // filesystem path, and uid/gid are plain integers.
+                        let rc = unsafe { libc::chown(c_path.as_ptr(), host_uid, host_gid) };
+                        if rc != 0 {
+                            return Err(std::io::Error::last_os_error()).with_context(|| {
+                                format!("chowning lifecycle var dir {}", path.display())
+                            })?;
+                        }
+                    }
+                    fs::set_permissions(
+                        &path,
+                        fs::Permissions::from_mode(host_metadata.permissions().mode() & 0o7777),
+                    )
+                    .with_context(|| format!("aligning mode of {}", path.display()))?;
+                }
+                _ => {}
+            }
+        }
+        align_var_dirs_recursive(paths, plan, &path, &child_target)?;
     }
     Ok(())
 }

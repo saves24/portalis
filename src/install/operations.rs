@@ -8,7 +8,7 @@ use crate::paths::Paths;
 use super::journal::{operation_label, OPERATION_PREFIX};
 
 /// Replays operation records left by a crashed store launcher mutation.
-/// Store commands do not open the host database, so these records are
+/// Store commands do not open the host database; these records are
 /// replayed without the generation digest checks used by host recovery.
 pub(crate) fn recover_store_operations(paths: &Paths) -> Result<()> {
     let entries = match fs::read_dir(paths.journals_dir()) {

@@ -148,7 +148,7 @@ pub(crate) fn run_host_view(config: &PstratumConfig, target: &str, args: &[Strin
                 }
             }
             // Install seccomp while still privileged; after setresuid we
-            // would lack CAP_SYS_ADMIN and no_new_privs is not set.
+            // process lacks CAP_SYS_ADMIN and no_new_privs is not set.
             if privileged_target {
                 protection::install_minimal_seccomp()?;
             }

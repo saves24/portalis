@@ -104,8 +104,8 @@ fn relative_from(from_dir: &Path, target: &Path) -> String {
     }
 }
 
-/// Adds host usrmerge compatibility links so dynamic ELF interpreters and
-/// shebangs reach the canonical `/usr` paths stored in the store.
+/// Adds host usrmerge compatibility links pointing dynamic ELF interpreters
+/// and shebangs at the canonical `/usr` paths stored in the store.
 pub(crate) fn add_usrmerge_host_links(plan: &mut StorePlan) -> Result<()> {
     let needed = plan.entries.iter().any(|entry| {
         entry.target.starts_with("/usr/bin/")

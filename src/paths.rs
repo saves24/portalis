@@ -411,7 +411,7 @@ impl Paths {
     }
 
     /// Cross-process lock outside the data root. It survives deletion of
-    /// `/portalis`, so initialization and normal writers cannot both believe
+    /// `/portalis`; initialization and normal writers cannot both believe
     /// that they own the layout.
     pub fn cross_process_lock_file(&self) -> PathBuf {
         self.etc().join("write.lock")
@@ -568,7 +568,7 @@ impl Paths {
             ensure_directory(&dir)?;
         }
         // Builds stage setuid binaries inside the store; keep it owner-only
-        // so ordinary users cannot execute them.
+        // and ordinary users cannot execute them.
         close_directory(&self.store(), 0o700)?;
         self.ensure_data_layout()?;
         close_directory(&self.etc(), 0o750)?;

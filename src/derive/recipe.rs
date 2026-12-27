@@ -266,10 +266,10 @@ fn is_top_level_document(name: &str) -> bool {
     })
 }
 
-/// True when the payload is laid out like a package rooted at `/`, rather than
-/// an arbitrary source tree. One wrapper directory is allowed, as in a GitHub
-/// source archive; top-level release documents and files do not change the
-/// answer.
+/// True when the payload is laid out like a package rooted at `/`, not an
+/// arbitrary source tree. One wrapper directory is allowed, as in a GitHub
+/// source archive; top-level release documents and files leave the
+/// answer unchanged.
 fn is_top_level_installer(name: &str) -> bool {
     const INSTALLERS: [&str; 5] = [
         "install.sh",

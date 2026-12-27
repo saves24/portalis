@@ -2,6 +2,8 @@
 
 use anyhow::{bail, Context, Result};
 use std::fs;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 /// Distinguishes temporary file names inside one process.
@@ -79,13 +81,21 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     // Deepest first.
     dirs.sort_by_key(|(path, _, _, _)| std::cmp::Reverse(path.components().count()));
     for (path, mode, uid, gid) in dirs {
-        std::os::unix::fs::chown(&path, Some(uid), Some(gid))
-            .with_context(|| format!("setting the owner of {}", path.display()))?;
-        fs::set_permissions(
-            &path,
-            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode),
-        )
-        .with_context(|| format!("setting the mode of {}", path.display()))?;
+        let dir = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        // Safety: fchown/fchmod only read the descriptor and the given ids/mode.
+        if unsafe { libc::fchown(dir.as_raw_fd(), uid as libc::uid_t, gid as libc::gid_t) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("setting the owner of {}", path.display()));
+        }
+        // Safety: fchmod only reads the descriptor and the mode bits.
+        if unsafe { libc::fchmod(dir.as_raw_fd(), mode) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("setting the mode of {}", path.display()));
+        }
     }
     Ok(())
 }
@@ -113,8 +123,6 @@ fn ensure_dir_nofollow(path: &Path) -> Result<()> {
 }
 
 fn copy_file_nofollow(source: &Path, target: &Path) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
     let source_meta =
         fs::symlink_metadata(source).with_context(|| format!("reading {}", source.display()))?;
     if !source_meta.file_type().is_file() {
@@ -147,12 +155,12 @@ fn copy_file_nofollow(source: &Path, target: &Path) -> Result<()> {
         std::io::copy(&mut input, &mut output)?;
         output.sync_all()?;
         let meta = input.metadata()?;
-        let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
-        std::os::unix::fs::chown(&temporary, Some(meta.uid()), Some(meta.gid()))?;
-        fs::set_permissions(
-            &temporary,
-            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode),
-        )?;
+        let mode = PermissionsExt::mode(&meta.permissions());
+        // Safety: fchown only reads the descriptor and the given ids.
+        if unsafe { libc::fchown(output.as_raw_fd(), meta.uid(), meta.gid()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        output.set_permissions(<fs::Permissions as PermissionsExt>::from_mode(mode))?;
         fs::rename(&temporary, target)
             .with_context(|| format!("moving {}", temporary.display()))?;
         Ok(())

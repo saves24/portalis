@@ -8,7 +8,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::time::Instant;
 
-use super::reconcile::{command_compat_links, reconcile_plan};
+use super::reconcile::{align_stage_var_dirs, command_compat_links, reconcile_plan};
 use super::sandbox::Sandbox;
 use super::types::*;
 
@@ -50,9 +50,17 @@ pub(crate) fn execute_install(
     mode: &LifecycleMode,
 ) -> Result<()> {
     let Some(lifecycle) = plan.package_lifecycle.first().cloned() else {
+        let closed = crate::archive::close_absolute_links_at(stage_root, &paths.target_root())?;
+        if closed > 0 {
+            reconcile_plan(plan, stage_root)?;
+        }
         return Ok(());
     };
     if lifecycle.scripts.is_empty() && lifecycle.triggers.is_empty() {
+        let closed = crate::archive::close_absolute_links_at(stage_root, &paths.target_root())?;
+        if closed > 0 {
+            reconcile_plan(plan, stage_root)?;
+        }
         return Ok(());
     }
     if paths.is_user() {
@@ -77,6 +85,8 @@ pub(crate) fn execute_install(
     )?;
     let script_elapsed = scripts_started.elapsed().as_millis();
     sandbox.cleanup_temporary_links();
+    crate::archive::close_absolute_links_at(stage_root, &paths.target_root())?;
+    align_stage_var_dirs(paths, plan, stage_root)?;
     let files_started = Instant::now();
     reconcile_plan(plan, stage_root)?;
     let files_ms = files_started.elapsed().as_millis();
