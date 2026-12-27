@@ -70,10 +70,25 @@ pub(super) fn diagnose_file_capabilities(entries: &[StoreEntry]) {
         let name = &entry.manifest.plan.metadata.name;
         let version = &entry.manifest.plan.metadata.version;
         let label = format!("{name} {version} (store {})", entry.id);
+        let expected = match entry.manifest.plan.expected_capabilities() {
+            Ok(caps) => caps,
+            Err(error) => {
+                crate::util::warn(format_args!(
+                    "file capability metadata invalid for {label}: {error:#}; removal will continue"
+                ));
+                std::collections::BTreeMap::new()
+            }
+        };
         match crate::file_capability::scan_tree(&entry.path) {
             Ok(findings) => {
                 for (path, state) in findings {
                     let relative = path.strip_prefix(&entry.path).unwrap_or(&path);
+                    let expected_match = matches!(expected.get(relative), Some(raw)
+                        if matches!(&state, crate::file_capability::FileCapabilityState::Present { raw: actual }
+                            if actual.as_slice() == raw.as_slice()));
+                    if expected_match {
+                        continue;
+                    }
                     crate::util::warn(format_args!(
                         "file capability diagnostic for {label}: /{}: {}",
                         relative.display(),

@@ -71,7 +71,6 @@ pub(crate) fn inspect(paths: &Paths) -> Result<Vec<String>> {
     inspect_inner(paths, None)
 }
 
-/// Same as [`inspect`] but reuses a persistent hash cache across scans.
 pub(crate) fn inspect_cached(paths: &Paths) -> Result<Vec<String>> {
     let mut cache = super::hash_cache::HashCache::load(paths);
     let result = inspect_inner(paths, Some(&mut cache));
@@ -130,6 +129,7 @@ fn inspect_inner(
             .entries
             .iter()
             .any(|entry| entry.package.is_some());
+        let mut validated_parents = std::collections::BTreeMap::new();
         for entry in &store.manifest.plan.entries {
             if is_root_target(&entry.target) {
                 continue;
@@ -150,7 +150,13 @@ fn inspect_inner(
                 ));
                 continue;
             };
-            if let Some(problem) = check_entry(Some(root), &path, cache.as_deref_mut(), entry)? {
+            if let Some(problem) = check_entry(
+                Some(root),
+                &path,
+                cache.as_deref_mut(),
+                &mut validated_parents,
+                entry,
+            )? {
                 problems.push(format!(
                     "STORE {}: {}",
                     store.id,

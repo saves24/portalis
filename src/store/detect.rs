@@ -24,6 +24,8 @@ pub(crate) struct RuntimeCapability {
     #[serde(default)]
     pub(crate) kernel_modules: Vec<String>,
     #[serde(default)]
+    pub(crate) selinux_policy: Vec<String>,
+    #[serde(default)]
     pub(crate) requires_init: bool,
 }
 
@@ -59,6 +61,22 @@ fn is_kernel_module(path: &str) -> bool {
         || lower.ends_with(".ko.zst")
 }
 
+pub(crate) fn is_selinux_policy_module(path: &str) -> bool {
+    if !path.starts_with("/usr/share/selinux/") {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with("/usr/share/selinux/devel/") || lower == "/usr/share/selinux/devel" {
+        return false;
+    }
+    [
+        ".pp", ".pp.bz2", ".pp.gz", ".pp.xz", ".pp.zst", ".cil", ".cil.bz2", ".cil.gz", ".cil.xz",
+        ".cil.zst",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
+
 /// Inspects store payload files and records detected capabilities.
 pub(crate) fn inspect(plan: &StorePlan) -> RuntimeCapability {
     let mut commands = BTreeSet::new();
@@ -69,6 +87,7 @@ pub(crate) fn inspect(plan: &StorePlan) -> RuntimeCapability {
     let mut dbus = BTreeSet::new();
     let mut firmware = BTreeSet::new();
     let mut kernel_modules = BTreeSet::new();
+    let mut selinux_policy = BTreeSet::new();
     let mut requires_init = false;
 
     for entry in &plan.entries {
@@ -111,6 +130,9 @@ pub(crate) fn inspect(plan: &StorePlan) -> RuntimeCapability {
             if is_kernel_module(&target) {
                 kernel_modules.insert(target.clone());
             }
+            if is_selinux_policy_module(&target) {
+                selinux_policy.insert(target.clone());
+            }
             if matches!(
                 target.as_str(),
                 "/sbin/init"
@@ -132,6 +154,7 @@ pub(crate) fn inspect(plan: &StorePlan) -> RuntimeCapability {
         dbus: dbus.into_iter().collect(),
         firmware: firmware.into_iter().collect(),
         kernel_modules: kernel_modules.into_iter().collect(),
+        selinux_policy: selinux_policy.into_iter().collect(),
         requires_init,
     }
 }

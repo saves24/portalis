@@ -62,7 +62,6 @@ fn looks_like_package(path: &Path) -> bool {
         .unwrap_or("");
     name.ends_with(".deb")
         || name.ends_with(".rpm")
-        || name.ends_with(".apk")
         || name.ends_with(".pkg.tar")
         || name.ends_with(".pkg.tar.zst")
         || name.ends_with(".pkg.tar.xz")
@@ -80,6 +79,7 @@ fn missing_package_error(error: &anyhow::Error) -> bool {
         "target not found",
         "unable to select packages",
         "no such package",
+        "no package \"",
     ]
     .iter()
     .any(|needle| message.contains(needle))
@@ -212,7 +212,7 @@ impl<'a> StoreDebHost<'a> {
                 Some(crate::store::PackageFormat::Deb) => crate::store::deb::provides(&path)?,
                 Some(crate::store::PackageFormat::Arch) => crate::store::arch::provides(&path)?,
                 Some(crate::store::PackageFormat::Rpm) => crate::store::rpm::provides(&path)?,
-                Some(crate::store::PackageFormat::Apk) => crate::store::apk::provides(&path)?,
+
                 None => Vec::new(),
             };
             cache.closure.insert(metadata.name.clone());
@@ -276,9 +276,7 @@ impl<'a> StoreDebHost<'a> {
             Some(crate::store::PackageFormat::Rpm) => {
                 crate::store::rpm::extract_package(archive, root.path())?
             }
-            Some(crate::store::PackageFormat::Apk) => {
-                crate::store::apk::extract_payload(archive, root.path())?
-            }
+
             None => {
                 bail!(
                     "unsupported dependency archive format: {}",
@@ -340,7 +338,11 @@ impl<'a> StoreDebHost<'a> {
             return Ok(None);
         };
         if let Some(constraint) = constraint {
-            if !version_matches(&entry.manifest.plan.metadata.version, constraint)? {
+            if !version_satisfies(
+                &entry.path,
+                &entry.manifest.plan.metadata.version,
+                constraint,
+            ) {
                 return Ok(None);
             }
         }
@@ -383,9 +385,7 @@ impl HostIndex for StoreDebHost<'_> {
         // Always resolve via packages: even on hosts without native dpkg,
         // .deb dependencies are resolvable through the installed store and
         // downloads; never silently drop them here.
-        let resolved = if name.starts_with("so:") {
-            crate::distro::apk::resolve_so(name)?
-        } else if name.starts_with('/') || name.contains('(') {
+        let resolved = if name.starts_with('/') || name.contains('(') {
             let prefetched = self.providers.borrow().get(name).cloned();
             if let Some(provider) = prefetched {
                 Some(provider)

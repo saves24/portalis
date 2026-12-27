@@ -40,7 +40,7 @@ pub(super) fn activate_and_sync(
     orphan_dir: Option<&Path>,
 ) -> Result<()> {
     activate_generation(paths, name, generation)?;
-    if let Err(error) = sync_host_state(paths) {
+    if let Err(error) = sync_host_state(paths, old_current) {
         let restore = restore_symlink(&current_path(paths, name), old_current);
         if let Err(sync_error) = crate::profile::host_links::sync(paths) {
             crate::util::warn(format_args!(
@@ -69,11 +69,11 @@ pub(super) fn activate_and_sync(
     Ok(())
 }
 
-/// Syncs host links, host integration, and /var directories.
-fn sync_host_state(paths: &Paths) -> Result<()> {
-    crate::profile::host_links::sync(paths)?;
+/// Syncs host links, host integration, /var directories, and /etc defaults.
+fn sync_host_state(paths: &Paths, old_generation: Option<u64>) -> Result<()> {
+    let links = crate::profile::host_links::sync(paths)?;
     crate::profile::var_dirs::preflight(paths)?;
-    let integrated = crate::profile::host_integration::apply(paths)?;
+    let integrated = crate::profile::host_integration::apply(paths, &links)?;
     let var_dirs_result = crate::profile::var_dirs::sync(paths);
     if let Err(error) = var_dirs_result {
         if integrated {
@@ -83,13 +83,17 @@ fn sync_host_state(paths: &Paths) -> Result<()> {
         }
         return Err(error).context("var directory sync failed");
     }
+    if let Err(error) = crate::profile::host_integration::sync_etc(paths, old_generation) {
+        crate::util::warn(format_args!(
+            "/etc configuration sync failed: {error:#}; continuing"
+        ));
+    }
     Ok(())
 }
 
-/// Syncs host links and /var directories.
+/// Syncs host links, host integration, /var directories, and /etc defaults.
 pub(super) fn reconcile_host_state(paths: &Paths) -> Result<()> {
-    crate::profile::host_links::sync(paths)?;
-    crate::profile::var_dirs::sync(paths)
+    sync_host_state(paths, None)
 }
 
 fn restore_symlink(link: &Path, generation: Option<u64>) -> Result<()> {
@@ -229,6 +233,8 @@ pub(crate) fn sync_after_store_change_with(
     members.sort_by(|a, b| a.name.cmp(&b.name));
 
     if members.is_empty() {
+        crate::profile::host_integration::remove_recorded_selinux_modules(paths)?;
+        crate::profile::host_links::cleanup_for_empty_profile(paths)?;
         if let Err(error) = super::super::cleanup_empty_profile(paths, &name) {
             crate::util::warn(format_args!(
                 "profile var directory cleanup failed: {error:#}"

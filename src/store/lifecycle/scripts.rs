@@ -69,7 +69,13 @@ pub(crate) fn execute_install(
     require_lifecycle_runtime("install", &lifecycle)?;
     let env_started = Instant::now();
     let command_links = command_compat_links(plan);
-    let mut sandbox = Sandbox::new(paths, stage_root, &lifecycle.name, &command_links)?;
+    let mut sandbox = Sandbox::new(
+        paths,
+        stage_root,
+        &lifecycle.name,
+        &command_links,
+        lifecycle.format,
+    )?;
     let env_ms = env_started.elapsed().as_millis();
     let scripts_started = Instant::now();
     let (operation, old_version) = match mode {
@@ -83,6 +89,7 @@ pub(crate) fn execute_install(
         old_version,
         &mut |message| crate::say!("{message}"),
     )?;
+    sandbox.apply_recorded_accounts()?;
     let script_elapsed = scripts_started.elapsed().as_millis();
     sandbox.cleanup_temporary_links();
     crate::archive::close_absolute_links_at(stage_root, &paths.target_root())?;
@@ -123,7 +130,7 @@ pub(crate) fn run_old_upgrade_lifecycle(
         return Ok(());
     }
     require_lifecycle_runtime("upgrade old-version", lifecycle)?;
-    let mut sandbox = Sandbox::new(paths, old_root, &lifecycle.name, &[])?;
+    let mut sandbox = Sandbox::new(paths, old_root, &lifecycle.name, &[], lifecycle.format)?;
     let started = Instant::now();
     match lifecycle.format {
         PackageFormat::Debian => {
@@ -151,7 +158,7 @@ pub(crate) fn run_old_upgrade_lifecycle(
                 }
             }
         }
-        PackageFormat::Arch | PackageFormat::Alpine => {}
+        PackageFormat::Arch => {}
     }
     crate::say!(
         "lifecycle  old {} {} {} upgrade {}ms",
@@ -253,13 +260,13 @@ pub(crate) fn run_remove_lifecycle(
         return Ok(());
     }
     require_lifecycle_runtime("remove", lifecycle)?;
-    let mut sandbox = Sandbox::new(paths, stage_root, &lifecycle.name, &[])?;
+    let mut sandbox = Sandbox::new(paths, stage_root, &lifecycle.name, &[], lifecycle.format)?;
     let started = Instant::now();
     match lifecycle.format {
         PackageFormat::Debian => {
             sandbox.set_debconf(&lifecycle.name, lifecycle.templates.as_deref());
         }
-        PackageFormat::Rpm | PackageFormat::Arch | PackageFormat::Alpine => {}
+        PackageFormat::Rpm | PackageFormat::Arch => {}
     }
     run_format_lifecycle(
         &mut sandbox,
@@ -285,7 +292,6 @@ pub(super) fn format_name(format: PackageFormat) -> &'static str {
         PackageFormat::Debian => "debian",
         PackageFormat::Rpm => "rpm",
         PackageFormat::Arch => "arch",
-        PackageFormat::Alpine => "alpine",
     }
 }
 
@@ -404,40 +410,6 @@ pub(super) fn run_format_lifecycle(
             };
             sandbox.run_install_function(install, post_function, &args)?;
             run_arch_hooks(sandbox, lifecycle, operation)?;
-        }
-        PackageFormat::Alpine => {
-            let old = old_version.unwrap_or("");
-            let (pre, post, args): (&str, &str, Vec<String>) = match operation {
-                Operation::Install => (
-                    "pre-install",
-                    "post-install",
-                    vec![lifecycle.version.clone()],
-                ),
-                Operation::Upgrade => (
-                    "pre-upgrade",
-                    "post-upgrade",
-                    vec![lifecycle.version.clone(), old.to_string()],
-                ),
-                Operation::Remove => (
-                    "pre-deinstall",
-                    "post-deinstall",
-                    vec![lifecycle.version.clone()],
-                ),
-            };
-            if let Some(script) = lifecycle.script(pre) {
-                sandbox.run_script(script, &args, None)?;
-            }
-            if let Some(script) = lifecycle.script(post) {
-                sandbox.run_script(script, &args, None)?;
-            }
-            if let Some(script) = lifecycle.script("trigger") {
-                let op = match operation {
-                    Operation::Install => "install",
-                    Operation::Upgrade => "upgrade",
-                    Operation::Remove => "remove",
-                };
-                sandbox.run_trigger(script, &[op.to_string(), lifecycle.name.clone()])?;
-            }
         }
     }
     report(&format!(

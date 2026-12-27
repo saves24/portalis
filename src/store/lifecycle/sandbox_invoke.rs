@@ -144,6 +144,22 @@ impl Sandbox {
                 .to_string(),
             "/run/portalis-log/ownership.log",
         );
+        bwrap::bind(
+            &mut args_cmd,
+            self.runlog
+                .join("accounts.log")
+                .to_string_lossy()
+                .to_string(),
+            "/run/portalis-log/accounts.log",
+        );
+        bwrap::bind(
+            &mut args_cmd,
+            self.runlog
+                .join("statoverride.log")
+                .to_string_lossy()
+                .to_string(),
+            "/run/portalis-log/statoverride.log",
+        );
         bwrap::ro_bind(
             &mut args_cmd,
             self.shims.to_string_lossy().to_string(),
@@ -206,8 +222,20 @@ impl Sandbox {
                 format!("/lib/{multiarch}"),
                 format!("/lib/{multiarch}"),
             );
-            bwrap::dir(&mut args_cmd, "/host-tools/lib");
-            bwrap::ro_bind(&mut args_cmd, "/usr/lib", "/host-tools/lib");
+        }
+        let mut library_dirs = Vec::new();
+        for (host, guest) in [
+            ("/usr/lib", "/host-tools/lib"),
+            ("/usr/lib64", "/host-tools/lib64"),
+        ] {
+            if Path::new(host).is_dir() {
+                bwrap::dir(&mut args_cmd, guest);
+                bwrap::ro_bind(&mut args_cmd, host, guest);
+                library_dirs.push(guest.to_string());
+            }
+        }
+        if let Some(multiarch) = host_multiarch() {
+            library_dirs.push(format!("/lib/{multiarch}"));
         }
         if let Some(loader) = host_loader(&multiarch_dirs()) {
             if let Some(parent) = Path::new(&loader.target).parent() {
@@ -223,9 +251,11 @@ impl Sandbox {
             bwrap::ro_bind(&mut args_cmd, "/lib64", "/lib64");
         }
         let path_env = "/shims:/host-tools/bin:/host-tools/sbin:/usr/bin:/usr/sbin:/bin:/sbin";
-        let library_path = host_multiarch()
-            .map(|arch| format!("/host-tools/lib:/lib/{arch}"))
-            .unwrap_or_else(|| "/host-tools/lib".to_string());
+        let library_path = if library_dirs.is_empty() {
+            "/host-tools/lib".to_string()
+        } else {
+            library_dirs.join(":")
+        };
         let mut environment = vec![
             ("PATH", path_env.to_string()),
             ("HOME", "/root".to_string()),
@@ -475,6 +505,176 @@ impl Sandbox {
                 Ok(None)
             }
         }
+    }
+
+    pub(super) fn apply_recorded_accounts(&mut self) -> Result<()> {
+        use std::io::Write as _;
+
+        fn valid_name(value: &str) -> bool {
+            !value.is_empty()
+                && value.len() <= 32
+                && !value.starts_with('-')
+                && value != "."
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        }
+
+        fn valid_path(value: &str) -> bool {
+            value.starts_with('/')
+                && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+                && !value.contains('"')
+                && !value.contains('\\')
+                && !value.split('/').any(|part| part == "..")
+        }
+
+        fn parse_id(value: &str, label: &str) -> Result<u32> {
+            let id: u32 = value.parse().ok().ok_or_else(|| {
+                anyhow::anyhow!("invalid {label} in lifecycle account log: {value:?}")
+            })?;
+            if id == 0 || id >= 65535 {
+                bail!("invalid {label} in lifecycle account log: {id}");
+            }
+            Ok(id)
+        }
+
+        let path = self.runlog.join("accounts.log");
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+
+        let mut groups: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        let mut users: std::collections::BTreeMap<String, (u32, u32, String, String, String)> =
+            std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.as_slice() {
+                ["group", name, gid] => {
+                    if !valid_name(name) {
+                        bail!("invalid group name in lifecycle account log: {name:?}");
+                    }
+                    let gid = parse_id(gid, "gid")?;
+                    if let Some(existing) = groups.insert((*name).to_string(), gid) {
+                        if existing != gid {
+                            bail!("conflicting gid for group {name}: {existing} vs {gid}");
+                        }
+                    }
+                }
+                ["user", name, uid, gid, group, home, shell] => {
+                    if !valid_name(name) || !valid_name(group) {
+                        bail!("invalid user or group name in lifecycle account log");
+                    }
+                    let uid = parse_id(uid, "uid")?;
+                    let gid = parse_id(gid, "gid")?;
+                    if !valid_path(home) || !valid_path(shell) {
+                        bail!("invalid home or shell in lifecycle account log for {name}");
+                    }
+                    let record = (
+                        uid,
+                        gid,
+                        (*group).to_string(),
+                        (*home).to_string(),
+                        (*shell).to_string(),
+                    );
+                    if let Some(existing) = users.insert((*name).to_string(), record) {
+                        if existing
+                            != (
+                                uid,
+                                gid,
+                                (*group).to_string(),
+                                (*home).to_string(),
+                                (*shell).to_string(),
+                            )
+                        {
+                            bail!("conflicting account record for {name}");
+                        }
+                    }
+                }
+                _ => bail!("invalid lifecycle account log line: {line:?}"),
+            }
+        }
+
+        let host_passwd = fs::read_to_string("/etc/passwd").context("reading host /etc/passwd")?;
+        let host_group = fs::read_to_string("/etc/group").context("reading host /etc/group")?;
+        let lookup = |entries: &str, name: &str, index: usize| -> Option<u32> {
+            super::ownership::lookup_id(entries, name, index)
+        };
+
+        let mut rules = std::collections::BTreeSet::new();
+        for (name, gid) in &groups {
+            match lookup(&host_group, name, 2) {
+                Some(actual) if actual == *gid => {}
+                Some(actual) => {
+                    bail!("host group {name} has gid {actual}, expected {gid}");
+                }
+                None => {
+                    rules.insert(format!("g {name} {gid}"));
+                }
+            }
+        }
+        for (name, (uid, gid, group, home, shell)) in &users {
+            if !groups.contains_key(group) {
+                bail!("lifecycle account {name} references undeclared group {group}");
+            }
+            match lookup(&host_passwd, name, 2) {
+                Some(actual) if actual == *uid => {
+                    let actual_gid = super::ownership::lookup_id(&host_passwd, name, 3)
+                        .ok_or_else(|| anyhow::anyhow!("host user {name} has no gid"))?;
+                    if actual_gid != *gid {
+                        bail!("host user {name} has gid {actual_gid}, expected {gid}");
+                    }
+                }
+                Some(actual) => {
+                    bail!("host user {name} has uid {actual}, expected {uid}");
+                }
+                None => {
+                    rules.insert(format!("u {name} {uid}:{group} \"{name}\" {home} {shell}"));
+                }
+            }
+        }
+
+        if !rules.is_empty() {
+            let mut rule_file = tempfile::NamedTempFile::new_in(self._work.path())?;
+            for rule in &rules {
+                writeln!(rule_file, "{rule}")?;
+            }
+            rule_file.flush()?;
+            let Some(tool) = crate::util::trusted_program("systemd-sysusers") else {
+                bail!("systemd-sysusers is not available; cannot create lifecycle accounts");
+            };
+            let output = Command::new(tool)
+                .arg(rule_file.path())
+                .output()
+                .context("running systemd-sysusers for lifecycle accounts")?;
+            if !output.status.success() {
+                bail!(
+                    "systemd-sysusers failed for lifecycle accounts: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            drop(rule_file);
+            let host_passwd =
+                fs::read_to_string("/etc/passwd").context("reading host /etc/passwd")?;
+            let host_group = fs::read_to_string("/etc/group").context("reading host /etc/group")?;
+            for (name, gid) in &groups {
+                if lookup(&host_group, name, 2) != Some(*gid) {
+                    bail!("host group {name} was not created with gid {gid}");
+                }
+            }
+            for (name, (uid, gid, _, _, _)) in &users {
+                if lookup(&host_passwd, name, 2) != Some(*uid)
+                    || lookup(&host_passwd, name, 3) != Some(*gid)
+                {
+                    bail!("host user {name} was not created with uid {uid} and gid {gid}");
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn apply_recorded_ownership(&mut self) -> Result<()> {

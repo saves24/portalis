@@ -12,6 +12,6 @@ pub(crate) use scripts::{
     runtime_available, LifecycleMode,
 };
 pub(crate) use types::{
-    inspect_alpine, inspect_arch, inspect_debian, inspect_rpm_lifecycle, LifecycleScript,
-    PackageFormat, PackageLifecycle, TriggerDecl,
+    inspect_arch, inspect_debian, inspect_rpm_lifecycle, LifecycleScript, PackageFormat,
+    PackageLifecycle, TriggerDecl,
 };

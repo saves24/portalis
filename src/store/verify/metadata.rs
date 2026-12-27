@@ -64,6 +64,51 @@ pub(super) fn check_metadata(
             ));
         }
     }
+    let expected_caps = match plan.expected_capabilities() {
+        Ok(caps) => caps,
+        Err(error) => {
+            problems.push(format!(
+                "STORE {store_id}: invalid file capability metadata: {error:#}"
+            ));
+            BTreeMap::new()
+        }
+    };
+    for (relative, raw) in &expected_caps {
+        let state = match crate::file_capability::open_regular_in_root(root, relative) {
+            Ok(file) => crate::file_capability::inspect_open_file(&file),
+            Err(state) => state,
+        };
+        match state {
+            crate::file_capability::FileCapabilityState::Present { raw: actual }
+                if actual.as_slice() == raw.as_slice() => {}
+            state => problems.push(format!(
+                "STORE {store_id}: /{} has an unexpected file capability: {}",
+                relative.display(),
+                state.description()
+            )),
+        }
+    }
+    match crate::file_capability::scan_tree(root) {
+        Ok(findings) => {
+            for (path, state) in findings {
+                let relative = path.strip_prefix(root).unwrap_or(&path);
+                let expected_match = matches!(expected_caps.get(relative), Some(raw)
+                    if matches!(&state, crate::file_capability::FileCapabilityState::Present { raw: actual }
+                        if actual.as_slice() == raw.as_slice()));
+                if expected_match {
+                    continue;
+                }
+                problems.push(format!(
+                    "STORE {store_id}: /{} has an undeclared or mismatched file capability: {}",
+                    relative.display(),
+                    state.description()
+                ));
+            }
+        }
+        Err(error) => problems.push(format!(
+            "STORE {store_id}: file capability scan failed: {error:#}"
+        )),
+    }
     let mut groups: BTreeMap<(u64, u64), BTreeMap<String, Vec<String>>> = BTreeMap::new();
     for entry in &plan.entries {
         let Some(entry_target) = normalized_target(&entry.target) else {

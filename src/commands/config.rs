@@ -450,7 +450,6 @@ fn format_name(format: PackageFormat) -> &'static str {
         PackageFormat::Debian => "Debian",
         PackageFormat::Rpm => "RPM",
         PackageFormat::Arch => "Arch",
-        PackageFormat::Alpine => "Alpine",
     }
 }
 

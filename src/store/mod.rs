@@ -5,7 +5,6 @@
 pub(crate) enum PackageFormat {
     Deb,
     Arch,
-    Apk,
     Rpm,
 }
 
@@ -16,8 +15,6 @@ impl PackageFormat {
             Some(Self::Deb)
         } else if crate::store::arch::is_arch(archive) {
             Some(Self::Arch)
-        } else if crate::store::apk::is_apk(archive) {
-            Some(Self::Apk)
         } else if crate::store::rpm::is_rpm(archive) {
             Some(Self::Rpm)
         } else {
@@ -30,13 +27,11 @@ impl PackageFormat {
         match self {
             Self::Deb => "package.deb",
             Self::Arch => "package.pkg.tar",
-            Self::Apk => "package.apk",
             Self::Rpm => "package.rpm",
         }
     }
 }
 
-pub(crate) mod apk;
 pub(crate) mod arch;
 pub(crate) mod build;
 pub(crate) mod cas;

@@ -18,7 +18,6 @@ pub(crate) fn reconcile_plan(
     plan: &mut crate::store::plan::StorePlan,
     stage_root: &Path,
 ) -> Result<()> {
-    crate::file_capability::ensure_tree_absent(stage_root, "lifecycle staging")?;
     let mut paths = Vec::new();
     collect_paths(stage_root, stage_root, &mut paths)?;
     paths.sort();
@@ -74,6 +73,20 @@ pub(crate) fn reconcile_plan(
             raw_mode & 0o6000
         };
         let mode = raw_mode & !0o6000;
+        let actual_capability = if metadata.file_type().is_file() {
+            match crate::file_capability::inspect_regular_path(&path) {
+                crate::file_capability::FileCapabilityState::Absent => None,
+                crate::file_capability::FileCapabilityState::Present { raw } => {
+                    Some(crate::file_capability::encode_capability_hex(&raw))
+                }
+                state => bail!(
+                    "lifecycle output {target}: security.capability cannot be inspected safely: {}",
+                    state.description()
+                ),
+            }
+        } else {
+            None
+        };
         if special_mode != 0 {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).with_context(|| {
                 format!("removing privilege bits from lifecycle output {target}")
@@ -82,6 +95,9 @@ pub(crate) fn reconcile_plan(
         if let Some(existing) = plan.entries.iter_mut().find(|entry| entry.target == target) {
             if special_mode != 0 {
                 existing.original_mode = Some(raw_mode);
+            }
+            if let Some(actual_capability) = actual_capability.as_ref() {
+                existing.original_capability = Some(actual_capability.clone());
             }
         }
         if metadata.file_type().is_symlink() {
@@ -161,9 +177,12 @@ pub(crate) fn reconcile_plan(
                         .original_mode
                         .or((special_mode != 0).then_some(raw_mode)),
                     original_capability: if same_kind {
-                        existing.original_capability.clone()
+                        existing
+                            .original_capability
+                            .clone()
+                            .or_else(|| actual_capability.clone())
                     } else {
-                        None
+                        actual_capability.clone()
                     },
                     identity: None,
                     mode,
@@ -192,7 +211,7 @@ pub(crate) fn reconcile_plan(
             host_path: None,
             package: Some(plan.metadata.name.clone()),
             original_mode: (special_mode != 0).then_some(raw_mode),
-            original_capability: None,
+            original_capability: actual_capability.clone(),
             identity: None,
             mode,
             kind,

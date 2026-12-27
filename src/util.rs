@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 
 pub(crate) mod bwrap;
 mod config;
+pub(crate) mod host_fs;
 mod limits;
 pub(crate) mod process;
 pub(crate) mod sandbox;

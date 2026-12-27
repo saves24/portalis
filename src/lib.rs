@@ -22,6 +22,7 @@ pub(crate) mod install;
 pub(crate) mod integrity;
 pub(crate) mod landlock;
 pub(crate) mod links;
+pub(crate) mod lsm;
 pub mod paths;
 pub mod pax;
 pub(crate) mod policy;

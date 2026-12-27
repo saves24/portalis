@@ -1,7 +1,6 @@
 //! Distribution-specific archive and host integration.
 
 pub(crate) mod acquire;
-pub(crate) mod apk;
 pub(crate) mod arch;
 pub(crate) mod deb;
 pub(crate) mod dependency;
@@ -94,11 +93,6 @@ pub(crate) fn native_host() -> Option<Box<dyn HostIndex>> {
     {
         return Some(Box::new(rpm::RpmHost::new()));
     }
-    if std::path::Path::new("/lib/apk/db/installed").is_file()
-        && crate::util::trusted_program("apk").is_some()
-    {
-        return Some(Box::new(apk::ApkHost::new()));
-    }
     if crate::util::trusted_program("dpkg-query").is_some()
         && std::path::Path::new("/var/lib/dpkg/status").is_file()
     {
@@ -111,7 +105,6 @@ pub(crate) fn native_host() -> Option<Box<dyn HostIndex>> {
 enum NativeKind {
     Pacman,
     Rpm,
-    Apk,
     Dpkg,
 }
 
@@ -120,7 +113,6 @@ impl NativeKind {
         match self {
             Self::Pacman => Box::new(pacman::PacmanHost::new()),
             Self::Rpm => Box::new(rpm::RpmHost::new()),
-            Self::Apk => Box::new(apk::ApkHost::new()),
             Self::Dpkg => Box::new(crate::store::host::DpkgHost::new()),
         }
     }
@@ -132,7 +124,6 @@ fn native_kind(ids: &[String]) -> Option<NativeKind> {
             "arch" | "manjaro" | "endeavouros" | "artix" => return Some(NativeKind::Pacman),
             "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "ol" | "opensuse" | "suse"
             | "sles" => return Some(NativeKind::Rpm),
-            "alpine" => return Some(NativeKind::Apk),
             "debian" | "ubuntu" | "linuxmint" | "pop" | "raspbian" => {
                 return Some(NativeKind::Dpkg)
             }

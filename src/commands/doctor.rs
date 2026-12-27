@@ -160,7 +160,7 @@ fn check_portalisd(paths: &Paths, report: &mut Report) {
     let mut portalisd_verified = false;
     // Version mismatch: skip daemon verify, fall through to local inspection.
     if portalisd_version_matches {
-        match crate::portalisd::client::verify(paths, std::time::Duration::from_secs(10)) {
+        match crate::portalisd::client::verify(paths, std::time::Duration::from_secs(30)) {
             Ok(verify_report) => {
                 portalisd_verified = true;
                 if verify_report.busy {
@@ -457,16 +457,19 @@ fn check_disk(paths: &Paths, report: &mut Report) {
 }
 
 fn check_profiles(paths: &Paths, report: &mut Report) {
-    for problem in crate::profile::integrity_problems(paths) {
-        report.fail("profile", problem);
-    }
     let profiles = match crate::profile::inspect(paths) {
         Ok(profiles) => profiles,
         Err(error) => {
+            report.fail("profile", format!("profile inspection failed: {error:#}"));
             report.fail("profiles", format!("{error:#}"));
             return;
         }
     };
+    for profile in &profiles {
+        for problem in &profile.problems {
+            report.fail("profile", format!("profile {}: {problem}", profile.profile));
+        }
+    }
     if profiles.is_empty() {
         report.ok("profiles", "none");
         return;

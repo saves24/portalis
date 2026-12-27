@@ -88,20 +88,35 @@ fn sysusers_name_ok(name: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    if !(first.is_ascii_lowercase() || first == '_') {
+    if !(first.is_ascii_lowercase() || first.is_ascii_uppercase() || first == '_') {
         return false;
     }
-    name.len() <= 32
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    name.len() <= 31
+        && chars.all(|c| {
+            c.is_ascii_lowercase()
+                || c.is_ascii_uppercase()
+                || c.is_ascii_digit()
+                || c == '_'
+                || c == '-'
+        })
+}
+
+fn sysusers_abs_path_ok(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    let mut components = Path::new(path).components();
+    matches!(components.next(), Some(Component::RootDir))
+        && components.all(|component| matches!(component, Component::Normal(_)))
 }
 
 fn sysusers_id_ok(id: &str) -> bool {
     let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    if id == "-" || numeric(id) {
+    if id == "-" || numeric(id) || sysusers_abs_path_ok(id) {
         return true;
     }
     if let Some((head, tail)) = id.split_once(':') {
-        let head_ok = head == "-" || numeric(head);
+        let head_ok = head == "-" || numeric(head) || sysusers_abs_path_ok(head);
         let tail_ok = tail == "-" || numeric(tail) || sysusers_name_ok(tail);
         return head_ok && tail_ok;
     }
@@ -183,16 +198,6 @@ pub(crate) fn sysusers_config_rules(text: &str) -> Result<()> {
         lines.push(SysusersLine { number, tokens });
     }
 
-    let mut declared_groups: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for line in &lines {
-        if line.tokens[0].value == "g" && line.tokens.len() >= 2 {
-            let name = line.tokens[1].value;
-            if sysusers_name_ok(name) {
-                declared_groups.insert(name);
-            }
-        }
-    }
-
     for line in &lines {
         let number = line.number;
         let fields: Vec<&str> = line.tokens.iter().map(|token| token.value).collect();
@@ -219,13 +224,13 @@ pub(crate) fn sysusers_config_rules(text: &str) -> Result<()> {
                     Some((name, group)) => {
                         if !sysusers_name_ok(name) {
                             bail!(
-                                "line {} has user name {name}; expected [a-z_][a-z0-9_-]{{0,31}}",
+                                "line {} has user name {name}; expected [a-zA-Z_][a-zA-Z0-9_-]{{0,30}}",
                                 number
                             );
                         }
                         if !sysusers_name_ok(group) {
                             bail!(
-                                "line {} has group name {group}; expected [a-z_][a-z0-9_-]{{0,31}}",
+                                "line {} has group name {group}; expected [a-zA-Z_][a-zA-Z0-9_-]{{0,30}}",
                                 number
                             );
                         }
@@ -233,7 +238,7 @@ pub(crate) fn sysusers_config_rules(text: &str) -> Result<()> {
                     None => {
                         if !sysusers_name_ok(fields[1]) {
                             bail!(
-                                "line {} has user name {}; expected [a-z_][a-z0-9_-]{{0,31}}",
+                                "line {} has user name {}; expected [a-zA-Z_][a-zA-Z0-9_-]{{0,30}}",
                                 number,
                                 fields[1]
                             );
@@ -242,45 +247,23 @@ pub(crate) fn sysusers_config_rules(text: &str) -> Result<()> {
                 }
                 if !sysusers_id_ok(fields[2]) {
                     bail!(
-                        "line {} has ID field {}; expected -, a numeric ID, or uid:gid/uid:group",
+                        "line {} has ID field {}; expected -, a numeric ID, an absolute path, or uid:gid/uid:group",
                         number,
                         fields[2]
                     );
                 }
-                if let Some((_, tail)) = fields[2].split_once(':') {
-                    let numeric = !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit());
-                    if tail != "-" && !numeric && !declared_groups.contains(tail) {
+                if let Some(home) = fields.get(4) {
+                    if *home != "-" && !sysusers_abs_path_ok(home) {
                         bail!(
-                            "line {} references group {tail} in its ID field, but group {tail} is not declared in this file",
+                            "line {} has home {home}; it must be - or an absolute path",
                             number
                         );
                     }
                 }
-                if let Some(home) = fields.get(4) {
-                    if *home != "-" {
-                        if !home.starts_with("/var/") {
-                            bail!(
-                                "line {} has home {home}; it must be - or under /var/",
-                                number
-                            );
-                        }
-                        let components: Vec<Component<'_>> = Path::new(home).components().collect();
-                        if !matches!(components.first(), Some(Component::RootDir))
-                            || components
-                                .iter()
-                                .any(|component| matches!(component, Component::ParentDir))
-                        {
-                            bail!(
-                                "line {} has home {home} with relative or empty components",
-                                number
-                            );
-                        }
-                    }
-                }
                 if let Some(shell) = fields.get(5) {
-                    if !matches!(*shell, "-" | "/usr/sbin/nologin" | "/sbin/nologin") {
+                    if *shell != "-" && !sysusers_abs_path_ok(shell) {
                         bail!(
-                            "line {} has shell {shell}; only -, /usr/sbin/nologin, or /sbin/nologin are allowed",
+                            "line {} has shell {shell}; it must be - or an absolute path",
                             number
                         );
                     }
@@ -306,7 +289,7 @@ pub(crate) fn sysusers_config_rules(text: &str) -> Result<()> {
                 }
                 if !sysusers_name_ok(fields[1]) {
                     bail!(
-                        "line {} has group name {}; expected [a-z_][a-z0-9_-]{{0,31}}",
+                        "line {} has group name {}; expected [a-zA-Z_][a-zA-Z0-9_-]{{0,30}}",
                         number,
                         fields[1]
                     );
@@ -319,6 +302,38 @@ pub(crate) fn sysusers_config_rules(text: &str) -> Result<()> {
                             id
                         );
                     }
+                }
+            }
+            "m" => {
+                if fields.len() != 3 {
+                    bail!(
+                        "line {} is an m rule with {} fields; expected 3",
+                        number,
+                        fields.len()
+                    );
+                }
+                for (position, token) in line.tokens.iter().enumerate() {
+                    if token.quoted {
+                        bail!(
+                            "line {} has a quoted field at position {}; m fields may not be quoted",
+                            number,
+                            position
+                        );
+                    }
+                }
+                if !sysusers_name_ok(fields[1]) {
+                    bail!(
+                        "line {} has user name {}; expected [a-zA-Z_][a-zA-Z0-9_-]{{0,30}}",
+                        number,
+                        fields[1]
+                    );
+                }
+                if !sysusers_name_ok(fields[2]) {
+                    bail!(
+                        "line {} has group name {}; expected [a-zA-Z_][a-zA-Z0-9_-]{{0,30}}",
+                        number,
+                        fields[2]
+                    );
                 }
             }
             "r" => {
@@ -370,7 +385,7 @@ pub(crate) fn sysusers_config_rules(text: &str) -> Result<()> {
             }
             other => {
                 bail!(
-                    "line {} uses rule type {other}; only u, g, r, u!, and g! are allowed",
+                    "line {} uses rule type {other}; only u, g, m, r, u!, and g! are allowed",
                     number
                 );
             }

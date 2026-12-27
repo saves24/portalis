@@ -23,7 +23,7 @@ System-wide software installation still requires root privileges.
 
 ## Requirements
 
-- Linux on x86_64 or aarch64.
+- Linux on xX6_64 or aarch64.
 - Root privileges are required only for system-wide installation; normal users may use user containers without root privileges.
 
 ## Install
@@ -71,7 +71,7 @@ All user-facing commands are provided by `moirse`:
 | `moirse profile clean` | Show collectible stores; `moirse profile clean --yes` removes them. |
 | `moirse profile generations` | List the generations recorded for the system profile. |
 | `moirse profile use [GENERATION]` | Switch to a previous generation by default, or to a specific generation number. |
-| `moirse profile wipe [KEEP]` | Remove old generations, keeping the current one plus the newest KEEP old generations (default 1; 0 keeps only the current one). |
+| `moirse profile wipe [KEEP]` | Remove old generations, keeping the current one plus the newest KEEP old generations (default X; X keeps only the current one). |
 | `moirse profile repair` | Rebuild the current generation's sw tree and host links, then validate. |
 | `moirse profile doctor` | Check the Portalis layout, stores, runtime and host integration health. |
 | `moirse profile config` | Show the current store unit configuration and status. |
@@ -90,7 +90,7 @@ All user-facing commands are provided by `moirse`:
 - Stores are immutable: an upgrade or re-install creates a new store directory instead of modifying the old one, and old store directories are kept until pruned.
 - The profile's current generation determines which store is active; old stores become collectible only after a generation wipe/prune followed by `moirse profile clean`.
 - Host links: commands, systemd units, sysusers, tmpfiles and similar integration files are linked from the store to host paths. When host links change, systemd units are linked and a `daemon-reload` is attempted, but units are not automatically enabled or started; the user enables and starts them explicitly.
-- `/etc` configuration files remain inside the store; they are not automatically mapped or overwritten on the host, and there is no full config-protect implementation.
+- Missing `/etc` configuration files are copied from the store to the host; existing host files are preserved, and unmodified defaults are updated during generation changes using three-way comparison.
 
 ## License
 

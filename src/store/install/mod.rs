@@ -4,7 +4,6 @@ use anyhow::{bail, Context, Result};
 use std::path::Path;
 
 use super::cas::CasStore;
-
 use super::host::HostIndex;
 use super::layout;
 use super::payload;
@@ -19,7 +18,6 @@ mod publish;
 mod state;
 
 pub(crate) use entries::{find_entry, is_portalis_launcher, logical_path};
-
 pub(crate) use publish::{publish_store, reconcile_pending_profile, recover_publish};
 
 pub(crate) struct Installed {
@@ -33,10 +31,55 @@ pub(crate) fn archive_metadata(archive: &Path) -> Result<PackageMetadata> {
     match super::PackageFormat::detect(archive) {
         Some(super::PackageFormat::Deb) => crate::store::deb::read_metadata(archive),
         Some(super::PackageFormat::Arch) => crate::store::arch::read_metadata(archive),
-        Some(super::PackageFormat::Apk) => crate::store::apk::read_metadata(archive),
         Some(super::PackageFormat::Rpm) => crate::store::rpm::read_metadata(archive),
         None => bail!("not a recognized store archive: {}", archive.display()),
     }
+}
+
+pub(super) fn build_plan_base(
+    metadata: &PackageMetadata,
+    host: &dyn HostIndex,
+) -> Result<StorePlan> {
+    let plan = plan::build_plan(metadata, host)?;
+    if !plan.missing.is_empty() {
+        let missing = plan
+            .missing
+            .iter()
+            .map(|item| format!("{} (required by {})", item.package, item.required_by))
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::util::warn(format_args!(
+            "missing host dependencies: {missing}; the package may fail to start"
+        ));
+    }
+    Ok(plan)
+}
+
+pub(super) fn finalize_plan(
+    mut plan: StorePlan,
+    roots: &[std::path::PathBuf],
+    add_links: impl FnOnce(&mut StorePlan) -> Result<()>,
+    cas: &CasStore,
+    root_path: &Path,
+    user_scope: bool,
+    missing_libraries_fatal: bool,
+) -> Result<StorePlan> {
+    let missing = plan.retain_elf_closure(roots)?;
+    if !missing.is_empty() {
+        if missing_libraries_fatal {
+            bail!("missing shared libraries: {}", missing.join(", "));
+        }
+        crate::util::warn(format_args!(
+            "missing shared libraries: {}",
+            missing.join(", ")
+        ));
+    }
+    plan.unify_commands()?;
+    plan.normalize_privileges()?;
+    add_links(&mut plan)?;
+    plan::add_usrmerge_host_links(&mut plan)?;
+    root::assemble_scope(&plan, cas, root_path, user_scope, false)?;
+    Ok(plan)
 }
 
 fn gc_cas(paths: &Paths) {
@@ -105,33 +148,13 @@ pub(crate) fn finish_plan(
 ) -> Result<Installed> {
     crate::elf::ensure_compatible_tree(payload_root)?;
     let (staging, cas) = staging_setup(paths)?;
-    let mut plan = plan::build_plan(metadata, host)?;
-    if !plan.missing.is_empty() {
-        let missing = plan
-            .missing
-            .iter()
-            .map(|item| format!("{} (required by {})", item.package, item.required_by))
-            .collect::<Vec<_>>()
-            .join(", ");
-        crate::util::warn(format_args!(
-            "missing host dependencies: {missing}; the package may fail to start"
-        ));
-    }
+    let mut plan = build_plan_base(metadata, host)?;
     let roots = payload::add_payload_root(&mut plan, payload_root)?;
     payload::apply_declared_metadata(&mut plan, declared_metadata);
-    let missing = plan.retain_elf_closure(&roots)?;
-    if !missing.is_empty() {
-        crate::util::warn(format_args!(
-            "missing shared libraries: {}",
-            missing.join(", ")
-        ));
-    }
-    plan.unify_commands()?;
-    plan.normalize_privileges()?;
-    add_links(&mut plan)?;
-    plan::add_usrmerge_host_links(&mut plan)?;
-    root::assemble_scope(
-        &plan,
+    let plan = finalize_plan(
+        plan,
+        &roots,
+        add_links,
         &cas,
         &staging.path().join("root"),
         paths.is_user(),

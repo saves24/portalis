@@ -67,7 +67,13 @@ pub(crate) fn assemble_scope(
                     crate::file_capability::ensure_absent(&source, "CAS entry before store copy")?;
                     cas.copy_verified_to(sha256, &destination, entry.mode)?;
                 } else {
-                    copy_verified_source_to(&entry.source, sha256, &destination, entry.mode)?;
+                    copy_verified_source_to(
+                        &entry.source,
+                        sha256,
+                        &destination,
+                        entry.mode,
+                        entry.original_capability.as_deref(),
+                    )?;
                 }
             }
             PlanEntryKind::Symlink { target } => {
@@ -139,8 +145,20 @@ pub(crate) fn assemble_scope(
             metadata.file_type().is_symlink(),
         )?;
     }
+    let mut capability_dirs = std::collections::HashSet::new();
+    for entry in &plan.entries {
+        let Some(hex) = entry.original_capability.as_deref() else {
+            continue;
+        };
+        let raw = crate::file_capability::decode_capability_hex(hex)
+            .with_context(|| format!("decoding the capability for store entry {}", entry.target))?;
+        let destination = destination(root, &entry.target, &mut capability_dirs)?;
+        crate::file_capability::set_file_capability(&destination, &raw)
+            .with_context(|| format!("applying the capability to {}", destination.display()))?;
+    }
+    let expected = plan.expected_capabilities()?;
+    crate::file_capability::ensure_tree_capabilities(root, &expected, "assembled store")?;
     super::permissions::validate_assembled_permissions_scope(plan, root, user_scope)?;
-    crate::file_capability::ensure_tree_absent(root, "assembled store")?;
     Ok(())
 }
 
@@ -428,6 +446,7 @@ fn copy_verified_source_to(
     expected_hash: &str,
     destination: &Path,
     mode: u32,
+    expected_capability: Option<&str>,
 ) -> Result<()> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
@@ -453,7 +472,25 @@ fn copy_verified_source_to(
             source.display()
         );
     }
-    crate::file_capability::ensure_open_file_absent(&input, source, "package payload source")?;
+    match crate::file_capability::inspect_open_file(&input) {
+        crate::file_capability::FileCapabilityState::Absent => {}
+        crate::file_capability::FileCapabilityState::Present { raw } => {
+            let allowed = expected_capability
+                .and_then(|encoded| crate::file_capability::decode_capability_hex(encoded).ok())
+                .is_some_and(|expected| expected == raw);
+            if !allowed {
+                bail!(
+                    "package payload source {} carries undeclared security.capability",
+                    source.display()
+                );
+            }
+        }
+        other => bail!(
+            "package payload source {} could not be inspected safely: {}",
+            source.display(),
+            other.description()
+        ),
+    }
     let mut output = fs::OpenOptions::new()
         .write(true)
         .create_new(true)

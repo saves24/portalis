@@ -104,6 +104,7 @@ pub(super) fn check_entry(
     root: Option<&Path>,
     path: &Path,
     mut cache: Option<&mut super::hash_cache::HashCache>,
+    validated_parents: &mut std::collections::BTreeMap<PathBuf, Option<String>>,
     entry: &PlanEntry,
 ) -> Result<Option<String>> {
     use crate::file_capability::open_any_in_root;
@@ -113,9 +114,19 @@ pub(super) fn check_entry(
     let mut confined_file = None;
     let mut confined_any = None;
     let metadata = if let Some(root) = root {
-        if let Err(error) = crate::store::root::validate_store_path_parents(root, path) {
+        let parent = path.parent().unwrap_or(path);
+        let parent_problem = if let Some(problem) = validated_parents.get(parent) {
+            problem.clone()
+        } else {
+            let problem = crate::store::root::validate_store_path_parents(root, path)
+                .err()
+                .map(|error| format!("{error:#}"));
+            validated_parents.insert(parent.to_path_buf(), problem.clone());
+            problem
+        };
+        if let Some(error) = parent_problem {
             return Ok(Some(format!(
-                "{} traverses an unsafe store path: {error:#}",
+                "{} traverses an unsafe store path: {error}",
                 path.display()
             )));
         }

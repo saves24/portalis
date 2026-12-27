@@ -4,13 +4,10 @@ use anyhow::{bail, Context, Result};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use super::cas::CasStore;
 use super::depends::{Alternative, Dependency};
 use super::host::HostIndex;
-use super::install::{find_entry, publish_store, Installed};
-use super::layout;
+use super::install::Installed;
 use super::plan::{PackageMetadata, PlanEntry, PlanEntryKind, PlanEntryOrigin, StorePlan};
-use super::root;
 use crate::build::BuildOutcome;
 use crate::recipe::Recipe;
 
@@ -62,53 +59,26 @@ pub(crate) fn install(
     } else {
         outcome.manifest.archive_sha256.clone()
     };
-    let cas = CasStore::new(layout::cas(paths));
-    let mut plan = super::plan::build_plan(&metadata, host)?;
-    if !plan.missing.is_empty() {
-        let missing = plan
-            .missing
-            .iter()
-            .map(|item| format!("{} (required by {})", item.package, item.required_by))
-            .collect::<Vec<_>>()
-            .join(", ");
-        crate::util::warn(format_args!(
-            "missing host dependencies: {missing}; the package may fail to start"
-        ));
-    }
+    let (staging, cas) = super::install::staging_setup(paths)?;
+    let mut plan = super::install::build_plan_base(&metadata, host)?;
     let roots = add_store_entries(&mut plan, &outcome.store_path, &outcome.manifest)?;
-    let missing = plan.retain_elf_closure(&roots)?;
-    if !missing.is_empty() {
-        bail!("missing shared libraries: {}", missing.join(", "));
-    }
-    plan.unify_commands()?;
-    plan.normalize_privileges()?;
-    super::plan::add_usrmerge_host_links(&mut plan)?;
-    let fingerprint = crate::store::plan::plan_fingerprint(&plan);
-    let id = layout::fingerprinted_store_id(
-        &metadata.name,
-        &metadata.version,
-        &archive_sha256,
-        &fingerprint,
-    );
-
-    std::fs::create_dir_all(layout::stores(paths))?;
-    let staging = tempfile::Builder::new()
-        .prefix(".portalis-staging-")
-        .tempdir_in(layout::stores(paths))?;
-    root::assemble_scope(
-        &plan,
+    let plan = super::install::finalize_plan(
+        plan,
+        &roots,
+        |_| Ok(()),
         &cas,
         &staging.path().join("root"),
         paths.is_user(),
-        false,
+        true,
     )?;
-
-    let entry = find_entry(&plan);
-    let installed = publish_store(paths, &staging, id, archive_sha256, plan, entry, _lock)?;
-    if let Err(error) = super::cas::gc(paths) {
-        crate::util::warn(format_args!("CAS entries were not reclaimed: {error:#}"));
-    }
-    Ok(installed)
+    super::install::finalize(
+        paths,
+        &staging,
+        archive_sha256,
+        plan,
+        &crate::store::lifecycle::LifecycleMode::Install,
+        _lock,
+    )
 }
 
 fn automatic_host_dependencies(

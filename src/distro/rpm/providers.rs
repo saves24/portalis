@@ -3,6 +3,33 @@
 use anyhow::{Context, Result};
 use std::process::Command;
 
+pub(crate) fn installed_provider(requirement: &str) -> Option<String> {
+    let path = crate::util::trusted_program("rpm")?;
+    let output = Command::new(path)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .args([
+            "-q",
+            "--qf",
+            "%{NAME}\n",
+            "--whatprovides",
+            "--",
+            requirement,
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let name = line.trim();
+        if crate::recipe::valid_package_name(name) {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
 pub(crate) fn dnf_program() -> Option<&'static str> {
     ["dnf", "dnf5", "dnf-3"]
         .into_iter()
@@ -16,6 +43,17 @@ pub(crate) fn resolve_providers(
     if requirements.is_empty() {
         return Ok(providers);
     }
+    let mut missing = Vec::new();
+    for requirement in requirements {
+        if let Some(provider) = installed_provider(requirement) {
+            providers.insert(requirement.clone(), provider);
+        } else {
+            missing.push(requirement.clone());
+        }
+    }
+    if missing.is_empty() {
+        return Ok(providers);
+    }
     let Some(program) = dnf_program() else {
         return Ok(providers);
     };
@@ -23,7 +61,7 @@ pub(crate) fn resolve_providers(
         return Ok(providers);
     };
     let mut arguments = vec!["-q".to_string(), "repoquery".to_string()];
-    for requirement in requirements {
+    for requirement in &missing {
         arguments.push("--whatprovides".to_string());
         arguments.push(requirement.clone());
     }
@@ -72,6 +110,9 @@ pub(crate) fn resolve_providers(
 }
 
 pub(crate) fn resolve_provider(requirement: &str) -> Result<Option<String>> {
+    if let Some(provider) = installed_provider(requirement) {
+        return Ok(Some(provider));
+    }
     let Some(program) = dnf_program() else {
         return Ok(None);
     };

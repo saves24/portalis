@@ -22,6 +22,23 @@ struct DirSpec {
 
 const VAR_DIR_STATE_VERSION: u32 = 1;
 
+// Standard shared /var directories; host metadata wins over package defaults.
+const SHARED_VAR_DIRS: &[&str] = &[
+    "/var",
+    "/var/backups",
+    "/var/cache",
+    "/var/crash",
+    "/var/lib",
+    "/var/local",
+    "/var/lock",
+    "/var/log",
+    "/var/mail",
+    "/var/opt",
+    "/var/run",
+    "/var/spool",
+    "/var/tmp",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct VarDirRecord {
     uid: u32,
@@ -113,7 +130,20 @@ fn collect_specs(paths: &Paths) -> Result<BTreeMap<String, DirSpec>> {
                     mode
                 );
             }
-            let spec = DirSpec { uid, gid, mode };
+            // Shared dirs use host metadata when the host path is a real dir.
+            let mut spec = DirSpec { uid, gid, mode };
+            if SHARED_VAR_DIRS.contains(&entry.target.as_str()) {
+                let host = paths.under_path(Path::new(&entry.target));
+                if let Ok(meta) = fs::symlink_metadata(&host) {
+                    if meta.is_dir() {
+                        spec = DirSpec {
+                            uid: meta.uid(),
+                            gid: meta.gid(),
+                            mode: meta.mode() & 0o7777,
+                        };
+                    }
+                }
+            }
             match specs.get(&entry.target) {
                 Some(existing) if *existing != spec => bail!(
                     "conflicting /var directory metadata for {}: {:?} vs {:?}",

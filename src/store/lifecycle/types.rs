@@ -11,7 +11,6 @@ pub(crate) enum PackageFormat {
     Debian,
     Rpm,
     Arch,
-    Alpine,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,60 +212,6 @@ pub(crate) fn inspect_arch(root: &Path, name: &str, version: &str) -> Result<Pac
     }
     Ok(PackageLifecycle {
         format: PackageFormat::Arch,
-        name: name.to_string(),
-        version: version.to_string(),
-        scripts,
-        triggers,
-        config_files: Vec::new(),
-        intercepted_services: Vec::new(),
-        templates: None,
-    })
-}
-
-pub(crate) fn inspect_alpine(
-    root: &Path,
-    name: &str,
-    version: &str,
-    pkginfo: &str,
-) -> Result<PackageLifecycle> {
-    let mut scripts = Vec::new();
-    for kind in [
-        ".pre-install",
-        ".post-install",
-        ".pre-upgrade",
-        ".post-upgrade",
-        ".pre-deinstall",
-        ".post-deinstall",
-        ".trigger",
-    ] {
-        let path = root.join(kind);
-        if path.is_file() {
-            let body = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            scripts.push(script(kind.trim_start_matches('.'), text(&body)));
-        }
-    }
-    let mut triggers = Vec::new();
-    for line in pkginfo.lines() {
-        let Some((field, value)) = line.split_once('=') else {
-            continue;
-        };
-        if field.trim() != "triggers" {
-            continue;
-        }
-        for entry in value.split_whitespace() {
-            let (kind, target) = entry.split_once('=').unwrap_or(("interest", entry));
-            triggers.push(TriggerDecl {
-                kind: "alpine-trigger".to_string(),
-                name: target.to_string(),
-                body: None,
-                operation: Some(kind.to_string()),
-                when: None,
-                target: Some(target.to_string()),
-            });
-        }
-    }
-    Ok(PackageLifecycle {
-        format: PackageFormat::Alpine,
         name: name.to_string(),
         version: version.to_string(),
         scripts,

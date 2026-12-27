@@ -176,8 +176,6 @@ impl<R: Read> Cursor<R> {
                             self.pax_gname = Some(value).filter(|value| !value.is_empty());
                         }
                         "atime" | "ctime" | "charset" => {}
-                        // Ignore Alpine checksum extended headers.
-                        "APK-TOOLS.checksum.SHA1" | "APK-TOOLS.checksum.SHA256" => {}
                         // Ignore unknown extended keys.
                         _other => {}
                     }

@@ -10,7 +10,6 @@ pub(crate) enum Manager {
     Apt,
     Dnf,
     Pacman,
-    Apk,
 }
 
 fn detect() -> Option<Manager> {
@@ -24,9 +23,6 @@ fn detect() -> Option<Manager> {
     }
     if crate::util::trusted_program("pacman").is_some() {
         return Some(Manager::Pacman);
-    }
-    if crate::util::trusted_program("apk").is_some() {
-        return Some(Manager::Apk);
     }
     None
 }
@@ -127,16 +123,6 @@ pub(crate) fn download(
                 package.to_string(),
             ];
             run("pacman", &arguments, destination)?;
-        }
-        Manager::Apk => {
-            let arguments = vec![
-                "fetch".into(),
-                "--recursive".into(),
-                "--output".into(),
-                destination.to_string_lossy().to_string(),
-                package.to_string(),
-            ];
-            run("apk", &arguments, destination)?;
         }
     }
     let mut archives = Vec::new();

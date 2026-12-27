@@ -145,7 +145,13 @@ fn validate_policy(
         bail!("store critical path {target} must not be group/other writable (mode {mode:o})");
     }
     if under(target, "/etc") && mode & 0o022 != 0 {
-        bail!("store config path {target} must not be group/other writable (mode {mode:o})");
+        let etc_setgid_dir = matches!(kind, PlanEntryKind::Directory)
+            && (mode & 0o2000) != 0
+            && (mode & 0o4000) == 0
+            && (mode & 0o002) == 0;
+        if !etc_setgid_dir {
+            bail!("store config path {target} must not be group/other writable (mode {mode:o})");
+        }
     }
     if [
         "/var/lib",
@@ -187,15 +193,16 @@ fn validate_privileged_entries(plan: &StorePlan) -> Result<()> {
             continue;
         }
         let original = entry.original_mode.unwrap_or(entry.mode) & 0o7777;
-        // /var data directories may carry setgid (but never setuid) and are
-        // allowed to be group-writable; the unprivileged-uid and
+        // Service data and configuration directories may carry setgid (never
+        // setuid) and be group-writable; the unprivileged-uid and
         // world-writable constraints still apply.
-        let var_setgid_dir = matches!(entry.kind, PlanEntryKind::Directory)
-            && under(&entry.target, "/var")
+        let service_setgid_dir = matches!(entry.kind, PlanEntryKind::Directory)
+            && (under(&entry.target, "/var") || under(&entry.target, "/etc"))
             && entry.original_capability.is_none()
             && original & 0o4000 == 0
             && original & 0o2000 != 0;
-        if !var_setgid_dir && !matches!(entry.kind, PlanEntryKind::File { .. }) {
+
+        if !service_setgid_dir && !matches!(entry.kind, PlanEntryKind::File { .. }) {
             bail!(
                 "store entry {} declares privileged metadata but is not a regular file",
                 entry.target
@@ -208,7 +215,7 @@ fn validate_privileged_entries(plan: &StorePlan) -> Result<()> {
                 entry.target
             );
         }
-        if var_setgid_dir {
+        if service_setgid_dir {
             if original & 0o002 != 0 || entry.mode & 0o002 != 0 {
                 bail!(
                     "store privileged entry {} must not be world writable",
@@ -243,9 +250,28 @@ fn validate_privileged_ancestor_metadata(
         );
     }
     if mode & 0o022 != 0 {
-        bail!(
-            "store privileged entry {target} has group/other writable ancestor {ancestor} (mode {mode:o})"
+        let shared_var = matches!(
+            ancestor,
+            "/var"
+                | "/var/backups"
+                | "/var/cache"
+                | "/var/crash"
+                | "/var/lib"
+                | "/var/local"
+                | "/var/lock"
+                | "/var/log"
+                | "/var/mail"
+                | "/var/opt"
+                | "/var/run"
+                | "/var/spool"
+                | "/var/tmp"
         );
+        let safe_shared = shared_var && ((mode & 0o002) == 0 || (mode & 0o1000) != 0);
+        if !safe_shared {
+            bail!(
+                "store privileged entry {target} has group/other writable ancestor {ancestor} (mode {mode:o})"
+            );
+        }
     }
     Ok(())
 }
@@ -351,7 +377,7 @@ pub(crate) fn validate_plan_permissions_scope(plan: &StorePlan, user_scope: bool
         validate_policy(
             &entry.target,
             &entry.kind,
-            entry.mode,
+            entry.original_mode.unwrap_or(entry.mode) & 0o7777,
             uid,
             &critical,
             user_scope,

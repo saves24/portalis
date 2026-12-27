@@ -356,8 +356,7 @@ impl CasStore {
     }
 }
 
-/// Hashes a source file without publishing it into the CAS.
-pub(crate) fn hash_verified_source(source: &Path) -> Result<String> {
+fn hash_source_file(source: &Path, allow_capability: bool) -> Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut input = fs::OpenOptions::new()
         .read(true)
@@ -367,10 +366,32 @@ pub(crate) fn hash_verified_source(source: &Path) -> Result<String> {
     if !input.metadata()?.is_file() {
         bail!("package source is not a regular file: {}", source.display());
     }
-    crate::file_capability::ensure_open_file_absent(&input, source, "package source")?;
+    if allow_capability {
+        match crate::file_capability::inspect_open_file(&input) {
+            crate::file_capability::FileCapabilityState::Absent
+            | crate::file_capability::FileCapabilityState::Present { .. } => {}
+            other => bail!(
+                "package source {} could not be inspected safely: {}",
+                source.display(),
+                other.description()
+            ),
+        }
+    } else {
+        crate::file_capability::ensure_open_file_absent(&input, source, "package source")?;
+    }
     let hash = crate::util::sha256_file_handle(&mut input)
         .with_context(|| format!("hashing {}", source.display()))?;
     Ok(hash)
+}
+
+/// Hashes a source file without publishing it into the CAS.
+pub(crate) fn hash_verified_source(source: &Path) -> Result<String> {
+    hash_source_file(source, false)
+}
+
+/// Hashes a host package source whose capability is recorded in the plan.
+pub(crate) fn hash_verified_source_allow_capability(source: &Path) -> Result<String> {
+    hash_source_file(source, true)
 }
 
 /// Mutable store state paths are verified through their manifest mode,

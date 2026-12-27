@@ -187,11 +187,7 @@ pub(crate) fn unpack(source: &mut std::fs::File, dest: &Path) -> Result<()> {
     let mut magic = [0u8; 6];
     let read = source.read(&mut magic)?;
     source.seek(SeekFrom::Start(0))?;
-    if magic[..read].starts_with(b"ADB") {
-        bail!(
-            "APK v3 ADB archive format is not supported; refusing because its xattr metadata cannot be inspected safely"
-        );
-    }
+
     if crate::archive::is_zip(&magic[..read]) {
         return crate::archive::unpack_zip(source, dest);
     }

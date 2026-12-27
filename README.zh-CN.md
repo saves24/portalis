@@ -90,7 +90,7 @@ Portalis 的所有用户命令都通过 `moirse` 提供：
 - Store 是不可变的：升级或重装会创建新的 Store 目录而不修改旧目录，旧 Store 目录会一直保留直到被清理。
 - profile 的当前代决定哪个 Store 处于活动状态；旧 Store 只有在执行代的 wipe/prune 之后再运行 `moirse profile clean` 才会被回收。
 - 宿主链接：命令、systemd 单元、sysusers、tmpfiles 等集成文件会从 Store 链接到宿主路径。宿主链接变化时会链接 systemd 单元并尝试执行 `daemon-reload`，但单元不会自动启用或启动；由用户自行显式启用和启动。
-- `/etc` 配置文件保留在 Store 内，不会自动映射或覆盖到宿主机，也没有完整的 config-protect 实现。
+- 缺失的 `/etc` 配置文件会从 Store 复制到宿主机；宿主已有配置会保留，未修改的旧默认值在 generation 切换时按三向比较更新。
 
 ## 许可证
 

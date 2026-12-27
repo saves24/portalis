@@ -186,8 +186,13 @@ pub(crate) fn publish_store(
     {
         return Err(fail_publish(paths, &transaction, &record, error));
     }
-    if let Err(error) = crate::file_capability::ensure_tree_absent(
+    let expected_capabilities = match plan.expected_capabilities() {
+        Ok(expected) => expected,
+        Err(error) => return Err(fail_publish(paths, &transaction, &record, error)),
+    };
+    if let Err(error) = crate::file_capability::ensure_tree_capabilities(
         &payload,
+        &expected_capabilities,
         &format!("staged store {name} {version}"),
     ) {
         return Err(fail_publish(paths, &transaction, &record, error));
@@ -233,8 +238,9 @@ pub(crate) fn publish_store(
             anyhow::anyhow!("publishing {}: {error}", destination.display()),
         ));
     }
-    if let Err(error) = crate::file_capability::ensure_tree_absent(
+    if let Err(error) = crate::file_capability::ensure_tree_capabilities(
         &destination,
+        &expected_capabilities,
         &format!("published store {name} {version}"),
     ) {
         return Err(fail_publish(paths, &transaction, &record, error));

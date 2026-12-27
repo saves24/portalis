@@ -1,6 +1,6 @@
 //! Dependency resolution for store plans.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -89,6 +89,77 @@ impl StorePlan {
             .filter(|entry| entry.declared_special_mode().is_some())
             .collect()
     }
+
+    /// Maps each store path that must carry a declared `security.capability`
+    /// value to the exact bytes to apply, as root-relative paths. Hardlink
+    /// aliases share the capability of their representative.
+    pub(crate) fn expected_capabilities(&self) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+        fn relative_target(target: &str) -> Result<PathBuf> {
+            let path = Path::new(target);
+            let relative = path.strip_prefix("/").unwrap_or(path);
+            if relative.components().next().is_none() {
+                bail!("store entry {target} has no usable store path");
+            }
+            for component in relative.components() {
+                if matches!(component, Component::ParentDir) {
+                    bail!("store entry {target} escapes the store root");
+                }
+            }
+            Ok(relative.to_path_buf())
+        }
+        let mut expected: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+        for entry in &self.entries {
+            let Some(hex) = entry.original_capability.as_deref() else {
+                continue;
+            };
+            if !matches!(entry.kind, PlanEntryKind::File { .. }) {
+                bail!(
+                    "store entry {} declares a capability but is not a regular file",
+                    entry.target
+                );
+            }
+            let raw = crate::file_capability::decode_capability_hex(hex).with_context(|| {
+                format!("decoding the capability for store entry {}", entry.target)
+            })?;
+            let relative = relative_target(&entry.target)?;
+            expected.insert(relative, raw);
+        }
+        for (alias, representative) in &self.hardlinks {
+            let alias_raw = self
+                .entry(alias)
+                .and_then(|entry| entry.original_capability.as_deref())
+                .map(|hex| {
+                    crate::file_capability::decode_capability_hex(hex)
+                        .with_context(|| format!("decoding the capability for store entry {alias}"))
+                })
+                .transpose()?;
+            let representative_raw = self
+                .entry(representative)
+                .and_then(|entry| entry.original_capability.as_deref())
+                .map(|hex| {
+                    crate::file_capability::decode_capability_hex(hex).with_context(|| {
+                        format!("decoding the capability for store entry {representative}")
+                    })
+                })
+                .transpose()?;
+            if alias_raw.is_none() && representative_raw.is_none() {
+                continue;
+            }
+            if let (Some(alias_raw), Some(representative_raw)) = (&alias_raw, &representative_raw) {
+                if alias_raw != representative_raw {
+                    bail!(
+                        "hardlink group {alias} -> {representative} disagrees on capability values"
+                    );
+                }
+            }
+            let raw = alias_raw
+                .or(representative_raw)
+                .expect("one side has a capability");
+            expected.insert(relative_target(alias)?, raw.clone());
+            expected.insert(relative_target(representative)?, raw);
+        }
+        Ok(expected)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,9 +205,25 @@ fn entry_identity(entry: &PlanEntry) -> Option<(u64, u64)> {
     }
 }
 
-fn command_group_can_merge(entries: &[PlanEntry], group: &[usize]) -> bool {
-    let first = &entries[group[0]];
-    for &index in &group[1..] {
+fn is_self_alias_symlink(entry: &PlanEntry, group_target: &str) -> bool {
+    // Ignore symlinks that point back to the group target itself.
+    match &entry.kind {
+        PlanEntryKind::Symlink { target } => target == group_target,
+        _ => false,
+    }
+}
+
+fn command_group_can_merge(entries: &[PlanEntry], group: &[usize], group_target: &str) -> bool {
+    let indices: Vec<usize> = group
+        .iter()
+        .copied()
+        .filter(|&index| !is_self_alias_symlink(&entries[index], group_target))
+        .collect();
+    if indices.len() < 2 {
+        return true;
+    }
+    let first = &entries[indices[0]];
+    for &index in &indices[1..] {
         let other = &entries[index];
         if first.mode != other.mode {
             return false;
@@ -164,7 +251,7 @@ fn command_group_can_merge(entries: &[PlanEntry], group: &[usize]) -> bool {
                 }
             }
             (PlanEntryKind::Symlink { target: left }, PlanEntryKind::Symlink { target: right }) => {
-                if left != right || entry_identity(first) != entry_identity(other) {
+                if left != right {
                     return false;
                 }
             }
@@ -222,13 +309,14 @@ impl StorePlan {
             if group.len() < 2 {
                 continue;
             }
-            if !command_group_can_merge(&self.entries, group) {
+            if !command_group_can_merge(&self.entries, group, target) {
                 anyhow::bail!("two command files would both become {target}");
             }
             let mut ordered = group.clone();
             ordered.sort_by_key(|&index| {
                 let entry = &self.entries[index];
                 (
+                    is_self_alias_symlink(entry, target),
                     entry
                         .host_path
                         .clone()
@@ -455,7 +543,6 @@ impl StorePlan {
             }
             if matches!(existing.kind, PlanEntryKind::Directory)
                 && matches!(entry.kind, PlanEntryKind::Directory)
-                && existing.mode == entry.mode
             {
                 return Ok(());
             }
@@ -516,7 +603,17 @@ pub(crate) fn build_plan(metadata: &PackageMetadata, host: &dyn HostIndex) -> Re
                 }
             }
             if let Some(existing) = by_target.get(&entry.target) {
-                if existing.kind != entry.kind || existing.mode != entry.mode {
+                let same_symlink = match (&existing.kind, &entry.kind) {
+                    (
+                        PlanEntryKind::Symlink { target: left },
+                        PlanEntryKind::Symlink { target: right },
+                    ) => {
+                        normalized_symlink_target(&entry.target, left)
+                            == normalized_symlink_target(&entry.target, right)
+                    }
+                    _ => false,
+                };
+                if existing.mode != entry.mode || (existing.kind != entry.kind && !same_symlink) {
                     anyhow::bail!(
                         "two host packages map different content to {}",
                         entry.target
@@ -586,7 +683,31 @@ pub(crate) fn build_plan(metadata: &PackageMetadata, host: &dyn HostIndex) -> Re
     })
 }
 
-fn is_host_identity_target(target: &str) -> bool {
+pub(crate) fn normalized_symlink_target(link: &str, target: &str) -> String {
+    let target_path = Path::new(target);
+    let resolved = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        Path::new(link)
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join(target_path)
+    };
+    let mut normalized = std::path::PathBuf::from("/");
+    for component in resolved.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => normalized.push(name),
+            std::path::Component::Prefix(_) => {}
+        }
+    }
+    normalized.to_string_lossy().into_owned()
+}
+
+pub(crate) fn is_host_identity_target(target: &str) -> bool {
     matches!(
         target,
         "/etc/passwd"
@@ -620,6 +741,9 @@ fn plan_entry(
         }
         Err(error) => return Err(anyhow::anyhow!("reading {}: {error}", source.display())),
     };
+    if root.is_none() && host_source_is_portalis_owned(source) {
+        return Ok(None);
+    }
     let target = match root {
         Some(root) => {
             let relative = source.strip_prefix(root).with_context(|| {
@@ -634,6 +758,7 @@ fn plan_entry(
         None => source.to_string_lossy().to_string(),
     };
     let mode = metadata.permissions().mode() & 0o7777;
+    let mut original_capability = None;
     let kind = if metadata.is_dir() {
         PlanEntryKind::Directory
     } else if metadata.file_type().is_symlink() {
@@ -643,9 +768,26 @@ fn plan_entry(
             target: target.to_string_lossy().to_string(),
         }
     } else if metadata.is_file() {
-        PlanEntryKind::File {
-            sha256: crate::store::cas::hash_verified_source(source)?,
+        let capability = match crate::file_capability::inspect_regular_path(source) {
+            crate::file_capability::FileCapabilityState::Absent => None,
+            crate::file_capability::FileCapabilityState::Present { raw } => {
+                Some(crate::file_capability::encode_capability_hex(&raw))
+            }
+            other => anyhow::bail!(
+                "cannot inspect package source {}: {}",
+                source.display(),
+                other.description()
+            ),
+        };
+        let sha256 = if capability.is_some() {
+            crate::store::cas::hash_verified_source_allow_capability(source)?
+        } else {
+            crate::store::cas::hash_verified_source(source)?
+        };
+        if capability.is_some() {
+            original_capability = capability;
         }
+        PlanEntryKind::File { sha256 }
     } else {
         anyhow::bail!("unsupported host file type: {}", source.display());
     };
@@ -665,7 +807,7 @@ fn plan_entry(
         host_path: None,
         package: None,
         original_mode: None,
-        original_capability: None,
+        original_capability,
         identity,
         mode,
         kind,
@@ -675,4 +817,40 @@ fn plan_entry(
             PlanEntryOrigin::Host
         },
     }))
+}
+
+fn host_source_is_portalis_owned(source: &Path) -> bool {
+    let var_root = Path::new(crate::paths::VAR_ROOT);
+    if source.starts_with(var_root) {
+        return true;
+    }
+    let Ok(symlink) = fs::symlink_metadata(source) else {
+        return false;
+    };
+    if !symlink.file_type().is_symlink() {
+        return false;
+    }
+    if let Ok(resolved) = fs::canonicalize(source) {
+        return resolved.starts_with(var_root);
+    }
+    let Ok(link_target) = fs::read_link(source) else {
+        return false;
+    };
+    let joined = if link_target.is_absolute() {
+        link_target
+    } else {
+        source.parent().unwrap_or(Path::new("/")).join(link_target)
+    };
+    let mut normalized = PathBuf::from("/");
+    for component in joined.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => normalized.push(name),
+            Component::Prefix(_) => {}
+        }
+    }
+    normalized.starts_with(var_root)
 }

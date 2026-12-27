@@ -405,6 +405,11 @@ pub(crate) fn ensure_compatible_tree(root: &Path) -> anyhow::Result<()> {
         if !entry.file_type().is_file() {
             continue;
         }
+        // Skip architecture checks under usr/share; it holds arch-independent data.
+        let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
+        if rel.starts_with("usr/share") {
+            continue;
+        }
         let Some(info) = elf_info(entry.path()) else {
             continue;
         };

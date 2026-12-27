@@ -264,6 +264,108 @@ pub(crate) fn ensure_tree_absent(root: &Path, context: &str) -> Result<()> {
     Ok(())
 }
 
+/// Writes a validated `security.capability` value to a regular file, refusing
+/// symbolic links and non-regular files.
+pub(crate) fn set_file_capability(path: &Path, raw: &[u8]) -> Result<()> {
+    validate_capability_xattr(raw).map_err(|reason| {
+        anyhow::anyhow!(
+            "{}: refusing invalid {}: {reason}",
+            path.display(),
+            FILE_CAPABILITY_XATTR
+        )
+    })?;
+    let metadata = fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "{}: inspecting before writing {FILE_CAPABILITY_XATTR}",
+            path.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() {
+        bail!(
+            "{}: refusing to write {FILE_CAPABILITY_XATTR} to a symbolic link",
+            path.display()
+        );
+    }
+    if !metadata.file_type().is_file() {
+        bail!(
+            "{}: refusing to write {FILE_CAPABILITY_XATTR} to a non-regular file",
+            path.display()
+        );
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "{}: opening before writing {FILE_CAPABILITY_XATTR}",
+                path.display()
+            )
+        })?;
+    let name = std::ffi::CString::new(FILE_CAPABILITY_XATTR)
+        .map_err(|error| anyhow::anyhow!("{}: xattr name error: {error}", path.display()))?;
+    let result = unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            name.as_ptr(),
+            raw.as_ptr().cast(),
+            raw.len(),
+            0,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("{}: writing {FILE_CAPABILITY_XATTR}", path.display()));
+    }
+    Ok(())
+}
+
+/// Verifies that every file in `expected` carries exactly its declared
+/// `security.capability` value under `root`, and that no other regular file
+/// carries one.
+pub(crate) fn ensure_tree_capabilities(
+    root: &Path,
+    expected: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    context: &str,
+) -> Result<()> {
+    for (relative, raw) in expected {
+        let path = root.join(relative);
+        let file = open_regular_in_root(root, relative).map_err(|state| {
+            anyhow::anyhow!("{context}: {}: {}", path.display(), state.description())
+        })?;
+        match inspect_open_file(&file) {
+            FileCapabilityState::Present { raw: actual } if actual.as_slice() == raw.as_slice() => {
+            }
+            other => bail!(
+                "{context}: {}: expected a {FILE_CAPABILITY_XATTR} of {} bytes, found {}",
+                path.display(),
+                raw.len(),
+                other.description()
+            ),
+        }
+    }
+    for (path, state) in scan_tree(root)? {
+        let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+        match expected.get(&relative) {
+            Some(raw) => match &state {
+                FileCapabilityState::Present { raw: actual } if actual == raw => {}
+                other => bail!(
+                    "{context}: {}: expected a {FILE_CAPABILITY_XATTR} of {} bytes, found {}",
+                    path.display(),
+                    raw.len(),
+                    other.description()
+                ),
+            },
+            None => bail!(
+                "{context}: {}: undeclared {}",
+                path.display(),
+                state.description()
+            ),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn is_security_capability_key(key: &[u8]) -> bool {
     key == b"SCHILY.xattr.security.capability"
         || key == b"LIBARCHIVE.xattr.security.capability"
