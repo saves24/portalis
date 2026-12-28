@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use super::record::{PstratumConfig, PROTOCOL};
+use super::record::{PstratumConfig, PstratumMode, PROTOCOL};
 
 pub(super) fn validate_config(config: &PstratumConfig, target: &str) -> Result<()> {
     if config.protocol != PROTOCOL {
@@ -11,6 +11,16 @@ pub(super) fn validate_config(config: &PstratumConfig, target: &str) -> Result<(
             config.protocol,
             PROTOCOL
         );
+    }
+    if config.mode == PstratumMode::UserContainer
+        && !(unsafe { libc::geteuid() } != 0
+            && unsafe { libc::geteuid() } == unsafe { libc::getuid() }
+            && user_scope())
+    {
+        bail!("user container mode requires an unprivileged pstratum in user scope");
+    }
+    if config.mode == PstratumMode::HostView && unsafe { libc::geteuid() } != 0 {
+        bail!("host view requires a privileged system pstratum");
     }
     if config.target != target {
         bail!("pstratum target does not match the launcher configuration");

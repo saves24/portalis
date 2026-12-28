@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
@@ -69,14 +69,43 @@ pub(super) fn activate_and_sync(
     Ok(())
 }
 
+/// Sidecar marker recording a host sync that failed after host integration
+/// took effect; its presence forces a full host sync on the next run.
+const HOST_SYNC_PENDING: &str = "host-sync-pending";
+
+fn host_sync_pending_path(paths: &Paths) -> PathBuf {
+    profile_dir(paths, &profile_name(paths)).join(HOST_SYNC_PENDING)
+}
+
 /// Syncs host links, host integration, /var directories, and /etc defaults.
-fn sync_host_state(paths: &Paths, old_generation: Option<u64>) -> Result<()> {
+///
+/// When a `host-sync-pending` marker exists, the full sync sequence below is
+/// always executed (never skipped by cached/unchanged paths) and the marker
+/// is removed only after the whole sequence succeeds.
+pub(super) fn sync_host_state(paths: &Paths, old_generation: Option<u64>) -> Result<()> {
+    let pending_marker = host_sync_pending_path(paths);
+    let pending = matches!(
+        crate::profile::state::read_state_file::<u64>(&pending_marker),
+        Ok(Some(_))
+    );
     let links = crate::profile::host_links::sync(paths)?;
+    crate::runtime::backend::ensure_runtime(paths)?;
     crate::profile::var_dirs::preflight(paths)?;
     let integrated = crate::profile::host_integration::apply(paths, &links)?;
     let var_dirs_result = crate::profile::var_dirs::sync(paths);
     if let Err(error) = var_dirs_result {
         if integrated {
+            let generation = current_generation(paths, &profile_name(paths))
+                .or(old_generation)
+                .unwrap_or(0);
+            if let Err(write_error) = crate::profile::state::write_state_file(
+                &pending_marker,
+                generation.to_string().as_bytes(),
+            ) {
+                crate::util::warn(format_args!(
+                    "failed to write {HOST_SYNC_PENDING} marker: {write_error:#}"
+                ));
+            }
             return Err(error).context(
                 "var directory sync failed; sysusers/tmpfiles host registration may have already taken effect and will not be rolled back",
             );
@@ -87,6 +116,13 @@ fn sync_host_state(paths: &Paths, old_generation: Option<u64>) -> Result<()> {
         crate::util::warn(format_args!(
             "/etc configuration sync failed: {error:#}; continuing"
         ));
+    }
+    if pending {
+        if let Err(error) = crate::profile::state::remove_state_file(&pending_marker) {
+            crate::util::warn(format_args!(
+                "failed to remove {HOST_SYNC_PENDING} marker: {error:#}"
+            ));
+        }
     }
     Ok(())
 }

@@ -8,7 +8,7 @@ use crate::paths::Paths;
 use crate::util::WriteLock;
 
 use super::model::{
-    current_generation, generation_dir, list_generations, manifest_path_in_generation,
+    current_generation, generation_dir, list_generations, manifest_path_in_generation, profile_dir,
     profile_name, read_current_manifest, read_manifest,
 };
 
@@ -41,6 +41,10 @@ pub(crate) fn active_store_ids(paths: &Paths) -> Result<std::collections::BTreeS
 
 pub(super) fn generation_target(generation: u64) -> String {
     format!("generations/{generation}")
+}
+
+pub(crate) fn has_current_generation(paths: &Paths) -> bool {
+    current_generation(paths, &profile_name(paths)).is_some()
 }
 
 fn previous_generation_number(
@@ -87,13 +91,12 @@ pub(crate) fn switch_generation(paths: &Paths, generation: u64, _lock: &WriteLoc
         );
     }
 
-    // Reject a generation whose member stores are missing.
+    // Reject a generation whose member stores were removed.
     let entries = crate::store::layout::list_entries_strict(paths)?;
     for member in &manifest.members {
         if !entries.iter().any(|entry| entry.id == member.store_id) {
             bail!(
-                "generation {generation} member {} store_id {} is missing from the store",
-                member.name,
+                "generation {generation} references removed store {}; run `profile wipe` to discard it",
                 member.store_id
             );
         }
@@ -157,8 +160,8 @@ pub(crate) fn repair_current(paths: &Paths, _lock: &WriteLock) -> Result<u64> {
 pub(crate) fn rollback_generation(paths: &Paths, _lock: &WriteLock) -> Result<u64> {
     let name = profile_name(paths);
     let current = current_generation(paths, &name);
-    let target = previous_generation_number(paths, &name, current)?
-        .context("no previous profile generation exists")?;
+    let target =
+        previous_generation_number(paths, &name, current)?.context("no previous generation")?;
     switch_generation(paths, target, _lock)?;
     Ok(target)
 }
@@ -217,5 +220,22 @@ pub(crate) fn wipe_generations(
         removed.push(number);
     }
     removed.sort_unstable();
+    // Remove a `previous` symlink whose target generation was wiped or no
+    // longer exists, so no dangling link is left behind.
+    let previous_link = profile_dir(paths, &name).join("previous");
+    if let Ok(target) = fs::read_link(&previous_link) {
+        let dangling = match target.file_name().and_then(|c| c.to_str()) {
+            Some(component) => match component.parse::<u64>() {
+                Ok(number) => {
+                    removed.contains(&number) || !generation_dir(paths, &name, number).exists()
+                }
+                Err(_) => true,
+            },
+            None => true,
+        };
+        if dangling {
+            let _ = fs::remove_file(&previous_link);
+        }
+    }
     Ok(removed)
 }

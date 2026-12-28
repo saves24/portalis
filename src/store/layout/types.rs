@@ -4,6 +4,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::runtime::protocol::RuntimePermissions;
 use crate::store::plan::StorePlan;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +23,27 @@ pub(crate) struct Manifest {
     pub(crate) payload_cas: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) plan_fingerprint: Option<String>,
+    #[serde(default)]
+    pub(crate) runtime: RuntimePolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePolicy {
+    #[serde(default = "default_network")]
+    pub network: bool,
+    #[serde(flatten)]
+    pub permissions: RuntimePermissions,
+}
+impl Default for RuntimePolicy {
+    fn default() -> Self {
+        Self {
+            network: true,
+            permissions: RuntimePermissions::default(),
+        }
+    }
+}
+fn default_network() -> bool {
+    true
 }
 
 fn default_payload_cas() -> bool {

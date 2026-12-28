@@ -13,9 +13,8 @@ pub(crate) struct InactiveStores {
     pub(crate) in_use: Vec<(layout::StoreEntry, Vec<(u32, String)>)>,
 }
 
-pub(crate) fn inactive_stores(paths: &Paths) -> Result<InactiveStores> {
+pub(crate) fn inactive_stores(paths: &Paths, roots: &super::gc::GcRoots) -> Result<InactiveStores> {
     let entries = layout::list_entries(paths)?;
-    let roots = super::gc::roots(paths)?;
     let mut result = InactiveStores {
         reclaimable: Vec::new(),
         in_use: Vec::new(),

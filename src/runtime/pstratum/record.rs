@@ -1,6 +1,6 @@
 //! Run record construction and persistence for supervised processes.
 
-use super::protocol::{boot_id, now_ms, RunRecord};
+use super::protocol::{boot_id, now_ms, RunRecord, RuntimePermissions};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -11,12 +11,30 @@ use std::path::{Component, Path, PathBuf};
 // Shared with the pstratum binary (included via #[path]).
 pub const PROTOCOL: u32 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PstratumMode {
+    #[default]
+    HostView,
+    UserContainer,
+}
+
 // Shared with the pstratum binary (included via #[path]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PstratumConfig {
     pub protocol: u32,
     pub root: String,
     pub target: String,
+    #[serde(default)]
+    pub mode: PstratumMode,
+    #[serde(default = "default_network")]
+    pub network: bool,
+    #[serde(flatten)]
+    pub permissions: RuntimePermissions,
+}
+
+fn default_network() -> bool {
+    true
 }
 
 /// Returns the stable directory key for one store root under `/run/portalis/views`.

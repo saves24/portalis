@@ -47,7 +47,7 @@ pub(crate) struct GcPlan {
 /// Builds the GC plan shared by clean and doctor.
 pub(crate) fn plan(paths: &Paths) -> Result<GcPlan> {
     let roots = roots(paths)?;
-    let inactive = super::clean::inactive_stores(paths)?;
+    let inactive = super::clean::inactive_stores(paths, &roots)?;
     let build_cache = super::clean::inactive_build_cache(paths)?;
     Ok(GcPlan {
         roots,

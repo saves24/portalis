@@ -51,6 +51,8 @@ struct VarDirState {
     version: u32,
     #[serde(default)]
     created: BTreeMap<String, VarDirRecord>,
+    #[serde(default)]
+    skipped: BTreeSet<String>,
 }
 
 impl Default for VarDirState {
@@ -58,8 +60,19 @@ impl Default for VarDirState {
         Self {
             version: VAR_DIR_STATE_VERSION,
             created: BTreeMap::new(),
+            skipped: BTreeSet::new(),
         }
     }
+}
+
+/// Reads the skipped /var directory list from a var-dirs.json sidecar.
+/// Returns an empty list when the state file is missing; propagates read
+/// errors so callers can warn instead of failing.
+pub(crate) fn read_skipped(path: &Path) -> Result<Vec<String>> {
+    let state: Option<VarDirState> = super::state::read_state_file(path)?;
+    Ok(state
+        .map(|state| state.skipped.into_iter().collect())
+        .unwrap_or_default())
 }
 
 fn state_path(paths: &Paths) -> PathBuf {
@@ -82,7 +95,7 @@ fn load_state(paths: &Paths) -> Result<VarDirState> {
 
 fn save_state(paths: &Paths, state: &VarDirState) -> Result<()> {
     let path = state_path(paths);
-    if state.created.is_empty() {
+    if state.created.is_empty() && state.skipped.is_empty() {
         super::state::remove_state_file(&path)
     } else {
         let data = serde_json::to_vec_pretty(state).context("serializing var dir state")?;
@@ -122,14 +135,15 @@ fn collect_specs(paths: &Paths) -> Result<BTreeMap<String, DirSpec>> {
                 .get(&entry.target)
                 .map(|(u, g, _)| (*u, *g))
                 .unwrap_or((0, 0));
-            let mode = entry.original_mode.unwrap_or(entry.mode) & 0o7777;
-            if mode & 0o4000 != 0 {
+            let raw_mode = entry.original_mode.unwrap_or(entry.mode);
+            if raw_mode & 0o4000 != 0 {
                 bail!(
                     "setuid directory not allowed: {} mode {:o}",
                     entry.target,
-                    mode
+                    raw_mode
                 );
             }
+            let mode = raw_mode & 0o7777;
             // Shared dirs use host metadata when the host path is a real dir.
             let mut spec = DirSpec { uid, gid, mode };
             if SHARED_VAR_DIRS.contains(&entry.target.as_str()) {
@@ -169,7 +183,7 @@ struct DirPlan {
 }
 
 fn build_plan(paths: &Paths) -> Result<Option<DirPlan>> {
-    if paths.is_user() {
+    if !paths.allows_host_integration() {
         return Ok(None);
     }
     let mut specs = collect_specs(paths)?;
@@ -215,9 +229,15 @@ fn build_plan(paths: &Paths) -> Result<Option<DirPlan>> {
         validate_target(target)?;
     }
 
-    // Existing paths must be real directories with exact metadata.
+    // Existing paths must be real directories. Targets whose host metadata
+    // mismatches their declared spec, or whose ancestry contains a symlink,
+    // are skipped and recorded in the sidecar state instead of failing the
+    // whole plan. Skipped targets never enter the creation flow, and neither
+    // do their descendants.
     let mut missing: Vec<(String, DirSpec)> = Vec::new();
     let mut host_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut skipped: BTreeSet<String> = BTreeSet::new();
+    let mut live_specs: BTreeMap<String, DirSpec> = BTreeMap::new();
     for (target, spec) in &all_specs {
         let declared = specs.contains_key(target.as_str());
         let target_path = Path::new(target.as_str());
@@ -229,10 +249,37 @@ fn build_plan(paths: &Paths) -> Result<Option<DirPlan>> {
                 chain.push(prefix.clone());
             }
         }
-        for intermediate in &chain {
+        let ancestors = &chain[..chain.len().saturating_sub(1)];
+
+        // A skipped ancestor blocks creation through it.
+        if let Some(blocked) = ancestors
+            .iter()
+            .find(|ancestor| skipped.contains(&ancestor.to_string_lossy().into_owned()))
+        {
+            crate::util::warn(format_args!(
+                "var-dirs: skipping {target}: ancestor {} was skipped",
+                blocked.display()
+            ));
+            skipped.insert(target.clone());
+            continue;
+        }
+
+        let mut skip_reason: Option<String> = None;
+        for intermediate in ancestors {
             let host = paths.under_path(intermediate);
             match fs::symlink_metadata(&host) {
                 Ok(meta) if meta.is_dir() => {}
+                Ok(meta) if meta.is_symlink() => {
+                    if intermediate == Path::new("/var") {
+                        bail!("{} is a symlink: {:?}", host.display(), meta.file_type());
+                    }
+                    skip_reason = Some(format!(
+                        "ancestor {} is a symlink: {:?}",
+                        host.display(),
+                        meta.file_type()
+                    ));
+                    break;
+                }
                 Ok(meta) => bail!(
                     "intermediate path component is not a real directory: {} ({:?})",
                     host.display(),
@@ -245,63 +292,85 @@ fn build_plan(paths: &Paths) -> Result<Option<DirPlan>> {
             }
         }
 
-        let host = paths.under_path(Path::new(target));
-        match fs::symlink_metadata(&host) {
-            Ok(meta) => {
-                if !meta.is_dir() {
+        if skip_reason.is_none() {
+            let host = paths.under_path(target_path);
+            match fs::symlink_metadata(&host) {
+                Ok(meta) if meta.is_symlink() => {
+                    if target_path == Path::new("/var") {
+                        bail!("{} is a symlink: {:?}", host.display(), meta.file_type());
+                    }
+                    skip_reason = Some(format!(
+                        "{} is a symlink: {:?}",
+                        host.display(),
+                        meta.file_type()
+                    ));
+                }
+                Ok(meta) if !meta.is_dir() => {
                     bail!(
                         "expected real directory at {}: actual {:?}",
                         host.display(),
                         meta.file_type()
                     );
                 }
-                if declared {
-                    let actual = DirSpec {
-                        uid: meta.uid(),
-                        gid: meta.gid(),
-                        mode: meta.mode() & 0o7777,
-                    };
-                    if actual != *spec {
-                        bail!(
-                            "metadata mismatch for {}: expected {:?}, actual {:?}",
-                            host.display(),
-                            spec,
-                            actual
-                        );
-                    }
-                } else {
-                    // Undeclared ancestors: root-owned real dirs, no group/other
-                    // write unless sticky.
-                    if meta.uid() != 0 {
-                        bail!(
-                            "undeclared ancestor {} must be owned by root, actual uid {}",
-                            host.display(),
-                            meta.uid()
-                        );
-                    }
-                    let mode = meta.mode() & 0o7777;
-                    if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
-                        bail!(
-                            "undeclared ancestor {} has mode {:04o}: group/other writable without sticky bit",
-                            host.display(),
-                            mode
-                        );
+                Ok(meta) => {
+                    if declared {
+                        let actual = DirSpec {
+                            uid: meta.uid(),
+                            gid: meta.gid(),
+                            mode: meta.mode() & 0o7777,
+                        };
+                        if actual != *spec {
+                            skip_reason = Some(format!(
+                                "host metadata {:?} does not match declared spec {:?}",
+                                actual, spec
+                            ));
+                        }
+                    } else {
+                        // Undeclared ancestors: root-owned real dirs, no group/other
+                        // write unless sticky.
+                        if meta.uid() != 0 {
+                            bail!(
+                                "undeclared ancestor {} must be owned by root, actual uid {}",
+                                host.display(),
+                                meta.uid()
+                            );
+                        }
+                        let mode = meta.mode() & 0o7777;
+                        if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+                            bail!(
+                                "undeclared ancestor {} has mode {:04o}: group/other writable without sticky bit",
+                                host.display(),
+                                mode
+                            );
+                        }
                     }
                 }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                missing.push((target.clone(), *spec));
-            }
-            Err(err) => {
-                return Err(err).with_context(|| format!("inspecting {}", host.display()));
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push((target.clone(), *spec));
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("inspecting {}", host.display()));
+                }
             }
         }
-        host_paths.insert(target.clone(), host);
+
+        if let Some(reason) = skip_reason {
+            crate::util::warn(format_args!("var-dirs: skipping {target}: {reason}"));
+            skipped.insert(target.clone());
+            continue;
+        }
+        live_specs.insert(target.clone(), *spec);
+        host_paths.insert(target.clone(), paths.under_path(target_path));
     }
+
+    // Persist the skip set so doctor can report it; created records are kept.
+    let mut state = load_state(paths)?;
+    state.skipped = skipped;
+    save_state(paths, &state)?;
 
     let declared: BTreeSet<String> = specs.keys().cloned().collect();
     Ok(Some(DirPlan {
-        all_specs,
+        all_specs: live_specs,
         missing,
         host_paths,
         declared,
@@ -484,7 +553,7 @@ fn prune_record(host: &Path, record: &VarDirRecord) -> bool {
 }
 
 pub(crate) fn cleanup_unused(paths: &Paths) -> Result<()> {
-    if paths.is_user() {
+    if !paths.allows_host_integration() {
         return Ok(());
     }
     let mut state = load_state(paths)?;

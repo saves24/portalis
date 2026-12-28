@@ -4,6 +4,33 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeAccess {
+    #[default]
+    Private,
+    HostReadOnly,
+    HostReadWrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HostPathBinding {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub writable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RuntimePermissions {
+    #[serde(default)]
+    pub home: HomeAccess,
+    #[serde(default)]
+    pub host_paths: Vec<HostPathBinding>,
+    #[serde(default)]
+    pub runtime_dir: bool,
+}
+
 // Shared with the pstratum binary (included via #[path]).
 /// Persistent identity record for one pstratum-supervised run.
 #[derive(Debug, Clone, Serialize, Deserialize)]

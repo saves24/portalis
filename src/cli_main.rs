@@ -152,11 +152,11 @@ fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<b
             crate::commands::profile::wipe(paths, *keep, &_lock)?;
             Ok(true)
         }
-        ProfileCommand::Repair => {
+        ProfileCommand::Repair { runtime_only } => {
             paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
             crate::install::recover_before_write(paths, &_lock)?;
-            crate::commands::profile::repair(paths, &_lock)?;
+            crate::commands::profile::repair(paths, &_lock, *runtime_only)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -179,7 +179,7 @@ fn user_command_writes(command: Option<&Commands>) -> bool {
             | ProfileCommand::Rollback { .. }
             | ProfileCommand::Use { .. }
             | ProfileCommand::Wipe { .. }
-            | ProfileCommand::Repair,
+            | ProfileCommand::Repair { .. },
         ) => true,
         Some(ProfileCommand::Clean { yes }) => *yes,
         _ => false,

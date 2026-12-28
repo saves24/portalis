@@ -9,6 +9,7 @@ pub enum Code {
     ReadOnlyRoot,
     LockTimeout,
     DiskFull,
+
     InputMissing,
     RecoveryBlocked,
     Internal,
@@ -21,6 +22,7 @@ impl Code {
             Self::ReadOnlyRoot => "READ_ONLY_ROOT",
             Self::LockTimeout => "LOCK_TIMEOUT",
             Self::DiskFull => "DISK_FULL",
+
             Self::InputMissing => "INPUT_MISSING",
             Self::RecoveryBlocked => "RECOVERY_BLOCKED",
             Self::Internal => "INTERNAL",

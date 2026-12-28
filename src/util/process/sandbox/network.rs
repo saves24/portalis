@@ -1,4 +1,4 @@
-//! The seccomp socket filter for offline steps.
+// The seccomp socket filter for offline steps.
 
 /// Builds the seccomp filter for one offline step. Called before the fork.
 pub(crate) fn socket_filter() -> std::io::Result<Vec<libc::sock_filter>> {

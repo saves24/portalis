@@ -20,12 +20,67 @@ use crate::portalisd::protocol::{
 use crate::portalisd::{pending, recovery, state};
 
 const MONITOR_INTERVAL: Duration = Duration::from_secs(60);
+const MONITOR_MAX_INTERVAL: Duration = Duration::from_secs(600);
+const MONITOR_SLOW_SCAN: Duration = Duration::from_secs(5);
+
+/// Metadata snapshot of one monitored path; used to skip integrity scans when
+/// neither the stores directory nor the database changed since the last scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct IntegrityFingerprint {
+    stores: Option<FileFingerprint>,
+    db: Option<FileFingerprint>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileFingerprint {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+fn fingerprint_meta(path: &std::path::Path, follow_links: bool) -> Option<FileFingerprint> {
+    let meta = if follow_links {
+        fs::metadata(path).ok()?
+    } else {
+        fs::symlink_metadata(path).ok()?
+    };
+    Some(FileFingerprint {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.len(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    })
+}
+
+fn integrity_fingerprint(paths: &Paths) -> IntegrityFingerprint {
+    IntegrityFingerprint {
+        stores: fingerprint_meta(&paths.stores_dir(), false),
+        db: fingerprint_meta(&paths.db_file(), true),
+    }
+}
+
+/// Doubles the monitor interval when a scan took longer than 5 seconds (capped
+/// at 10 minutes) and shrinks it back to the 60-second base otherwise.
+fn next_monitor_interval(current: Duration, elapsed: Duration) -> Duration {
+    if elapsed > MONITOR_SLOW_SCAN {
+        std::cmp::min(current.saturating_mul(2), MONITOR_MAX_INTERVAL)
+    } else {
+        MONITOR_INTERVAL
+    }
+}
 
 pub(crate) fn run() -> Result<()> {
     set_process_name()?;
     set_dumpable(false)?;
 
-    let paths = Paths::new();
+    let paths = Paths::detect()?;
     paths.validate()?;
     if paths.is_user() {
         let _lock = InitLock::acquire(&paths)?;
@@ -192,25 +247,37 @@ fn serve(paths: &Paths) -> Result<()> {
     }
 
     let monitor_paths = paths.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(MONITOR_INTERVAL);
-        if !monitor_paths.data_root().is_dir() {
-            continue;
-        }
-        let mut result = state::refresh(&monitor_paths);
-        if matches!(&result, Ok(record) if record.busy) {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            result = state::refresh(&monitor_paths);
-        }
-        match result {
-            Ok(record) if record.busy => println!("portalisd: integrity monitor busy"),
-            Ok(record) => println!("portalisd: integrity state {}", record.state),
-            Err(error) => {
-                eprintln!("portalisd: integrity monitor failed: {error:#}");
-                if let Err(write_error) = state::record_failure(&monitor_paths, &error) {
-                    eprintln!(
-                        "portalisd: failed to record integrity failure state: {write_error:#}"
-                    );
+    std::thread::spawn(move || {
+        let mut interval = MONITOR_INTERVAL;
+        let mut last_fingerprint = IntegrityFingerprint::default();
+        loop {
+            std::thread::sleep(interval);
+            if !monitor_paths.data_root().is_dir() {
+                continue;
+            }
+            let fingerprint = integrity_fingerprint(&monitor_paths);
+            if fingerprint == last_fingerprint {
+                continue;
+            }
+            let started = Instant::now();
+            let mut result = state::refresh(&monitor_paths);
+            if matches!(&result, Ok(record) if record.busy) {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                result = state::refresh(&monitor_paths);
+            }
+            let elapsed = started.elapsed();
+            last_fingerprint = fingerprint;
+            interval = next_monitor_interval(interval, elapsed);
+            match result {
+                Ok(record) if record.busy => println!("portalisd: integrity monitor busy"),
+                Ok(record) => println!("portalisd: integrity state {}", record.state),
+                Err(error) => {
+                    eprintln!("portalisd: integrity monitor failed: {error:#}");
+                    if let Err(write_error) = state::record_failure(&monitor_paths, &error) {
+                        eprintln!(
+                            "portalisd: failed to record integrity failure state: {write_error:#}"
+                        );
+                    }
                 }
             }
         }

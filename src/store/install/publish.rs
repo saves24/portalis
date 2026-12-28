@@ -1,10 +1,9 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
 
 use super::super::layout;
 use super::entries::{ensure_store_destination_absent, find_host_entry};
@@ -12,6 +11,13 @@ use super::state::{preserve_store_state, write_config_baseline};
 use super::Installed;
 use crate::paths::Paths;
 use crate::store::plan::StorePlan;
+
+mod transaction;
+pub(super) use transaction::{
+    commit_publish, create_publish_transaction, fail_publish, remove_publish_transaction,
+    write_publish_journal,
+};
+pub(crate) use transaction::{reconcile_pending_profile, recover_publish};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct PublishJournal {
@@ -34,52 +40,53 @@ fn validate_user_scope_plan(
     plan: &StorePlan,
     detected: &crate::store::detect::RuntimeCapability,
 ) -> Result<()> {
-    if !paths.is_user() {
-        return Ok(());
-    }
     let privileged: Vec<String> = plan
         .privileged_entries()
         .into_iter()
         .map(|entry| entry.target.clone())
         .collect();
-    if !privileged.is_empty() {
+    if !paths.allows_privileged_files() && !privileged.is_empty() {
         bail!(
             "user scope cannot install setuid/setgid or capability targets ({}); install them from the system/root scope",
             privileged.join(", ")
         );
     }
-    if plan.package_lifecycle.iter().any(|lifecycle| {
-        !lifecycle.scripts.is_empty()
-            || !lifecycle.triggers.is_empty()
-            || !lifecycle.intercepted_services.is_empty()
-    }) {
+    if !paths.allows_lifecycle_hooks()
+        && plan.package_lifecycle.iter().any(|lifecycle| {
+            !lifecycle.scripts.is_empty()
+                || !lifecycle.triggers.is_empty()
+                || !lifecycle.intercepted_services.is_empty()
+        })
+    {
         bail!("user scope cannot run system package lifecycle hooks; install from the system/root scope");
     }
     let mut integration = Vec::new();
-    for (label, items) in [
-        ("systemd", &detected.services),
-        ("sysusers", &detected.sysusers),
-        ("tmpfiles", &detected.tmpfiles),
-        ("udev", &detected.udev),
-        ("dbus", &detected.dbus),
-        ("firmware", &detected.firmware),
-        ("kernel_modules", &detected.kernel_modules),
-    ] {
-        if !items.is_empty() {
-            integration.push(format!("{label}: {}", items.join(", ")));
+    if !paths.allows_host_services() {
+        for (label, items) in [
+            ("systemd", &detected.services),
+            ("sysusers", &detected.sysusers),
+            ("tmpfiles", &detected.tmpfiles),
+            ("udev", &detected.udev),
+            ("dbus", &detected.dbus),
+            ("firmware", &detected.firmware),
+            ("kernel_modules", &detected.kernel_modules),
+        ] {
+            if !items.is_empty() {
+                integration.push(format!("{label}: {}", items.join(", ")));
+            }
         }
-    }
-    if detected.requires_init {
-        integration.push("requires_init".to_string());
-    }
-    for entry in &plan.entries {
-        let target = entry.target.as_str();
-        if target.starts_with("/usr/local/lib/systemd/system/")
-            || target.starts_with("/usr/local/lib/sysusers.d/")
-            || target.starts_with("/usr/local/lib/tmpfiles.d/")
-            || target.starts_with("/etc/systemd/")
-        {
-            integration.push(format!("system path: {target}"));
+        if detected.requires_init {
+            integration.push("requires_init".to_string());
+        }
+        for entry in &plan.entries {
+            let target = entry.target.as_str();
+            if target.starts_with("/usr/local/lib/systemd/system/")
+                || target.starts_with("/usr/local/lib/sysusers.d/")
+                || target.starts_with("/usr/local/lib/tmpfiles.d/")
+                || target.starts_with("/etc/systemd/")
+            {
+                integration.push(format!("system path: {target}"));
+            }
         }
     }
     if !integration.is_empty() {
@@ -200,6 +207,57 @@ pub(crate) fn publish_store(
     if let Err(error) = crate::store::root::validate_store_tree(&payload) {
         return Err(fail_publish(paths, &transaction, &record, error));
     }
+    let runtime_policy_path = payload.join(".portalis-runtime.json");
+    let runtime_policy = match fs::symlink_metadata(&runtime_policy_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            crate::store::layout::RuntimePolicy::default()
+        }
+        Err(error) => {
+            return Err(fail_publish(
+                paths,
+                &transaction,
+                &record,
+                anyhow::anyhow!("inspecting {}: {error}", runtime_policy_path.display()),
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(fail_publish(
+                paths,
+                &transaction,
+                &record,
+                anyhow::anyhow!(
+                    "runtime policy sidecar {} must be a regular file, not a symlink or other file type",
+                    runtime_policy_path.display()
+                ),
+            ));
+        }
+        Ok(_) => match fs::read(&runtime_policy_path) {
+            Ok(body) => {
+                match serde_json::from_slice::<crate::store::layout::RuntimePolicy>(&body) {
+                    Ok(policy) => policy,
+                    Err(error) => {
+                        return Err(fail_publish(
+                            paths,
+                            &transaction,
+                            &record,
+                            anyhow::anyhow!("parsing {}: {error:#}", runtime_policy_path.display()),
+                        ));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::store::layout::RuntimePolicy::default()
+            }
+            Err(error) => {
+                return Err(fail_publish(
+                    paths,
+                    &transaction,
+                    &record,
+                    anyhow::anyhow!("reading {}: {error}", runtime_policy_path.display()),
+                ));
+            }
+        },
+    };
     if let Err(error) = layout::write_manifest_at_with_host_payload(
         &payload.join("manifest.json"),
         &id,
@@ -213,6 +271,11 @@ pub(crate) fn publish_store(
         return Err(fail_publish(paths, &transaction, &record, error));
     }
     if let Err(error) = layout::record_runtime_capability(&payload.join("manifest.json"), detected)
+    {
+        return Err(fail_publish(paths, &transaction, &record, error));
+    }
+    if let Err(error) =
+        layout::record_runtime_policy(&payload.join("manifest.json"), runtime_policy)
     {
         return Err(fail_publish(paths, &transaction, &record, error));
     }
@@ -271,7 +334,11 @@ pub(crate) fn publish_store(
     })
 }
 
-fn mark_profile_synced(_paths: &Paths, transaction: &Path, record: &PublishJournal) -> Result<()> {
+pub(crate) fn mark_profile_synced(
+    _paths: &Paths,
+    transaction: &Path,
+    record: &PublishJournal,
+) -> Result<()> {
     let synced = PublishJournal {
         committed: true,
         profile_synced: true,
@@ -279,330 +346,4 @@ fn mark_profile_synced(_paths: &Paths, transaction: &Path, record: &PublishJourn
     };
     write_publish_journal(transaction, &synced)?;
     remove_publish_transaction(transaction)
-}
-
-fn valid_publish_id(id: &str) -> bool {
-    !id.is_empty() && id != "." && id != ".." && !id.contains('/') && !id.contains('\0')
-}
-
-fn valid_journal_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
-}
-
-pub(super) fn create_publish_transaction(
-    paths: &Paths,
-    record: &PublishJournal,
-) -> Result<PathBuf> {
-    validate_publish_journal(record)?;
-    use std::os::unix::fs::DirBuilderExt;
-    let stores = layout::stores(paths);
-    fs::create_dir_all(&stores).with_context(|| format!("creating {}", stores.display()))?;
-    for _ in 0..100 {
-        let sequence = PUBLISH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let transaction = stores.join(format!("{PUBLISH_PREFIX}{}-{sequence}", std::process::id()));
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        match builder.create(&transaction) {
-            Ok(()) => {
-                crate::util::sync_dir(&stores)?;
-                match write_publish_journal(&transaction, record) {
-                    Ok(()) => return Ok(transaction),
-                    Err(error) => {
-                        let _ = remove_publish_transaction(&transaction);
-                        return Err(error);
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("creating {}", transaction.display()))
-            }
-        }
-    }
-    bail!("could not allocate a unique store publication transaction directory")
-}
-
-fn write_publish_journal(transaction: &Path, record: &PublishJournal) -> Result<()> {
-    let journal_path = transaction.join(PUBLISH_JOURNAL);
-    let temporary = transaction.join(PUBLISH_JOURNAL_TEMP);
-    let body = serde_json::to_vec(record).context("serializing the publication journal")?;
-    let mut created = false;
-    let result = (|| -> Result<()> {
-        let mut file = crate::util::create_private(&temporary)?;
-        created = true;
-        file.write_all(&body)
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("flushing {}", temporary.display()))?;
-        fs::rename(&temporary, &journal_path)
-            .with_context(|| format!("publishing {}", journal_path.display()))?;
-        crate::util::sync_dir(transaction)?;
-        Ok(())
-    })();
-    if result.is_err() && created {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
-fn read_publish_journal(transaction: &Path) -> Result<PublishJournal> {
-    let path = transaction.join(PUBLISH_JOURNAL);
-    let body = crate::util::read_regular_nofollow(&path)?;
-    serde_json::from_slice(&body).with_context(|| format!("parsing {}", path.display()))
-}
-
-fn validate_publish_journal(record: &PublishJournal) -> Result<()> {
-    if !valid_publish_id(&record.id) {
-        bail!("invalid store id in publication journal: {:?}", record.id);
-    }
-    if !valid_journal_name(&record.name) {
-        bail!(
-            "invalid package name in publication journal: {:?}",
-            record.name
-        );
-    }
-    if let Some(dir) = &record.store_directory {
-        if !valid_publish_id(dir) {
-            bail!("invalid store directory in publication journal: {:?}", dir);
-        }
-    }
-    Ok(())
-}
-
-fn remove_path_if_present(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_dir() => {
-            fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))
-        }
-        Ok(_) => fs::remove_file(path).with_context(|| format!("removing {}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
-    }
-}
-
-fn rollback_publish(paths: &Paths, transaction: &Path, record: &PublishJournal) -> Result<()> {
-    validate_publish_journal(record)?;
-    if let Some(directory) = &record.store_directory {
-        let destination = layout::active_store_path(paths, &record.name, directory);
-        let backup = transaction.join("previous");
-        match fs::symlink_metadata(&backup) {
-            Ok(meta) if meta.file_type().is_dir() => {
-                if let Some(parent) = destination.parent() {
-                    layout::ensure_store_parent(paths, parent)?;
-                }
-                remove_path_if_present(&destination)?;
-                fs::rename(&backup, &destination).with_context(|| {
-                    format!("restoring the previous store to {}", destination.display())
-                })?;
-                if let Some(parent) = destination.parent() {
-                    crate::util::sync_dir(parent)?;
-                }
-            }
-            Ok(_) => bail!(
-                "previous store backup is not a directory: {}",
-                backup.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("inspecting {}", backup.display()))
-            }
-        }
-        crate::util::sync_dir(&layout::stores(paths))?;
-        return remove_publish_transaction(transaction);
-    }
-    let destination = if let Some(entry) = layout::list_active_entries(paths)?
-        .into_iter()
-        .find(|entry| entry.id == record.id)
-    {
-        Some(entry.path)
-    } else {
-        let group = layout::stores(paths).join(&record.name);
-        let suffix = format!("@{}", layout::short_id(&record.id));
-        let mut matches = Vec::new();
-        if let Ok(entries) = fs::read_dir(&group) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name.to_string_lossy().ends_with(&suffix) {
-                    matches.push(entry.path());
-                }
-            }
-        }
-        if matches.len() == 1 {
-            matches.pop()
-        } else {
-            None
-        }
-    };
-    if let Some(destination) = destination {
-        remove_path_if_present(&destination)?;
-    }
-    let legacy = layout::stores(paths).join(&record.id);
-    if legacy.exists() {
-        remove_path_if_present(&legacy)?;
-    }
-    crate::util::sync_dir(&layout::stores(paths))?;
-    remove_publish_transaction(transaction)
-}
-
-fn fail_publish(
-    paths: &Paths,
-    transaction: &Path,
-    record: &PublishJournal,
-    cause: anyhow::Error,
-) -> anyhow::Error {
-    match rollback_publish(paths, transaction, record) {
-        Ok(()) => cause,
-        Err(rollback) => anyhow::anyhow!(
-            "store publication failed: {cause:#}; rollback of {} failed: {rollback:#}",
-            layout::directory(paths, &record.id).display()
-        ),
-    }
-}
-
-fn commit_publish(paths: &Paths, transaction: &Path, record: &PublishJournal) -> Result<()> {
-    let committed = PublishJournal {
-        committed: true,
-        profile_synced: false,
-        ..record.clone()
-    };
-    if let Err(error) = write_publish_journal(transaction, &committed) {
-        return Err(fail_publish(
-            paths,
-            transaction,
-            record,
-            anyhow::anyhow!("committing store publication: {error:#}"),
-        ));
-    }
-    Ok(())
-}
-
-fn remove_publish_transaction(transaction: &Path) -> Result<()> {
-    match fs::remove_dir_all(transaction) {
-        Ok(()) => {
-            if let Some(parent) = transaction.parent() {
-                crate::util::sync_dir(parent)?;
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("removing {}", transaction.display())),
-    }
-}
-
-/// Replays publication transactions left by a process or system failure.
-pub(crate) fn recover_publish(paths: &Paths) -> Result<()> {
-    let directory = layout::stores(paths);
-    let entries = match fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("reading {}", directory.display()))
-        }
-    };
-    let mut transactions = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if name.starts_with(PUBLISH_PREFIX) {
-            transactions.push(entry.path());
-        }
-    }
-    transactions.sort();
-    for transaction in transactions {
-        recover_publish_transaction(paths, &transaction)?;
-    }
-    Ok(())
-}
-
-fn recover_publish_transaction(paths: &Paths, transaction: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(transaction)
-        .with_context(|| format!("inspecting {}", transaction.display()))?;
-    if !metadata.file_type().is_dir() {
-        bail!(
-            "store publication transaction is not a directory: {}",
-            transaction.display()
-        );
-    }
-    let record = match read_publish_journal(transaction) {
-        Ok(record) => record,
-        Err(error)
-            if error.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-            }) =>
-        {
-            let contents = fs::read_dir(transaction)?
-                .map(|entry| entry.map(|entry| entry.file_name()))
-                .collect::<std::io::Result<Vec<_>>>()?;
-            if contents.is_empty() {
-                return remove_publish_transaction(transaction);
-            }
-            if contents.len() == 1 && contents[0].to_str() == Some(PUBLISH_JOURNAL_TEMP) {
-                fs::remove_file(transaction.join(PUBLISH_JOURNAL_TEMP))?;
-                return remove_publish_transaction(transaction);
-            }
-            bail!(
-                "store publication transaction has no journal: {}; refusing automatic recovery",
-                transaction.display()
-            );
-        }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("reading {}", transaction.join(PUBLISH_JOURNAL).display())
-            })
-        }
-    };
-    validate_publish_journal(&record)?;
-    if record.committed {
-        if record.profile_synced {
-            remove_publish_transaction(transaction)
-        } else {
-            Ok(())
-        }
-    } else {
-        rollback_publish(paths, transaction, &record)
-    }
-}
-
-/// Reconciles transactions that committed the store publication but failed
-/// before profile activation succeeded.
-pub(crate) fn reconcile_pending_profile(
-    paths: &Paths,
-    lock: &crate::util::WriteLock,
-) -> Result<()> {
-    let stores = layout::stores(paths);
-    let entries = match fs::read_dir(&stores) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", stores.display())),
-    };
-    let mut transactions = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if name.starts_with(PUBLISH_PREFIX) {
-            transactions.push(entry.path());
-        }
-    }
-    transactions.sort();
-    for transaction in transactions {
-        let Ok(record) = read_publish_journal(&transaction) else {
-            continue;
-        };
-        if !record.committed || record.profile_synced {
-            continue;
-        }
-        crate::profile::sync_after_store_change_with(
-            paths,
-            &[(record.name.clone(), record.id.clone())],
-            lock,
-        )?;
-        mark_profile_synced(paths, &transaction, &record)?;
-    }
-    Ok(())
 }

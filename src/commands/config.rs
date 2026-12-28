@@ -20,7 +20,7 @@ enum Selection {
 }
 
 pub(crate) fn run(paths: &Paths) -> Result<()> {
-    let active_ids = crate::profile::active_store_ids(paths).unwrap_or_default();
+    let active_ids = crate::profile::active_store_ids(paths)?;
     let active = match layout::list_entries(paths) {
         Ok(entries) => entries
             .into_iter()

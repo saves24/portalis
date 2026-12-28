@@ -25,25 +25,39 @@ pub(crate) fn parse_arguments(args: &[String]) -> Result<(String, String, Vec<St
 
 pub(crate) fn read_config(path: &str) -> Result<PstratumConfig> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    if path != CONFIG_FD {
-        let metadata = fs::metadata(path).with_context(|| format!("reading {path}"))?;
-        if !metadata.file_type().is_file() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    let is_fd = path == CONFIG_FD;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(if is_fd {
+            libc::O_CLOEXEC | libc::O_NONBLOCK
+        } else {
+            libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
+        })
+        .open(path)
+        .with_context(|| format!("reading {path}"))?;
+    let metadata = file.metadata().with_context(|| format!("reading {path}"))?;
+    let file_type = metadata.file_type();
+    if is_fd {
+        if !file_type.is_file() && !file_type.is_fifo() {
+            bail!("pstratum configuration is not a regular file: {path}");
+        }
+        let owner = metadata.uid();
+        let real_uid = unsafe { libc::getuid() };
+        if owner != 0 && owner != real_uid {
+            bail!("pstratum configuration is owned by an untrusted uid: {path} (uid {owner})");
+        }
+        if file_type.is_file() && metadata.len() > MAX_CONFIG {
+            bail!("pstratum configuration is larger than {MAX_CONFIG} bytes");
+        }
+    } else {
+        if !file_type.is_file() {
             bail!("pstratum configuration is not a regular file: {path}");
         }
         if metadata.len() > MAX_CONFIG {
             bail!("pstratum configuration is larger than {MAX_CONFIG} bytes");
         }
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(if path == CONFIG_FD {
-            libc::O_CLOEXEC
-        } else {
-            libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
-        })
-        .open(path)
-        .with_context(|| format!("reading {path}"))?;
     let mut bytes = Vec::new();
     file.take(MAX_CONFIG + 1)
         .read_to_end(&mut bytes)

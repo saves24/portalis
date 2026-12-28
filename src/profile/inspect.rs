@@ -9,17 +9,18 @@ use crate::paths::Paths;
 use crate::store::layout;
 
 use super::model::{
-    current_path, generation_dir, manifest_path_in_generation, profile_name, profiles_root,
-    read_manifest,
+    current_path, generation_dir, list_generations, manifest_path_in_generation, profile_name,
+    profiles_root, read_manifest,
 };
 
-/// Health of one profile: name, current generation (if linked), and problems/warnings.
+/// Health of one profile: name, current generation (if linked), and problems/warnings/infos.
 #[derive(Debug, Clone)]
 pub(crate) struct ProfileHealth {
     pub(crate) profile: String,
     pub(crate) generation: Option<u64>,
     pub(crate) problems: Vec<String>,
     pub(crate) warnings: Vec<String>,
+    pub(crate) infos: Vec<String>,
 }
 
 /// Returns true when `candidate` is inside (or equal to) `root`.
@@ -234,11 +235,37 @@ pub(crate) fn inspect(paths: &Paths) -> Result<Vec<ProfileHealth>> {
             problems.extend(crate::profile::host_links::health_problems(paths)?);
         }
 
+        // Non-current generations that reference removed stores are informational:
+        // they can be discarded with `profile wipe` and are not a problem.
+        let mut infos: Vec<String> = Vec::new();
+        for generation_number in list_generations(paths, &name)? {
+            if Some(generation_number) == generation {
+                continue;
+            }
+            let manifest = read_manifest(&manifest_path_in_generation(&generation_dir(
+                paths,
+                &name,
+                generation_number,
+            )))?;
+            for member in &manifest.members {
+                if !store_entries
+                    .iter()
+                    .any(|entry| entry.id == member.store_id)
+                {
+                    infos.push(format!(
+                        "generation {generation_number} references removed store {}",
+                        member.store_id
+                    ));
+                }
+            }
+        }
+
         health.push(ProfileHealth {
             profile: name,
             generation,
             problems,
             warnings,
+            infos,
         });
     }
 

@@ -20,6 +20,30 @@ pub(crate) fn record_runtime_capability(
     write_manifest_file(path, &manifest)
 }
 
+/// Reads only the runtime policy section from a manifest file, failing loudly
+/// on any problem instead of degrading silently.
+pub(crate) fn read_runtime_policy(path: &std::path::Path) -> Result<super::types::RuntimePolicy> {
+    #[derive(serde::Deserialize, Default)]
+    struct Envelope {
+        #[serde(default)]
+        runtime: super::types::RuntimePolicy,
+    }
+    let body = read_manifest_body(path)?;
+    let envelope: Envelope =
+        serde_json::from_slice(&body).context("parsing store manifest runtime policy")?;
+    Ok(envelope.runtime)
+}
+
+/// Records the runtime policy in an already written manifest.
+pub(crate) fn record_runtime_policy(
+    path: &std::path::Path,
+    runtime: super::types::RuntimePolicy,
+) -> Result<()> {
+    let mut manifest = read_manifest_file(path)?;
+    manifest.runtime = runtime;
+    write_manifest_file(path, &manifest)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_manifest_at_with_host_payload(
     path: &std::path::Path,
@@ -66,6 +90,7 @@ fn write_manifest_at_with_payload_and_fingerprint(
             runtime_capability: None,
             payload_cas,
             plan_fingerprint,
+            runtime: Default::default(),
         },
     )
 }

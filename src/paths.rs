@@ -23,6 +23,7 @@ pub const ARCHIVE_STORES_DIR: &str = "/portalis/archive/stores";
 pub const RUNTIME_DIR: &str = "/portalis/runtime";
 pub const RUNTIME_PSTRATUM: &str = "/portalis/runtime/pstratum";
 pub const RUNTIME_PSTRATUM_VERSION: &str = "/portalis/runtime/pstratum.version";
+pub const RUNTIME_PSTRATUM_SANDBOX: &str = "/portalis/runtime/pstratum-sandbox";
 pub const HOST_DEPS_DIR: &str = "/portalis/db/host-deps";
 pub const RECOVERY_DIR: &str = "/portalis/db/state/recovery";
 pub const BUILDS_DIR: &str = "/portalis/db/builds";
@@ -143,7 +144,7 @@ impl Paths {
     }
 
     pub fn new() -> Self {
-        Self::detect().unwrap_or_else(|_| Self::system_at(PathBuf::from("/")))
+        Self::detect().expect("determining Portalis scope")
     }
 
     fn system_at(root: PathBuf) -> Self {
@@ -169,6 +170,29 @@ impl Paths {
 
     pub fn is_user(&self) -> bool {
         self.scope == Scope::User
+    }
+
+    /// True in system scope; host integration (sysusers, tmpfiles, SELinux,
+    /// /etc sync) only runs there.
+    pub(crate) fn allows_host_integration(&self) -> bool {
+        self.scope == Scope::System
+    }
+
+    /// True in system scope; portalisd host services (journald, units) only
+    /// run there.
+    pub(crate) fn allows_host_services(&self) -> bool {
+        self.scope == Scope::System
+    }
+
+    /// True in system scope; package lifecycle hooks/triggers only run there.
+    pub(crate) fn allows_lifecycle_hooks(&self) -> bool {
+        self.scope == Scope::System
+    }
+
+    /// True in system scope; privileged files (setuid binaries, store
+    /// staging) are only writable there.
+    pub(crate) fn allows_privileged_files(&self) -> bool {
+        self.scope == Scope::System
     }
 
     /// Reads policy, trusted keys and the signing key from `root`.
@@ -383,12 +407,18 @@ impl Paths {
         self.under(RUNTIME_PSTRATUM_VERSION)
     }
 
-    /// Optional user override for the pstratum binary: `$PORTALIS_PSTRATUM`,
-    /// then a `pstratum` beside the CLI, then the runtime copy itself.
+    /// Pstratum binary source for the user scope. The fixed runtime copy at
+    /// `self.pstratum()` is the default; `$PORTALIS_PSTRATUM` acts as an
+    /// explicit override and takes precedence when set and non-empty. If the
+    /// fixed copy is missing, a `pstratum` beside the CLI is tried before
+    /// falling back to the fixed path.
     pub fn pstratum_source(&self) -> PathBuf {
         if self.is_user() {
             if let Some(value) = std::env::var_os("PORTALIS_PSTRATUM").filter(|v| !v.is_empty()) {
                 return PathBuf::from(value);
+            }
+            if std::fs::symlink_metadata(self.pstratum()).is_ok() {
+                return self.pstratum();
             }
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(parent) = exe.parent() {

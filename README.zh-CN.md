@@ -4,27 +4,31 @@
 
 ## 这是什么
 
-Portalis 是面向嵌入式系统和服务器系统的轻量级 Linux 软件包管理器。它从本地归档安装软件，为软件命令创建宿主入口，并支持升级、回滚和删除。安装后的命令是 `moirse`。
+Portalis 是一个轻量级、受 Nix 启发的 Linux 软件包管理器，具有不可变的内容寻址 Store、原子 profile 代（generation）、回滚和沙箱化的软件包生命周期管理。它从本地归档安装软件，为软件命令创建宿主入口，并支持升级、回滚和删除。安装后的命令是 `moirse`。
 
 预构建归档的依赖会随软件放入独立目录，不会安装到宿主机包管理器。源码归档会在独立目录中构建。安装时会提示随软件集成的服务，是否启用、禁用或删除由用户自行决定。
 
 ## 用户容器
 
-普通用户作用域用于在不具备 root 权限的情况下安装并运行可独立运行的软件。用户容器数据统一存储于 `~/.portalis/`，命令入口安装至 `~/.local/bin/`。用户作用域安装不会修改系统目录，也不会影响系统级软件环境。
+普通用户作用域用于在不具备 root 权限的情况下安装并运行自包含软件。用户作用域的数据保存在 `~/.portalis/`，命令启动器安装至 `~/.local/bin/`。该作用域内的操作不会修改系统目录，也不会影响系统级软件环境。
 
-用户容器仅用于安装和运行可独立运行的软件，不支持以下内容：
+用户容器是基于同一 Store、profile generation 与 `current` 代视图运行的沙箱化 Store View，并非独立的容器镜像。标准系统安装提供 root 所有且不携带 setuid 位的 `/portalis/runtime/pstratum-sandbox`。用户作用域命令使用 `~/.portalis/runtime/pstratum`，该路径通常指向上述运行时；在 AppArmor 限制非特权用户命名空间的系统上，还需要对应的 `portalis-user-pstratum` AppArmor 配置。
 
-- 具有 setuid/setgid 权限的文件；
-- 文件能力（File Capabilities）；
-- 依赖 systemd、sysusers、tmpfiles 等机制进行系统级集成的软件；
-- 包含软件包生命周期钩子的安装包。
+每个软件的私有 home 位于 `~/.portalis/containers/<software>/home`。执行权限读取自 Store manifest 的 `runtime` 字段，可声明 `network`、`home`、`host_paths` 与 `runtime_dir`。软件包可在归档根目录包含 `.portalis-runtime.json`，用于声明这些 `manifest.runtime` 权限；安装时会校验该文件并将最终策略写入 Store manifest，权限文件无效时安装失败。系统级集成仅支持在系统作用域中安装。
 
-系统级软件安装仍需要 root 权限。
+用户作用域安装仅支持自包含软件，并拒绝以下内容：
+
+- 携带 setuid 或 setgid 权限位的文件；
+- 文件能力；
+- systemd、sysusers、tmpfiles、udev、dbus、固件、内核模块、早期启动依赖及系统集成路径等系统级集成内容；
+- 包含生命周期脚本、触发器或服务操作拦截的软件包。
+
+系统级软件安装仍然需要 root 权限。
 
 ## 系统要求
 
 - Linux，x86_64 或 aarch64。
-- 系统级安装需要 root 权限；普通用户可在无需 root 权限的情况下使用用户容器。
+- 系统级安装需要 root 权限。在系统运行时已安装的前提下，用户作用域内的操作不需要 root 权限。
 
 ## 安装
 
@@ -69,10 +73,10 @@ Portalis 的所有用户命令都通过 `moirse` 提供：
 | `moirse profile which SOFTWARE` | 显示某软件当前选中的已安装 Store。 |
 | `moirse profile rollback NAME VERSION` | 将软件切换回某个归档版本。 |
 | `moirse profile clean` | 显示可回收的 Store；`moirse profile clean --yes` 执行删除。 |
-| `moirse profile generations` | 列出系统 profile 记录的代（generation）。 |
+| `moirse profile generations` | 列出当前 profile 记录的代（generation）。 |
 | `moirse profile use [GENERATION]` | 默认切换到上一代，或切换到指定编号的代。 |
 | `moirse profile wipe [KEEP]` | 删除旧的代，保留当前代外加最新的 KEEP 个旧代（默认 1；0 表示只保留当前代）。 |
-| `moirse profile repair` | 重建当前代的 sw 树和宿主链接，并进行校验。 |
+| `moirse profile repair` | 默认重建当前代的 sw 树和宿主链接、准备运行时，然后进行校验；`--runtime-only` 仅准备运行时。 |
 | `moirse profile doctor` | 检查 Portalis 布局、Store、运行时和宿主集成健康状况。 |
 | `moirse profile config` | 显示当前 Store 单元配置和状态。 |
 | `moirse --version` | 显示当前安装的 Portalis 版本。 |
@@ -80,7 +84,7 @@ Portalis 的所有用户命令都通过 `moirse` 提供：
 
 ## 注意事项
 
-- root 管理系统级安装；普通用户无需 sudo 管理自己的用户容器。
+- root 管理系统级安装；用户作用域软件由对应用户在不使用 `sudo` 的情况下管理。
 - 官方安装脚本会在安装前校验下载文件的 SHA-256 校验和。
 - 依赖不会安装到宿主机。
 - 随软件集成的服务默认不会启用。

@@ -16,6 +16,7 @@ mod unpack;
 mod zip;
 
 pub(crate) use crate::util::create_private;
+
 pub(crate) use paths::{close_absolute_links_at, validate_tree_links};
 pub(crate) use stream::{
     decompress_to, decompressor, member_modes, spawn_decompressor, MemberMode,

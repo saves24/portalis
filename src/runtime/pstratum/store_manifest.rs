@@ -1,7 +1,9 @@
 //! Store manifest metadata used for execution identity and capabilities.
 
 use super::config::owner_allowed;
-use anyhow::{bail, Context, Result};
+use super::protocol::RuntimePermissions;
+use super::record::PstratumConfig;
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,9 +31,23 @@ struct ManifestEntry {
     mode: u32,
 }
 
+fn default_network() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+struct ManifestRuntime {
+    #[serde(default = "default_network")]
+    network: bool,
+    #[serde(default, flatten)]
+    permissions: RuntimePermissions,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct Manifest {
     plan: ManifestPlan,
+    #[serde(default)]
+    runtime: ManifestRuntime,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -81,11 +97,7 @@ fn validate_parent(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn execution_metadata(
-    root: &Path,
-    executable_relative: &str,
-) -> Result<Option<ExecutionMetadata>> {
-    validate_target(executable_relative)?;
+fn read_manifest(root: &Path) -> Result<Option<Manifest>> {
     validate_parent(root)?;
     let path = root.join("manifest.json");
     let file = match fs::OpenOptions::new()
@@ -121,6 +133,35 @@ pub(crate) fn execution_metadata(
     }
     let manifest: Manifest =
         serde_json::from_slice(&body).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(Some(manifest))
+}
+
+/// Validates the store manifest's runtime policy against the launcher config.
+pub(crate) fn validate_runtime_policy(root: &Path, config: &PstratumConfig) -> Result<()> {
+    let manifest = read_manifest(root)?.ok_or_else(|| {
+        anyhow!(
+            "store manifest is missing from {}",
+            root.join("manifest.json").display()
+        )
+    })?;
+    if config.network != manifest.runtime.network {
+        bail!("pstratum configuration network policy does not match the store manifest");
+    }
+    if config.permissions != manifest.runtime.permissions {
+        bail!("pstratum configuration permissions do not match the store manifest");
+    }
+    Ok(())
+}
+
+pub(crate) fn execution_metadata(
+    root: &Path,
+    executable_relative: &str,
+) -> Result<Option<ExecutionMetadata>> {
+    validate_target(executable_relative)?;
+    let manifest = match read_manifest(root)? {
+        Some(manifest) => manifest,
+        None => return Ok(None),
+    };
     let mut matches = manifest
         .plan
         .entries

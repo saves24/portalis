@@ -525,6 +525,13 @@ if [ "$initialized_before" -eq 0 ]; then
     fi
 fi
 
+# Prepare the root-owned sandbox runtime and AppArmor profile through the
+# existing root recovery path.
+if ! "$BINDIR/portalis" profile repair --runtime-only; then
+    rollback_unit
+    die "cannot prepare the sandbox runtime"
+fi
+
 # The standalone daemon binary is retired; the main program's daemon mode
 # replaces it. The old distribution copy of pstratum is likewise gone: it now
 # lives only under /portalis/runtime.

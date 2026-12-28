@@ -63,7 +63,7 @@ pub(crate) fn execute_install(
         }
         return Ok(());
     }
-    if paths.is_user() {
+    if !paths.allows_lifecycle_hooks() {
         bail!("user scope cannot run system package lifecycle scripts or triggers; use system/root scope");
     }
     require_lifecycle_runtime("install", &lifecycle)?;

@@ -1,21 +1,147 @@
 //! Sandbox lifecycle invocation and service action handling.
 
+mod accounts;
+mod runtime;
+
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::ownership::{
-    add_bind, apply_ownership, ensure_stage_parent_confined, host_loader, host_multiarch,
-    host_perl_directories, identity_database, multiarch_dirs, relax_stage_ownership,
-    resolve_ownership, restore_stage_ownership,
+    add_bind, host_loader, host_multiarch, host_perl_directories, multiarch_dirs,
+    relax_stage_ownership, restore_stage_ownership,
 };
-use super::reconcile::{guest_to_host, host_to_guest, rootfs_from_bwrap_args};
 use super::sandbox::Sandbox;
 use super::types::*;
 use crate::util::bwrap;
+
+/// Syscalls blocked for lifecycle scripts: kernel module loading, BPF, perf
+/// events, userfaultfd, keyring operations, reboot, swap, and mount control.
+const LIFECYCLE_BLOCKED_SYSCALLS: &[i64] = &[
+    libc::SYS_kexec_load,
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
+    libc::SYS_bpf,
+    libc::SYS_perf_event_open,
+    libc::SYS_userfaultfd,
+    libc::SYS_open_by_handle_at,
+    libc::SYS_add_key,
+    libc::SYS_request_key,
+    libc::SYS_keyctl,
+    libc::SYS_reboot,
+    libc::SYS_swapon,
+    libc::SYS_swapoff,
+    libc::SYS_mount,
+    libc::SYS_umount2,
+    libc::SYS_pivot_root,
+];
+
+/// Cached probe result: whether bwrap plus the kernel accept `--seccomp`.
+static LIFECYCLE_SECCOMP_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
+/// Creates a memfd holding the raw cBPF lifecycle seccomp filter and rewinds
+/// it to the start. The fd is created without CLOEXEC so the bwrap child
+/// inherits it; the caller closes it once the child has exited.
+fn lifecycle_seccomp_memfd() -> std::io::Result<i32> {
+    let filter = crate::runtime::seccomp::build_filter(LIFECYCLE_BLOCKED_SYSCALLS);
+    let bytes = crate::runtime::seccomp::filter_bytes(&filter);
+    // SAFETY: `name` is a valid NUL-terminated C string and flags is 0.
+    let fd = unsafe { libc::memfd_create(c"portalis-lifecycle-seccomp".as_ptr(), 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut written = 0usize;
+        while written < bytes.len() {
+            // SAFETY: `bytes.as_ptr().add(written)` points into the buffer and
+            // the length is bounded by the remaining bytes.
+            let written_now = unsafe {
+                libc::write(
+                    fd,
+                    bytes.as_ptr().add(written).cast::<std::ffi::c_void>(),
+                    bytes.len() - written,
+                )
+            };
+            if written_now < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            written += written_now as usize;
+        }
+        // SAFETY: rewinding the memfd to the start for bwrap.
+        if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        // SAFETY: closing the memfd we just created after a write failure.
+        unsafe { libc::close(fd) };
+    }
+    result.map(|()| fd)
+}
+
+/// Probes (once per process, cached in a `OnceLock`) whether bwrap and the
+/// kernel support `--seccomp` using the same unshare wrapping as lifecycle
+/// fallbacks. Warns once on failure and never blocks the install.
+fn lifecycle_seccomp_available(unshare: &Option<PathBuf>) -> bool {
+    *LIFECYCLE_SECCOMP_AVAILABLE.get_or_init(|| {
+        let available = (|| -> bool {
+            let bwrap = match crate::util::trusted_program("bwrap") {
+                Some(program) => program,
+                None => return false,
+            };
+            let fd = match lifecycle_seccomp_memfd() {
+                Ok(fd) => fd,
+                Err(_) => return false,
+            };
+            let args = vec![
+                "--ro-bind".to_string(),
+                "/".to_string(),
+                "/".to_string(),
+                "--seccomp".to_string(),
+                fd.to_string(),
+                "--".to_string(),
+                "/bin/true".to_string(),
+            ];
+            let mut command = if let Some(unshare) = unshare {
+                let mut command = Command::new(unshare);
+                command
+                    .arg("--user")
+                    .arg("--map-users=0:0:4294967295")
+                    .arg("--map-groups=0:0:4294967295")
+                    .arg("--")
+                    .arg(&bwrap)
+                    .args(&args);
+                command
+            } else {
+                let mut command = Command::new(&bwrap);
+                command.arg("--unshare-all");
+                command.args(&args);
+                command
+            };
+            let status = command
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            // SAFETY: closing the probe memfd after the probe child exited.
+            unsafe { libc::close(fd) };
+            status.map(|status| status.success()).unwrap_or(false)
+        })();
+        if !available {
+            crate::say!(
+                "warning: seccomp is unavailable for lifecycle scripts; continuing without seccomp"
+            );
+        }
+        available
+    })
+}
 
 impl Sandbox {
     pub(super) fn invoke_with_sources(
@@ -301,6 +427,25 @@ impl Sandbox {
                 "lifecycle  fallback bubblewrap: native pstratum rootfs isolation was unavailable for package {}, script {label}",
                 self.package_name
             );
+            // The native path must never see --seccomp, so the fd and the
+            // extended argument list are only built here, after
+            // run_native_script has already returned None.
+            let seccomp_fd = if lifecycle_seccomp_available(&unshare) {
+                lifecycle_seccomp_memfd().ok()
+            } else {
+                None
+            };
+            let mut fallback_args = args_cmd.clone();
+            if let Some(fd) = seccomp_fd {
+                let separator = fallback_args
+                    .iter()
+                    .position(|arg| arg == "--")
+                    .unwrap_or(fallback_args.len());
+                fallback_args.splice(
+                    separator..separator,
+                    ["--seccomp".to_string(), fd.to_string()],
+                );
+            }
             let mut command = if let Some(unshare) = unshare {
                 let mut command = Command::new(unshare);
                 command
@@ -309,11 +454,11 @@ impl Sandbox {
                     .arg("--map-groups=0:0:4294967295")
                     .arg("--")
                     .arg(&bwrap)
-                    .args(&args_cmd);
+                    .args(&fallback_args);
                 command
             } else {
                 let mut command = Command::new(&bwrap);
-                command.args(&args_cmd);
+                command.args(&fallback_args);
                 command
             };
             let ownership = relax_stage_ownership(&self.stage_root)?;
@@ -323,6 +468,10 @@ impl Sandbox {
                 .stdout(Stdio::from(log_handle.try_clone()?))
                 .stderr(Stdio::from(log_handle))
                 .status();
+            if let Some(fd) = seccomp_fd {
+                // SAFETY: closing the seccomp memfd after bwrap has exited.
+                unsafe { libc::close(fd) };
+            }
             restore_stage_ownership(&self.stage_root, &ownership)?;
             status.with_context(|| format!("starting bwrap for {label}"))?
         };
@@ -352,384 +501,5 @@ impl Sandbox {
         self.apply_recorded_ownership()?;
         crate::say!("lifecycle  script {label} {}ms", elapsed.as_millis());
         Ok(())
-    }
-
-    pub(super) fn materialize_cas_runtime(
-        &self,
-        spec: &mut crate::runtime::isolation::RootfsSpec,
-        shell: &str,
-    ) -> Result<()> {
-        use crate::runtime::isolation::BindMount;
-        use std::collections::HashSet;
-        let cas = crate::store::cas::CasStore::new(self.cas_root.clone());
-        cas.ensure_private_storage()?;
-        let view = self
-            ._work
-            .path()
-            .join(format!("cas-runtime-{}", self.script_counter));
-        fs::create_dir_all(&view)?;
-        let mut queue: Vec<PathBuf> = Vec::new();
-        if let Some(host) = guest_to_host(spec, shell) {
-            queue.push(host);
-        }
-        let mut seen = HashSet::new();
-        let mut overrides = Vec::new();
-        let mut counter = 0usize;
-        while let Some(candidate) = queue.pop() {
-            let host = match fs::canonicalize(&candidate) {
-                Ok(path) => path,
-                Err(_) => continue,
-            };
-            if !host.is_file() || !seen.insert(host.clone()) {
-                continue;
-            }
-            let Some(guest) = host_to_guest(spec, &host) else {
-                continue;
-            };
-            let metadata = fs::metadata(&host)?;
-            if metadata.file_type().is_file() {
-                let digest = cas.add_file(&host)?;
-                counter += 1;
-                let destination = view.join(format!("{counter}"));
-                let mode = metadata.mode() & 0o7777;
-                cas.copy_verified_to(&digest, &destination, mode)?;
-                overrides.push(BindMount {
-                    source: destination,
-                    target: guest,
-                    readonly: true,
-                });
-            }
-            if let Some(info) = crate::elf::elf_info(&host) {
-                if let Some(interpreter) = info.interpreter {
-                    queue.push(PathBuf::from(interpreter));
-                }
-                let candidates = crate::elf::ldconfig_library_candidates();
-                for needed in info.needed {
-                    let base = Path::new(&needed)
-                        .file_name()
-                        .and_then(|part| part.to_str())
-                        .unwrap_or(&needed);
-                    if let Some(path) = crate::elf::find_ldconfig_library(
-                        &candidates,
-                        &needed,
-                        base,
-                        info.bits,
-                        info.machine,
-                    ) {
-                        queue.push(path);
-                    }
-                }
-            }
-        }
-        spec.binds.extend(overrides);
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_native_script(
-        &self,
-        args_cmd: &[String],
-        shell: &str,
-        main_name: &str,
-        script_args: &[String],
-        environment: &[(&str, String)],
-        log_file: &Path,
-        label: &str,
-    ) -> Result<Option<std::process::ExitStatus>> {
-        let parent = self._work.path().join("native-rootfs");
-        fs::create_dir_all(&parent)?;
-        let mut spec = match rootfs_from_bwrap_args(args_cmd, &parent) {
-            Ok(spec) => spec,
-            Err(error) => {
-                crate::say!(
-                    "lifecycle  fallback bubblewrap: cannot describe native rootfs for package {}, script {label}: {error:#}",
-                    self.package_name
-                );
-                return Ok(None);
-            }
-        };
-        if let Err(error) = self.materialize_cas_runtime(&mut spec, shell) {
-            crate::say!(
-                "lifecycle  fallback bubblewrap: CAS host runtime materialization failed for package {}, script {label}: {error:#}",
-                self.package_name
-            );
-            return Ok(None);
-        }
-        let config = crate::runtime::isolation::IsolationConfig::rootfs(spec, true);
-        let isolation = match crate::runtime::isolation::Isolation::create(config) {
-            Ok(isolation) => isolation,
-            Err(error) => {
-                crate::say!(
-                    "lifecycle  fallback bubblewrap: cannot create pstratum isolation for package {}, script {label}: {error:#}",
-                    self.package_name
-                );
-                return Ok(None);
-            }
-        };
-        let mut command_args = vec![format!("/scripts/{main_name}")];
-        command_args.extend(script_args.iter().cloned());
-        let os_args: Vec<std::ffi::OsString> = command_args.into_iter().map(Into::into).collect();
-        let mut command = match isolation.command(Path::new(shell), &os_args) {
-            Ok(command) => command,
-            Err(error) => {
-                crate::say!(
-                    "lifecycle  fallback bubblewrap: cannot prepare pstratum isolation command for package {}, script {label}: {error:#}",
-                    self.package_name
-                );
-                return Ok(None);
-            }
-        };
-        command.env_clear();
-        for (key, value) in environment {
-            command.env(key, value);
-        }
-        let log = fs::OpenOptions::new().append(true).open(log_file)?;
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log));
-        let ownership = relax_stage_ownership(&self.stage_root)?;
-        let result = match command.spawn() {
-            Ok(mut child) => isolation.wait(&mut child),
-            Err(error) => Err(error.into()),
-        };
-        restore_stage_ownership(&self.stage_root, &ownership)?;
-        isolation.destroy()?;
-        match result {
-            Ok(status) => Ok(Some(status)),
-            Err(error) => {
-                crate::say!(
-                    "lifecycle  fallback bubblewrap: pstratum isolation failed to start for package {}, script {label}: {error:#}",
-                    self.package_name
-                );
-                Ok(None)
-            }
-        }
-    }
-
-    pub(super) fn apply_recorded_accounts(&mut self) -> Result<()> {
-        use std::io::Write as _;
-
-        fn valid_name(value: &str) -> bool {
-            !value.is_empty()
-                && value.len() <= 32
-                && !value.starts_with('-')
-                && value != "."
-                && value
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-        }
-
-        fn valid_path(value: &str) -> bool {
-            value.starts_with('/')
-                && !value.chars().any(|c| c.is_control() || c.is_whitespace())
-                && !value.contains('"')
-                && !value.contains('\\')
-                && !value.split('/').any(|part| part == "..")
-        }
-
-        fn parse_id(value: &str, label: &str) -> Result<u32> {
-            let id: u32 = value.parse().ok().ok_or_else(|| {
-                anyhow::anyhow!("invalid {label} in lifecycle account log: {value:?}")
-            })?;
-            if id == 0 || id >= 65535 {
-                bail!("invalid {label} in lifecycle account log: {id}");
-            }
-            Ok(id)
-        }
-
-        let path = self.runlog.join("accounts.log");
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-        };
-        if text.trim().is_empty() {
-            return Ok(());
-        }
-
-        let mut groups: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
-        let mut users: std::collections::BTreeMap<String, (u32, u32, String, String, String)> =
-            std::collections::BTreeMap::new();
-        for line in text.lines() {
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["group", name, gid] => {
-                    if !valid_name(name) {
-                        bail!("invalid group name in lifecycle account log: {name:?}");
-                    }
-                    let gid = parse_id(gid, "gid")?;
-                    if let Some(existing) = groups.insert((*name).to_string(), gid) {
-                        if existing != gid {
-                            bail!("conflicting gid for group {name}: {existing} vs {gid}");
-                        }
-                    }
-                }
-                ["user", name, uid, gid, group, home, shell] => {
-                    if !valid_name(name) || !valid_name(group) {
-                        bail!("invalid user or group name in lifecycle account log");
-                    }
-                    let uid = parse_id(uid, "uid")?;
-                    let gid = parse_id(gid, "gid")?;
-                    if !valid_path(home) || !valid_path(shell) {
-                        bail!("invalid home or shell in lifecycle account log for {name}");
-                    }
-                    let record = (
-                        uid,
-                        gid,
-                        (*group).to_string(),
-                        (*home).to_string(),
-                        (*shell).to_string(),
-                    );
-                    if let Some(existing) = users.insert((*name).to_string(), record) {
-                        if existing
-                            != (
-                                uid,
-                                gid,
-                                (*group).to_string(),
-                                (*home).to_string(),
-                                (*shell).to_string(),
-                            )
-                        {
-                            bail!("conflicting account record for {name}");
-                        }
-                    }
-                }
-                _ => bail!("invalid lifecycle account log line: {line:?}"),
-            }
-        }
-
-        let host_passwd = fs::read_to_string("/etc/passwd").context("reading host /etc/passwd")?;
-        let host_group = fs::read_to_string("/etc/group").context("reading host /etc/group")?;
-        let lookup = |entries: &str, name: &str, index: usize| -> Option<u32> {
-            super::ownership::lookup_id(entries, name, index)
-        };
-
-        let mut rules = std::collections::BTreeSet::new();
-        for (name, gid) in &groups {
-            match lookup(&host_group, name, 2) {
-                Some(actual) if actual == *gid => {}
-                Some(actual) => {
-                    bail!("host group {name} has gid {actual}, expected {gid}");
-                }
-                None => {
-                    rules.insert(format!("g {name} {gid}"));
-                }
-            }
-        }
-        for (name, (uid, gid, group, home, shell)) in &users {
-            if !groups.contains_key(group) {
-                bail!("lifecycle account {name} references undeclared group {group}");
-            }
-            match lookup(&host_passwd, name, 2) {
-                Some(actual) if actual == *uid => {
-                    let actual_gid = super::ownership::lookup_id(&host_passwd, name, 3)
-                        .ok_or_else(|| anyhow::anyhow!("host user {name} has no gid"))?;
-                    if actual_gid != *gid {
-                        bail!("host user {name} has gid {actual_gid}, expected {gid}");
-                    }
-                }
-                Some(actual) => {
-                    bail!("host user {name} has uid {actual}, expected {uid}");
-                }
-                None => {
-                    rules.insert(format!("u {name} {uid}:{group} \"{name}\" {home} {shell}"));
-                }
-            }
-        }
-
-        if !rules.is_empty() {
-            let mut rule_file = tempfile::NamedTempFile::new_in(self._work.path())?;
-            for rule in &rules {
-                writeln!(rule_file, "{rule}")?;
-            }
-            rule_file.flush()?;
-            let Some(tool) = crate::util::trusted_program("systemd-sysusers") else {
-                bail!("systemd-sysusers is not available; cannot create lifecycle accounts");
-            };
-            let output = Command::new(tool)
-                .arg(rule_file.path())
-                .output()
-                .context("running systemd-sysusers for lifecycle accounts")?;
-            if !output.status.success() {
-                bail!(
-                    "systemd-sysusers failed for lifecycle accounts: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-            }
-            drop(rule_file);
-            let host_passwd =
-                fs::read_to_string("/etc/passwd").context("reading host /etc/passwd")?;
-            let host_group = fs::read_to_string("/etc/group").context("reading host /etc/group")?;
-            for (name, gid) in &groups {
-                if lookup(&host_group, name, 2) != Some(*gid) {
-                    bail!("host group {name} was not created with gid {gid}");
-                }
-            }
-            for (name, (uid, gid, _, _, _)) in &users {
-                if lookup(&host_passwd, name, 2) != Some(*uid)
-                    || lookup(&host_passwd, name, 3) != Some(*gid)
-                {
-                    bail!("host user {name} was not created with uid {uid} and gid {gid}");
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn apply_recorded_ownership(&mut self) -> Result<()> {
-        let path = self.runlog.join("ownership.log");
-        let text = fs::read_to_string(&path).unwrap_or_default();
-        if text.trim().is_empty() {
-            return Ok(());
-        }
-        let passwd = identity_database(&self.stage_root, "etc/passwd", "/etc/passwd")?;
-        let group = identity_database(&self.stage_root, "etc/group", "/etc/group")?;
-        for line in text.lines() {
-            let mut parts = line.splitn(4, '\t');
-            let action = parts.next().unwrap_or("");
-            let recursive = parts.next() == Some("1");
-            let spec = parts.next().unwrap_or("");
-            let target = parts.next().unwrap_or("");
-            if target.is_empty()
-                || !target.starts_with('/')
-                || target.chars().any(char::is_control)
-                || target.split('/').any(|part| part == "..")
-            {
-                anyhow::bail!("package script requested an invalid chown path: {target:?}");
-            }
-            let destination = self.stage_root.join(target.trim_start_matches('/'));
-            if fs::symlink_metadata(&destination).is_err() {
-                continue;
-            }
-            ensure_stage_parent_confined(&self.stage_root, &destination)?;
-            let (uid, gid) = resolve_ownership(action, spec, &passwd, &group)?;
-            apply_ownership(&destination, uid, gid, recursive)?;
-        }
-        fs::write(&path, b"")?;
-        Ok(())
-    }
-
-    pub(super) fn take_service_actions(&mut self) -> Vec<String> {
-        let path = self.runlog.join("service-actions.log");
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            return self.service_actions.clone();
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return self.service_actions.clone();
-        }
-        if let Ok(text) = fs::read_to_string(&path) {
-            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-            self.service_actions.append(&mut lines);
-            if let Ok(file) = fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&path)
-            {
-                let _ = file.set_len(0);
-            }
-        }
-        self.service_actions.clone()
     }
 }

@@ -92,5 +92,9 @@ pub(crate) enum ProfileCommand {
         keep: usize,
     },
     /// Repair the current profile generation tree
-    Repair,
+    Repair {
+        /// Only prepare the sandbox runtime, without repairing the profile
+        #[arg(long)]
+        runtime_only: bool,
+    },
 }

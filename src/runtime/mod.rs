@@ -3,3 +3,4 @@
 pub(crate) mod backend;
 pub(crate) mod isolation;
 pub(crate) mod protocol;
+pub(crate) mod seccomp;

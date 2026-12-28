@@ -1,6 +1,7 @@
 //! Creating links safely, and restoring backups.
 
 use super::live::{copy_into_live, ensure_live_dir, live_path, open_live_parent_dir, sync_dir_fd};
+
 use anyhow::{bail, Context, Result};
 use std::ffi::CString;
 use std::fs;
@@ -130,6 +131,7 @@ fn safe_symlink_inner(root: &Path, rel: &str, target: &str) -> Result<()> {
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+
     // Re-checks the destination immediately before the rename.
     // Safety: a zeroed stat is a valid buffer for the call that fills it in.
     let mut fresh: libc::stat = unsafe { std::mem::zeroed() };

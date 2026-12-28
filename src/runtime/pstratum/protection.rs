@@ -76,10 +76,14 @@ const DANGEROUS_ENV_VARS: &[&str] = &[
     "RUBYLIB",
     "RUBYOPT",
     "NODE_PATH",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
 ];
 
 /// Strip loader/interpreter injection variables from the child environment;
-/// TMPDIR and PATH are kept.
+/// PATH is kept, TMPDIR is no longer kept (callers must set it explicitly if
+/// needed).
 pub(super) fn sanitize_environment(command: &mut Command) {
     for name in DANGEROUS_ENV_VARS {
         command.env_remove(name);
@@ -150,37 +154,12 @@ const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
 
 /// seccomp filter constants.
 const SECCOMP_MODE_FILTER: libc::c_int = 2;
-const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
-const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-
-// BPF instruction classes/ops.
-const BPF_LD: u16 = 0x00;
-const BPF_W: u16 = 0x00;
-const BPF_ABS: u16 = 0x20;
-const BPF_JMP: u16 = 0x05;
-const BPF_JEQ: u16 = 0x10;
-const BPF_K: u16 = 0x00;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SockFilter {
-    code: u16,
-    jt: u8,
-    jf: u8,
-    k: u32,
-}
 
 #[repr(C)]
 struct SockFprog {
     len: u16,
-    filter: *const SockFilter,
+    filter: *const super::seccomp::SockFilter,
 }
-
-#[cfg(target_arch = "x86_64")]
-const AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
-#[cfg(target_arch = "aarch64")]
-const AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
 
 #[cfg(target_arch = "x86_64")]
 const SYS_KEXEC_FILE_LOAD: i64 = libc::SYS_kexec_file_load;
@@ -213,67 +192,7 @@ const BLOCKED_SYSCALLS: &[i64] = &[
 /// Install a seccomp-bpf filter: kill on arch mismatch, EPERM for blocked
 /// syscalls, and allow all others.
 pub(super) fn install_minimal_seccomp() -> std::io::Result<()> {
-    const N: usize = 6 + BLOCKED_SYSCALLS.len();
-    let n = BLOCKED_SYSCALLS.len();
-    // Layout: arch load/check/kill, nr load, one JEQ per blocked syscall, ALLOW, ERRNO(EPERM).
-    let mut prog: [SockFilter; N] = [SockFilter {
-        code: 0,
-        jt: 0,
-        jf: 0,
-        k: 0,
-    }; N];
-    let mut i = 0;
-    prog[i] = SockFilter {
-        code: BPF_LD | BPF_W | BPF_ABS,
-        jt: 0,
-        jf: 0,
-        k: 4,
-    };
-    i += 1;
-    prog[i] = SockFilter {
-        code: BPF_JMP | BPF_JEQ | BPF_K,
-        jt: 1,
-        jf: 0,
-        k: AUDIT_ARCH,
-    };
-    i += 1;
-    prog[i] = SockFilter {
-        code: 0x06,
-        jt: 0,
-        jf: 0,
-        k: SECCOMP_RET_KILL_PROCESS,
-    };
-    i += 1;
-    prog[i] = SockFilter {
-        code: BPF_LD | BPF_W | BPF_ABS,
-        jt: 0,
-        jf: 0,
-        k: 0,
-    };
-    i += 1;
-    for (idx, nr) in BLOCKED_SYSCALLS.iter().enumerate() {
-        prog[i] = SockFilter {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: (n - idx) as u8,
-            jf: 0,
-            k: *nr as u32,
-        };
-        i += 1;
-    }
-    prog[i] = SockFilter {
-        code: 0x06,
-        jt: 0,
-        jf: 0,
-        k: SECCOMP_RET_ALLOW,
-    };
-    i += 1;
-    prog[i] = SockFilter {
-        code: 0x06,
-        jt: 0,
-        jf: 0,
-        k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
-    };
-
+    let prog = super::seccomp::build_filter(BLOCKED_SYSCALLS);
     let prog = SockFprog {
         len: prog.len() as u16,
         filter: prog.as_ptr(),

@@ -123,6 +123,14 @@ fn sysusers_id_ok(id: &str) -> bool {
     false
 }
 
+const PRIVILEGED_GROUPS: &[&str] = &[
+    "root", "wheel", "sudo", "adm", "disk", "shadow", "kmem", "docker", "lxd",
+];
+
+fn is_privileged_group(name: &str) -> bool {
+    PRIVILEGED_GROUPS.contains(&name)
+}
+
 struct SysusersToken<'a> {
     value: &'a str,
     quoted: bool,
@@ -234,6 +242,9 @@ pub(crate) fn sysusers_config_rules(text: &str) -> Result<()> {
                                 number
                             );
                         }
+                        if is_privileged_group(group) {
+                            bail!("line {} references privileged group {group}", number);
+                        }
                     }
                     None => {
                         if !sysusers_name_ok(fields[1]) {
@@ -251,6 +262,18 @@ pub(crate) fn sysusers_config_rules(text: &str) -> Result<()> {
                         number,
                         fields[2]
                     );
+                }
+                if let Some((_, group)) = fields[2].split_once(':') {
+                    if group != "-"
+                        && !group.chars().all(|c| c.is_ascii_digit())
+                        && is_privileged_group(group)
+                    {
+                        bail!(
+                            "line {} has ID field {} referencing privileged group {group}",
+                            number,
+                            fields[2]
+                        );
+                    }
                 }
                 if let Some(home) = fields.get(4) {
                     if *home != "-" && !sysusers_abs_path_ok(home) {
@@ -294,6 +317,9 @@ pub(crate) fn sysusers_config_rules(text: &str) -> Result<()> {
                         fields[1]
                     );
                 }
+                if is_privileged_group(fields[1]) {
+                    bail!("line {} declares privileged group {}", number, fields[1]);
+                }
                 if let Some(id) = fields.get(2) {
                     if !sysusers_id_ok(id) {
                         bail!(
@@ -334,6 +360,11 @@ pub(crate) fn sysusers_config_rules(text: &str) -> Result<()> {
                         number,
                         fields[2]
                     );
+                }
+                for field in [fields[1], fields[2]] {
+                    if is_privileged_group(field) {
+                        bail!("line {} references privileged group {field}", number);
+                    }
                 }
             }
             "r" => {
