@@ -1,7 +1,7 @@
 //! Store manifest metadata used for execution identity and capabilities.
 
 use super::config::owner_allowed;
-use super::protocol::RuntimePermissions;
+use super::protocol::RuntimePolicy;
 use super::record::PstratumConfig;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -31,23 +31,11 @@ struct ManifestEntry {
     mode: u32,
 }
 
-fn default_network() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-struct ManifestRuntime {
-    #[serde(default = "default_network")]
-    network: bool,
-    #[serde(default, flatten)]
-    permissions: RuntimePermissions,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 struct Manifest {
     plan: ManifestPlan,
     #[serde(default)]
-    runtime: ManifestRuntime,
+    runtime: RuntimePolicy,
 }
 
 #[derive(Debug, Clone, Default)]

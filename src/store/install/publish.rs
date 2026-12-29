@@ -183,133 +183,84 @@ pub(crate) fn publish_store(
         store_directory: existing_same.as_ref().map(|_| directory.clone()),
     };
     let transaction = create_publish_transaction(paths, &record)?;
-    if let Some(previous) = previous.as_ref() {
-        if let Err(error) = preserve_store_state(paths, previous, &payload) {
-            return Err(fail_publish(paths, &transaction, &record, error));
+    let prepared = (|| -> Result<()> {
+        if let Some(previous) = previous.as_ref() {
+            preserve_store_state(paths, previous, &payload)?;
         }
-    }
-    if let Err(error) =
-        crate::store::permissions::validate_plan_permissions_scope(&plan, paths.is_user())
-    {
-        return Err(fail_publish(paths, &transaction, &record, error));
-    }
-    let expected_capabilities = match plan.expected_capabilities() {
-        Ok(expected) => expected,
-        Err(error) => return Err(fail_publish(paths, &transaction, &record, error)),
-    };
-    if let Err(error) = crate::file_capability::ensure_tree_capabilities(
-        &payload,
-        &expected_capabilities,
-        &format!("staged store {name} {version}"),
-    ) {
-        return Err(fail_publish(paths, &transaction, &record, error));
-    }
-    if let Err(error) = crate::store::root::validate_store_tree(&payload) {
-        return Err(fail_publish(paths, &transaction, &record, error));
-    }
-    let runtime_policy_path = payload.join(".portalis-runtime.json");
-    let runtime_policy = match fs::symlink_metadata(&runtime_policy_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            crate::store::layout::RuntimePolicy::default()
-        }
-        Err(error) => {
-            return Err(fail_publish(
-                paths,
-                &transaction,
-                &record,
-                anyhow::anyhow!("inspecting {}: {error}", runtime_policy_path.display()),
-            ));
-        }
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(fail_publish(
-                paths,
-                &transaction,
-                &record,
-                anyhow::anyhow!(
-                    "runtime policy sidecar {} must be a regular file, not a symlink or other file type",
-                    runtime_policy_path.display()
-                ),
-            ));
-        }
-        Ok(_) => match fs::read(&runtime_policy_path) {
-            Ok(body) => {
-                match serde_json::from_slice::<crate::store::layout::RuntimePolicy>(&body) {
-                    Ok(policy) => policy,
-                    Err(error) => {
-                        return Err(fail_publish(
-                            paths,
-                            &transaction,
-                            &record,
-                            anyhow::anyhow!("parsing {}: {error:#}", runtime_policy_path.display()),
-                        ));
-                    }
-                }
-            }
+        crate::store::permissions::validate_plan_permissions_scope(&plan, paths.is_user())?;
+        let expected_capabilities = plan.expected_capabilities()?;
+        crate::file_capability::ensure_tree_capabilities(
+            &payload,
+            &expected_capabilities,
+            &format!("staged store {name} {version}"),
+        )?;
+        crate::store::root::validate_store_tree(&payload)?;
+        let runtime_policy_path = payload.join(".portalis-runtime.json");
+        let runtime_policy = match fs::symlink_metadata(&runtime_policy_path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 crate::store::layout::RuntimePolicy::default()
             }
             Err(error) => {
-                return Err(fail_publish(
-                    paths,
-                    &transaction,
-                    &record,
-                    anyhow::anyhow!("reading {}: {error}", runtime_policy_path.display()),
-                ));
+                return Err(anyhow::anyhow!(
+                    "inspecting {}: {error}",
+                    runtime_policy_path.display()
+                ))
             }
-        },
-    };
-    if let Err(error) = layout::write_manifest_at_with_host_payload(
-        &payload.join("manifest.json"),
-        &id,
-        archive_sha256,
-        entry.clone(),
-        host_entry.clone(),
-        &plan,
-        false,
-        false,
-    ) {
-        return Err(fail_publish(paths, &transaction, &record, error));
-    }
-    if let Err(error) = layout::record_runtime_capability(&payload.join("manifest.json"), detected)
-    {
-        return Err(fail_publish(paths, &transaction, &record, error));
-    }
-    if let Err(error) =
-        layout::record_runtime_policy(&payload.join("manifest.json"), runtime_policy)
-    {
-        return Err(fail_publish(paths, &transaction, &record, error));
-    }
-    if existing_same.is_some() {
-        let backup = transaction.join("previous");
-        if let Err(error) = fs::rename(&destination, &backup) {
-            return Err(fail_publish(
-                paths,
-                &transaction,
-                &record,
-                anyhow::anyhow!("moving the existing store aside for reinstall: {error}"),
-            ));
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(anyhow::anyhow!(
+                    "runtime policy sidecar {} must be a regular file, not a symlink or other file type",
+                    runtime_policy_path.display()
+                ))
+            }
+            Ok(_) => match fs::read(&runtime_policy_path) {
+                Ok(body) => {
+                    serde_json::from_slice::<crate::store::layout::RuntimePolicy>(&body)
+                        .map_err(|error| {
+                            anyhow::anyhow!("parsing {}: {error:#}", runtime_policy_path.display())
+                        })?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    crate::store::layout::RuntimePolicy::default()
+                }
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "reading {}: {error}",
+                        runtime_policy_path.display()
+                    ))
+                }
+            },
+        };
+        let manifest = layout::Manifest {
+            id: id.clone(),
+            archive_sha256,
+            entry: entry.clone(),
+            commands: detected.commands.clone(),
+            host_entry: host_entry.clone(),
+            plan: plan.clone(),
+            runtime_capability: Some(detected),
+            payload_cas: false,
+            plan_fingerprint: Some(crate::store::plan::plan_fingerprint(&plan)),
+            runtime: runtime_policy,
+        };
+        layout::write_manifest_file(&payload.join("manifest.json"), &manifest)?;
+        if existing_same.is_some() {
+            let backup = transaction.join("previous");
+            fs::rename(&destination, &backup)
+                .with_context(|| "moving the existing store aside for reinstall")?;
+            crate::util::sync_dir(&layout::stores(paths))?;
         }
-        if let Err(error) = crate::util::sync_dir(&layout::stores(paths)) {
-            return Err(fail_publish(paths, &transaction, &record, error.into()));
-        }
-    }
-    if let Err(error) = std::fs::rename(&payload, &destination) {
-        return Err(fail_publish(
-            paths,
-            &transaction,
-            &record,
-            anyhow::anyhow!("publishing {}: {error}", destination.display()),
-        ));
-    }
-    if let Err(error) = crate::file_capability::ensure_tree_capabilities(
-        &destination,
-        &expected_capabilities,
-        &format!("published store {name} {version}"),
-    ) {
+        std::fs::rename(&payload, &destination)
+            .with_context(|| format!("publishing {}", destination.display()))?;
+        crate::file_capability::ensure_tree_capabilities(
+            &destination,
+            &expected_capabilities,
+            &format!("published store {name} {version}"),
+        )?;
+        crate::util::sync_dir(&layout::stores(paths))?;
+        Ok(())
+    })();
+    if let Err(error) = prepared {
         return Err(fail_publish(paths, &transaction, &record, error));
-    }
-    if let Err(error) = crate::util::sync_dir(&layout::stores(paths)) {
-        return Err(fail_publish(paths, &transaction, &record, error.into()));
     }
     commit_publish(paths, &transaction, &record)?;
     let selector = layout::selector(&name, &id);

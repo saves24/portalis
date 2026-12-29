@@ -3,9 +3,13 @@
 #[macro_use]
 mod json;
 pub(crate) mod archive;
+// Bundle feature is unfinished: CLI is hidden/disabled, internal code kept for later.
+// The allow below is only needed while the CLI is disabled; remove it once the feature is complete.
 mod archive_analysis;
 pub(crate) mod build;
 pub(crate) mod build_types;
+#[allow(dead_code)]
+pub(crate) mod bundle;
 pub(crate) mod cli;
 pub mod cli_main;
 pub(crate) mod clock;

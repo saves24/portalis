@@ -7,18 +7,6 @@ use std::path::Path;
 
 use super::store_paths::{fingerprinted_store_id, store_id};
 use super::types::*;
-use crate::store::plan::StorePlan;
-
-/// Updates the detected runtime capability in an already written manifest.
-pub(crate) fn record_runtime_capability(
-    path: &Path,
-    capability: crate::store::detect::RuntimeCapability,
-) -> Result<()> {
-    let mut manifest = read_manifest_file(path)?;
-    manifest.commands = capability.commands.clone();
-    manifest.runtime_capability = Some(capability);
-    write_manifest_file(path, &manifest)
-}
 
 /// Reads only the runtime policy section from a manifest file, failing loudly
 /// on any problem instead of degrading silently.
@@ -32,67 +20,6 @@ pub(crate) fn read_runtime_policy(path: &std::path::Path) -> Result<super::types
     let envelope: Envelope =
         serde_json::from_slice(&body).context("parsing store manifest runtime policy")?;
     Ok(envelope.runtime)
-}
-
-/// Records the runtime policy in an already written manifest.
-pub(crate) fn record_runtime_policy(
-    path: &std::path::Path,
-    runtime: super::types::RuntimePolicy,
-) -> Result<()> {
-    let mut manifest = read_manifest_file(path)?;
-    manifest.runtime = runtime;
-    write_manifest_file(path, &manifest)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_manifest_at_with_host_payload(
-    path: &std::path::Path,
-    id: &str,
-    archive_sha256: String,
-    entry: Option<String>,
-    host_entry: Option<String>,
-    plan: &StorePlan,
-    _active: bool,
-    payload_cas: bool,
-) -> Result<()> {
-    write_manifest_at_with_payload_and_fingerprint(
-        path,
-        id,
-        archive_sha256,
-        entry,
-        host_entry,
-        plan,
-        payload_cas,
-        Some(crate::store::plan::plan_fingerprint(plan)),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_manifest_at_with_payload_and_fingerprint(
-    path: &std::path::Path,
-    id: &str,
-    archive_sha256: String,
-    entry: Option<String>,
-    host_entry: Option<String>,
-    plan: &StorePlan,
-    payload_cas: bool,
-    plan_fingerprint: Option<String>,
-) -> Result<()> {
-    write_manifest_file(
-        path,
-        &Manifest {
-            id: id.to_string(),
-            archive_sha256,
-            entry,
-            commands: Vec::new(),
-            host_entry,
-            plan: plan.clone(),
-            runtime_capability: None,
-            payload_cas,
-            plan_fingerprint,
-            runtime: Default::default(),
-        },
-    )
 }
 
 fn expected_layout_owner() -> u32 {
@@ -190,7 +117,7 @@ fn ensure_manifest_parent(path: &std::path::Path) -> Result<()> {
     validate_manifest_parent(path)
 }
 
-pub(super) fn write_manifest_file(path: &std::path::Path, manifest: &Manifest) -> Result<()> {
+pub(crate) fn write_manifest_file(path: &std::path::Path, manifest: &Manifest) -> Result<()> {
     let body = serde_json::to_vec_pretty(manifest).context("serializing the store manifest")?;
     ensure_manifest_parent(path)?;
     let temporary = write_manifest_temp(path, &body)?;

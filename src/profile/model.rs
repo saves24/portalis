@@ -30,10 +30,37 @@ pub(crate) struct ProfileMember {
 pub(crate) struct ProfileManifest {
     pub(crate) schema: u32,
     pub(crate) profile: String,
-    pub(crate) scope: String,
     pub(crate) generation: u64,
     pub(crate) created_at: u64,
     pub(crate) members: Vec<ProfileMember>,
+}
+
+impl ProfileManifest {
+    /// Checks the manifest belongs to the expected profile and generation.
+    pub(crate) fn validate_identity(
+        &self,
+        manifest_path: &Path,
+        expected_profile: &str,
+        expected_generation: u64,
+    ) -> Result<()> {
+        if self.profile != expected_profile {
+            bail!(
+                "manifest {} belongs to profile {}, not {}",
+                manifest_path.display(),
+                self.profile,
+                expected_profile
+            );
+        }
+        if self.generation != expected_generation {
+            bail!(
+                "manifest {} records generation {}, not {}",
+                manifest_path.display(),
+                self.generation,
+                expected_generation
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Root directory holding all profile trees.
@@ -66,18 +93,13 @@ pub(crate) fn manifest_path_in_generation(dir: &Path) -> PathBuf {
     dir.join("manifest.json")
 }
 
-/// Profile name (and scope label) for the given paths.
+/// Profile name for the given paths.
 pub(crate) fn profile_name(paths: &Paths) -> String {
     if paths.is_user() {
         "user".to_string()
     } else {
         "system".to_string()
     }
-}
-
-/// Scope label for the given paths.
-pub(crate) fn scope(paths: &Paths) -> String {
-    profile_name(paths)
 }
 
 /// Current Unix time in seconds.

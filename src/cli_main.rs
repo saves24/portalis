@@ -103,6 +103,12 @@ fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<b
             crate::store::clean::clean(paths, *yes, lock.as_ref())?;
             Ok(true)
         }
+        ProfileCommand::Export { .. } => {
+            bail!("bundle export is disabled: the bundle feature is not complete")
+        }
+        ProfileCommand::Import { .. } => {
+            bail!("bundle import is disabled: the bundle feature is not complete")
+        }
         ProfileCommand::Install { targets } => {
             if !targets.iter().all(|target| {
                 crate::commands::install::is_store_archive(std::path::Path::new(target.as_str()))
@@ -175,6 +181,7 @@ fn user_command_writes(command: Option<&Commands>) -> bool {
         Some(
             ProfileCommand::Install { .. }
             | ProfileCommand::Upgrade { .. }
+            | ProfileCommand::Import { .. }
             | ProfileCommand::Remove { .. }
             | ProfileCommand::Rollback { .. }
             | ProfileCommand::Use { .. }
@@ -202,6 +209,25 @@ fn run(cli: Cli) -> Result<()> {
     }
     let paths = Paths::detect()?;
     paths.validate()?;
+    // bundle feature is unfinished: the commands stay hidden and disabled for
+    // now, but the internal bundle implementation is kept for later reuse
+    match command_profile(cli.command.as_ref()) {
+        Some(ProfileCommand::Export { .. }) => {
+            bail!("bundle export is disabled: the bundle feature is not complete")
+        }
+        Some(ProfileCommand::Import { .. }) => {
+            bail!("bundle import is disabled: the bundle feature is not complete")
+        }
+        Some(ProfileCommand::Install { targets })
+            if targets.iter().any(|target| {
+                target.ends_with(".portalis-bundle")
+                    || crate::bundle::is_bundle_archive(std::path::Path::new(target))
+            }) =>
+        {
+            bail!("bundle import is disabled: the bundle feature is not complete")
+        }
+        _ => {}
+    }
     if paths.is_user() {
         say!("user scope ({})", paths.display_root().display());
         if user_command_writes(cli.command.as_ref()) && !paths.is_initialized() {

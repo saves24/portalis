@@ -56,12 +56,9 @@ pub(super) fn create_host_dir_safe(paths: &Paths, host: &Path) -> Result<bool> {
 }
 
 pub(crate) fn managed_dir_key(paths: &Paths, key: &str) -> String {
-    let path = Path::new(key);
-    if path.starts_with(&paths.root) {
-        key.to_string()
-    } else {
-        paths.under_path(path).to_string_lossy().into_owned()
-    }
+    managed_dir_host_path(paths, key)
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub(super) fn managed_dir_host_path(paths: &Paths, key: &str) -> PathBuf {

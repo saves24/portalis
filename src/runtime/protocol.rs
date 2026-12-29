@@ -31,6 +31,28 @@ pub struct RuntimePermissions {
     pub runtime_dir: bool,
 }
 
+/// Runtime policy shared by the store manifest and pstratum config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePolicy {
+    #[serde(default = "default_network")]
+    pub network: bool,
+    #[serde(flatten)]
+    pub permissions: RuntimePermissions,
+}
+
+impl Default for RuntimePolicy {
+    fn default() -> Self {
+        Self {
+            network: default_network(),
+            permissions: RuntimePermissions::default(),
+        }
+    }
+}
+
+pub fn default_network() -> bool {
+    true
+}
+
 // Shared with the pstratum binary (included via #[path]).
 /// Persistent identity record for one pstratum-supervised run.
 #[derive(Debug, Clone, Serialize, Deserialize)]

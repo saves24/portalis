@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 
+use crate::paths::Paths;
+
 mod apply;
 pub(super) use apply::{cleanup_for_empty_profile, sync};
-
 mod desired;
 use desired::*;
 mod health;
@@ -22,9 +23,14 @@ use dirs::*;
 
 pub(crate) struct Desired {
     host: PathBuf,
-    host_name: String,
     target: PathBuf,
     launcher: Option<Vec<u8>>,
+}
+
+impl Desired {
+    pub(crate) fn host_path(&self, paths: &Paths) -> PathBuf {
+        paths.under_path(&self.host)
+    }
 }
 
 pub(crate) struct DesiredTree {

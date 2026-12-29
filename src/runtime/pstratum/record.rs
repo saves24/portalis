@@ -1,6 +1,6 @@
 //! Run record construction and persistence for supervised processes.
 
-use super::protocol::{boot_id, now_ms, RunRecord, RuntimePermissions};
+use super::protocol::{boot_id, default_network, now_ms, RunRecord, RuntimePermissions};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -31,10 +31,6 @@ pub struct PstratumConfig {
     pub network: bool,
     #[serde(flatten)]
     pub permissions: RuntimePermissions,
-}
-
-fn default_network() -> bool {
-    true
 }
 
 /// Returns the stable directory key for one store root under `/run/portalis/views`.

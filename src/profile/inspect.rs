@@ -199,11 +199,8 @@ pub(crate) fn inspect(paths: &Paths) -> Result<Vec<ProfileHealth>> {
             };
 
             if let Some(manifest) = manifest {
-                if manifest.profile != name {
-                    problems.push(format!(
-                        "manifest profile {} does not match profile directory {name}",
-                        manifest.profile
-                    ));
+                if let Err(err) = manifest.validate_identity(&manifest_path, &name, n) {
+                    problems.push(err.to_string());
                 }
 
                 // Every member store_id must exist in the store.

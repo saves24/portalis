@@ -122,7 +122,6 @@ pub(crate) fn desired_tree(paths: &Paths, tree_root: &Path) -> Result<DesiredTre
             };
             tree.links.push(Desired {
                 host: host_dir.join(&rel_name),
-                host_name: rel_name,
                 target: path,
                 launcher,
             });

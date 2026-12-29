@@ -13,7 +13,7 @@ use crate::util::WriteLock;
 use super::super::model::{
     current_generation, current_path, generation_dir, generations_dir, list_generations,
     manifest_path_in_generation, now_unix, profile_dir, profile_name, profiles_root,
-    read_current_manifest, scope, write_manifest, ProfileManifest, ProfileMember, PROFILE_SCHEMA,
+    read_current_manifest, write_manifest, ProfileManifest, ProfileMember, PROFILE_SCHEMA,
 };
 use super::super::tree::build_tree;
 use super::generation_target;
@@ -70,7 +70,9 @@ pub(super) fn activate_and_sync(
 }
 
 /// Sidecar marker recording a host sync that failed after host integration
-/// took effect; its presence forces a full host sync on the next run.
+/// took effect; the current sync_host_state always runs the full sync
+/// sequence, and the marker is removed only after every sync stage in the
+/// current run succeeds.
 const HOST_SYNC_PENDING: &str = "host-sync-pending";
 
 fn host_sync_pending_path(paths: &Paths) -> PathBuf {
@@ -79,9 +81,9 @@ fn host_sync_pending_path(paths: &Paths) -> PathBuf {
 
 /// Syncs host links, host integration, /var directories, and /etc defaults.
 ///
-/// When a `host-sync-pending` marker exists, the full sync sequence below is
-/// always executed (never skipped by cached/unchanged paths) and the marker
-/// is removed only after the whole sequence succeeds.
+/// The full sync sequence below is always executed (never skipped by
+/// cached/unchanged paths); when a `host-sync-pending` marker exists it is
+/// removed only after every sync stage in the current run succeeds.
 pub(super) fn sync_host_state(paths: &Paths, old_generation: Option<u64>) -> Result<()> {
     let pending_marker = host_sync_pending_path(paths);
     let pending = matches!(
@@ -112,12 +114,16 @@ pub(super) fn sync_host_state(paths: &Paths, old_generation: Option<u64>) -> Res
         }
         return Err(error).context("var directory sync failed");
     }
-    if let Err(error) = crate::profile::host_integration::sync_etc(paths, old_generation) {
-        crate::util::warn(format_args!(
-            "/etc configuration sync failed: {error:#}; continuing"
-        ));
-    }
-    if pending {
+    let etc_ok = match crate::profile::host_integration::sync_etc(paths, old_generation) {
+        Ok(()) => true,
+        Err(error) => {
+            crate::util::warn(format_args!(
+                "/etc configuration sync failed: {error:#}; continuing"
+            ));
+            false
+        }
+    };
+    if pending && etc_ok {
         if let Err(error) = crate::profile::state::remove_state_file(&pending_marker) {
             crate::util::warn(format_args!(
                 "failed to remove {HOST_SYNC_PENDING} marker: {error:#}"
@@ -437,7 +443,6 @@ fn build_generation(
     let manifest = ProfileManifest {
         schema: PROFILE_SCHEMA,
         profile: name.to_string(),
-        scope: scope(paths),
         generation,
         created_at: now_unix(),
         members,

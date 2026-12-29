@@ -74,22 +74,7 @@ pub(crate) fn switch_generation(paths: &Paths, generation: u64, _lock: &WriteLoc
         bail!("generation directory {} does not exist", dir.display());
     }
     let manifest = read_manifest(&manifest_path_in_generation(&dir))?;
-    if manifest.profile != name {
-        bail!(
-            "manifest {} belongs to profile {}, not {}",
-            dir.display(),
-            manifest.profile,
-            name
-        );
-    }
-    if manifest.generation != generation {
-        bail!(
-            "manifest {} records generation {}, not {}",
-            dir.display(),
-            manifest.generation,
-            generation
-        );
-    }
+    manifest.validate_identity(&manifest_path_in_generation(&dir), &name, generation)?;
 
     // Reject a generation whose member stores were removed.
     let entries = crate::store::layout::list_entries_strict(paths)?;
@@ -126,22 +111,7 @@ pub(crate) fn repair_current(paths: &Paths, _lock: &WriteLock) -> Result<u64> {
         current_generation(paths, &name).context("no current profile generation exists")?;
     let dir = generation_dir(paths, &name, current);
     let manifest = read_manifest(&manifest_path_in_generation(&dir))?;
-    if manifest.profile != name {
-        bail!(
-            "manifest {} belongs to profile {}, not {}",
-            dir.display(),
-            manifest.profile,
-            name
-        );
-    }
-    if manifest.generation != current {
-        bail!(
-            "manifest {} records generation {}, not {}",
-            dir.display(),
-            manifest.generation,
-            current
-        );
-    }
+    manifest.validate_identity(&manifest_path_in_generation(&dir), &name, current)?;
     activation::rebuild_generation_tree(paths, &name, current, &manifest)?;
     activation::reconcile_host_state(paths)?;
     let health = super::inspect::inspect(paths)?;

@@ -15,7 +15,6 @@ mod fingerprint;
 mod merge;
 mod resolve;
 mod symlink;
-
 use entries::*;
 pub(crate) use entries::{is_host_identity_target, normalized_symlink_target};
 pub(crate) use fingerprint::plan_fingerprint;

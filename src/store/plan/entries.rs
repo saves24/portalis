@@ -4,7 +4,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use super::symlink::canonical_usrmerge_target;
-
 use super::{PlanEntry, PlanEntryKind, PlanEntryOrigin};
 
 pub(crate) fn normalized_symlink_target(link: &str, target: &str) -> String {

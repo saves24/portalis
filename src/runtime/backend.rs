@@ -8,7 +8,6 @@ use crate::paths::Paths;
 mod apparmor;
 mod pstratum;
 mod runtime;
-
 pub(crate) use apparmor::*;
 pub(crate) use pstratum::*;
 pub(crate) use runtime::*;

@@ -27,6 +27,17 @@ fn host_link_state_version() -> u32 {
     HOST_LINK_STATE_VERSION
 }
 
+impl HostLinkState {
+    pub(crate) fn cleared(previous: &HostLinkState) -> Self {
+        Self {
+            version: HOST_LINK_STATE_VERSION,
+            skipped: previous.skipped.clone(),
+            managed_dirs: BTreeSet::new(),
+            selinux_modules: previous.selinux_modules.clone(),
+        }
+    }
+}
+
 impl Default for HostLinkState {
     fn default() -> Self {
         Self {
@@ -38,11 +49,42 @@ impl Default for HostLinkState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SkipKind {
+    ExistingFile,
+    ForeignSymlink,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct SkippedLink {
-    pub(super) kind: String, // "existing_file" | "foreign_symlink"
+    pub(super) kind: SkipKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) target: Option<String>,
+}
+
+impl SkippedLink {
+    pub(crate) fn existing_file() -> Self {
+        Self {
+            kind: SkipKind::ExistingFile,
+            target: None,
+        }
+    }
+
+    pub(crate) fn foreign_symlink(target: String) -> Self {
+        Self {
+            kind: SkipKind::ForeignSymlink,
+            target: Some(target),
+        }
+    }
+
+    pub(crate) fn matches_existing_file(&self) -> bool {
+        self.kind == SkipKind::ExistingFile
+    }
+
+    pub(crate) fn matches_foreign_symlink(&self, target: &str) -> bool {
+        self.kind == SkipKind::ForeignSymlink && self.target.as_deref() == Some(target)
+    }
 }
 
 pub(crate) fn state_path(paths: &Paths, name: &str) -> PathBuf {

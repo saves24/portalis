@@ -16,4 +16,5 @@ pub(crate) use generation::{
     sync_after_store_change_with, wipe_generations,
 };
 pub(crate) use inspect::{inspect, integrity_problems, recover};
+pub(crate) use model::{profile_name, read_current_manifest};
 pub(crate) use var_dirs::{cleanup_empty_profile, cleanup_unused, read_skipped};

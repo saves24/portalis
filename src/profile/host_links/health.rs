@@ -29,7 +29,7 @@ pub(crate) fn health_problems(paths: &Paths) -> Result<Vec<String>> {
 
     let mut problems = Vec::new();
     for want in &desired {
-        let host = paths.under_path(&want.host);
+        let host = want.host_path(paths);
         let host_key = host.to_string_lossy().into_owned();
         if let Some(expected) = &want.launcher {
             let meta = match fs::symlink_metadata(&host) {
@@ -53,8 +53,7 @@ pub(crate) fn health_problems(paths: &Paths) -> Result<Vec<String>> {
                 if state
                     .skipped
                     .get(&host_key)
-                    .map(|s| s.kind == "existing_file")
-                    .unwrap_or(false)
+                    .is_some_and(|s| s.matches_existing_file())
                 {
                     continue;
                 }
@@ -85,8 +84,7 @@ pub(crate) fn health_problems(paths: &Paths) -> Result<Vec<String>> {
                 && state
                     .skipped
                     .get(&host_key)
-                    .map(|s| s.kind == "existing_file")
-                    .unwrap_or(false)
+                    .is_some_and(|s| s.matches_existing_file())
             {
                 continue;
             }
@@ -100,10 +98,7 @@ pub(crate) fn health_problems(paths: &Paths) -> Result<Vec<String>> {
             if state
                 .skipped
                 .get(&host_key)
-                .map(|s| {
-                    s.kind == "foreign_symlink" && s.target.as_deref() == Some(actual_str.as_str())
-                })
-                .unwrap_or(false)
+                .is_some_and(|s| s.matches_foreign_symlink(&actual_str))
             {
                 continue;
             }

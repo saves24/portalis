@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::paths::Paths;
+
 use super::Desired;
 
 pub(super) const STORE_DROP_IN_NAME: &str = "10-portalis-exec-paths.conf";
@@ -31,24 +33,26 @@ pub(super) fn unit_has_noexec_paths(path: &Path) -> bool {
 
 pub(super) fn systemd_store_drop_ins(
     profile_root: &Path,
-    actual_desired: &[Desired],
+    paths: &Paths,
+    desired: &[Desired],
 ) -> BTreeMap<PathBuf, String> {
     let content = store_drop_in_content();
     let mut expected = BTreeMap::new();
-    for want in actual_desired {
-        let Ok(rel) = want.host.strip_prefix("/usr/lib/systemd/system") else {
+    for want in desired {
+        let host = want.host_path(paths);
+        let Ok(rel) = host.strip_prefix("/usr/lib/systemd/system") else {
             continue;
         };
         if rel.extension().is_none_or(|ext| ext != "service") {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&want.host) else {
+        let Ok(meta) = fs::symlink_metadata(&host) else {
             continue;
         };
         if !meta.file_type().is_symlink() {
             continue;
         }
-        let Ok(link) = fs::read_link(&want.host) else {
+        let Ok(link) = fs::read_link(&host) else {
             continue;
         };
         if !link.starts_with(profile_root) || !unit_has_noexec_paths(&want.target) {
@@ -65,10 +69,11 @@ pub(super) fn systemd_store_drop_ins(
 
 pub(crate) fn sync_systemd_store_drop_ins(
     profile_root: &Path,
-    actual_desired: &[Desired],
+    paths: &Paths,
+    desired: &[Desired],
 ) -> Result<bool> {
     use std::os::unix::fs::PermissionsExt;
-    let expected = systemd_store_drop_ins(profile_root, actual_desired);
+    let expected = systemd_store_drop_ins(profile_root, paths, desired);
     let mut changed = false;
     for (path, content) in &expected {
         let Some(dir) = path.parent() else {

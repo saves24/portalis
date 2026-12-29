@@ -60,7 +60,6 @@ pub fn validate_at(recipe: &Recipe, outcome: &BuildOutcome, target_root: &Path) 
     for file in &outcome.manifest.files {
         validate_path(&file.path)?;
         validate_sensitive_path(&file.path, Some(&recipe.package.name))?;
-        validate_privileged(recipe, file)?;
         if let Some(target) = &file.link {
             validate_link(
                 &file.path,
@@ -146,10 +145,6 @@ fn validate_path_components(path: &str) -> Result<()> {
             _ => bail!("manifest path has an invalid component: {path}"),
         }
     }
-    Ok(())
-}
-
-fn validate_privileged(_recipe: &Recipe, _file: &crate::recipe::ManifestFile) -> Result<()> {
     Ok(())
 }
 

@@ -40,6 +40,24 @@ pub(crate) enum ProfileCommand {
         #[arg(value_name = "ARCHIVE", required = true)]
         targets: Vec<String>,
     },
+    /// Export a piece of software and its dependency closure as a bundle
+    ///
+    /// Unfinished bundle export (hidden and disabled until mature).
+    #[command(hide = true)]
+    Export {
+        #[arg(value_name = "SOFTWARE")]
+        software: String,
+        #[arg(long, value_name = "PATH")]
+        output: Option<String>,
+    },
+    /// Import a bundle archive and activate its stores
+    ///
+    /// Unfinished bundle import (hidden and disabled until mature).
+    #[command(hide = true)]
+    Import {
+        #[arg(value_name = "BUNDLE")]
+        bundle: String,
+    },
     /// Upgrade one or more packages from archives
     Upgrade {
         #[arg(value_name = "ARCHIVE", required = true)]

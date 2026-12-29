@@ -19,48 +19,46 @@ use crate::profile::model::{current_path, profile_dir, profile_name};
 
 pub(crate) fn ensure_links(
     profile_root: &Path,
+    paths: &Paths,
     desired: &[Desired],
 ) -> Result<(bool, BTreeMap<String, SkippedLink>)> {
     let mut changed = false;
     let mut skipped = BTreeMap::new();
     for want in desired {
+        let host = want.host_path(paths);
         if let Some(launcher) = &want.launcher {
-            match fs::symlink_metadata(&want.host) {
+            match fs::symlink_metadata(&host) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
-                        let existing = fs::read_link(&want.host)
-                            .with_context(|| format!("reading symlink {}", want.host.display()))?;
+                        let existing = fs::read_link(&host)
+                            .with_context(|| format!("reading symlink {}", host.display()))?;
                         if existing.starts_with(profile_root) {
                             // Old-version owned link: replace with a real launcher file.
-                            write_container_launcher(&want.host, launcher)?;
+                            write_container_launcher(&host, launcher)?;
                             changed = true;
                         } else {
                             skipped.insert(
-                                want.host.to_string_lossy().into_owned(),
-                                SkippedLink {
-                                    kind: "foreign_symlink".into(),
-                                    target: Some(existing.to_string_lossy().into_owned()),
-                                },
+                                host.to_string_lossy().into_owned(),
+                                SkippedLink::foreign_symlink(
+                                    existing.to_string_lossy().into_owned(),
+                                ),
                             );
                         }
                         continue;
                     }
                     if meta.is_file() {
-                        if is_container_launcher(&want.host) || is_legacy_launcher(&want.host) {
-                            let existing = fs::read(&want.host)
-                                .with_context(|| format!("reading {}", want.host.display()))?;
+                        if is_container_launcher(&host) || is_legacy_launcher(&host) {
+                            let existing = fs::read(&host)
+                                .with_context(|| format!("reading {}", host.display()))?;
                             if existing == *launcher {
                                 continue;
                             }
-                            write_container_launcher(&want.host, launcher)?;
+                            write_container_launcher(&host, launcher)?;
                             changed = true;
                         } else {
                             skipped.insert(
-                                want.host.to_string_lossy().into_owned(),
-                                SkippedLink {
-                                    kind: "existing_file".into(),
-                                    target: None,
-                                },
+                                host.to_string_lossy().into_owned(),
+                                SkippedLink::existing_file(),
                             );
                         }
                         continue;
@@ -69,76 +67,67 @@ pub(crate) fn ensure_links(
                     continue;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(parent) = want.host.parent() {
+                    if let Some(parent) = host.parent() {
                         fs::create_dir_all(parent)
                             .with_context(|| format!("creating {}", parent.display()))?;
                     }
-                    write_container_launcher(&want.host, launcher)?;
+                    write_container_launcher(&host, launcher)?;
                     changed = true;
                 }
                 Err(error) => {
-                    return Err(error).with_context(|| format!("reading {}", want.host.display()));
+                    return Err(error).with_context(|| format!("reading {}", host.display()));
                 }
             }
             continue;
         }
-        match fs::symlink_metadata(&want.host) {
+        match fs::symlink_metadata(&host) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    let existing = fs::read_link(&want.host)
-                        .with_context(|| format!("reading symlink {}", want.host.display()))?;
+                    let existing = fs::read_link(&host)
+                        .with_context(|| format!("reading symlink {}", host.display()))?;
                     if existing == want.target {
                         continue;
                     }
                     if existing.starts_with(profile_root) {
                         // Replace only links owned by this profile.
-                        crate::util::replace_symlink_atomic(want.target.as_os_str(), &want.host)?;
+                        crate::util::replace_symlink_atomic(want.target.as_os_str(), &host)?;
                         changed = true;
                     } else {
                         // Foreign paths are never replaced.
                         skipped.insert(
-                            want.host.to_string_lossy().into_owned(),
-                            SkippedLink {
-                                kind: "foreign_symlink".into(),
-                                target: Some(existing.to_string_lossy().into_owned()),
-                            },
+                            host.to_string_lossy().into_owned(),
+                            SkippedLink::foreign_symlink(existing.to_string_lossy().into_owned()),
                         );
                         continue;
                     }
-                } else if is_legacy_launcher(&want.host) {
+                } else if is_legacy_launcher(&host) {
                     skipped.insert(
-                        want.host.to_string_lossy().into_owned(),
-                        SkippedLink {
-                            kind: "existing_file".into(),
-                            target: None,
-                        },
+                        host.to_string_lossy().into_owned(),
+                        SkippedLink::existing_file(),
                     );
                     continue;
                 } else {
                     // Foreign regular file: never clobber.
                     if meta.file_type().is_file() {
                         skipped.insert(
-                            want.host.to_string_lossy().into_owned(),
-                            SkippedLink {
-                                kind: "existing_file".into(),
-                                target: None,
-                            },
+                            host.to_string_lossy().into_owned(),
+                            SkippedLink::existing_file(),
                         );
                     }
                     continue;
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(parent) = want.host.parent() {
+                if let Some(parent) = host.parent() {
                     fs::create_dir_all(parent)
                         .with_context(|| format!("creating {}", parent.display()))?;
                 }
-                symlink(&want.target, &want.host)
-                    .with_context(|| format!("creating symlink {}", want.host.display()))?;
+                symlink(&want.target, &host)
+                    .with_context(|| format!("creating symlink {}", host.display()))?;
                 changed = true;
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("reading {}", want.host.display()));
+                return Err(error).with_context(|| format!("reading {}", host.display()));
             }
         }
     }
@@ -146,7 +135,7 @@ pub(crate) fn ensure_links(
     if !skipped.is_empty() {
         let existing_files = skipped
             .values()
-            .filter(|link| link.kind == "existing_file")
+            .filter(|link| link.matches_existing_file())
             .count();
         let foreign_symlinks = skipped.len() - existing_files;
         crate::util::warn(format_args!(
@@ -243,20 +232,22 @@ pub(crate) fn cleanup_stale(
         {
             continue;
         }
-        let mut desired_names: std::collections::HashSet<String> = desired
-            .iter()
-            .filter(|want| want.host.starts_with(&host_dir))
-            .filter_map(|want| want.host.strip_prefix(&host_dir).ok())
-            .map(|rel| rel.to_string_lossy().into_owned())
-            .collect();
+        let mut desired_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for want in desired {
+            let host = want.host_path(paths);
+            if let Ok(rel) = host.strip_prefix(&host_dir) {
+                desired_names.insert(rel.to_string_lossy().into_owned());
+            }
+        }
         // Also account for desired links reached through host directory
         // aliases/symlinks (e.g. /usr/sbin -> /usr/bin): canonicalize the
         // parent and treat the resulting physical path as desired too.
         for want in desired {
-            let Some(parent) = want.host.parent() else {
+            let host = want.host_path(paths);
+            let Some(parent) = host.parent() else {
                 continue;
             };
-            let Some(name) = want.host.file_name() else {
+            let Some(name) = host.file_name() else {
                 continue;
             };
             let Ok(canonical_parent) = fs::canonicalize(parent) else {
@@ -304,6 +295,20 @@ pub(crate) fn sync(paths: &Paths) -> Result<HostLinkSnapshot> {
     sync_in(paths)
 }
 
+fn clear_without_tree(
+    paths: &Paths,
+    name: &str,
+    profile_root: &Path,
+    logical_dirs: &[&str],
+    previous_managed_dirs: &BTreeSet<String>,
+    previous_state: &HostLinkState,
+) -> Result<()> {
+    cleanup_stale(logical_dirs, paths, profile_root, &[])?;
+    cleanup_stale_host_dirs(paths, previous_managed_dirs, &[])?;
+    save_state_if_changed(paths, name, &HostLinkState::cleared(previous_state))?;
+    Ok(())
+}
+
 pub(crate) fn sync_in(paths: &Paths) -> Result<HostLinkSnapshot> {
     let name = profile_name(paths);
     let profile_root = profile_dir(paths, &name);
@@ -324,50 +329,38 @@ pub(crate) fn sync_in(paths: &Paths) -> Result<HostLinkSnapshot> {
     let current = match fs::metadata(&current_link) {
         Ok(current) => current,
         Err(_) => {
-            cleanup_stale(&logical_dirs, paths, &profile_root, &[])?;
-            cleanup_stale_host_dirs(paths, &previous_managed_dirs, &[])?;
-            save_state_if_changed(
+            clear_without_tree(
                 paths,
                 &name,
-                &HostLinkState {
-                    version: HOST_LINK_STATE_VERSION,
-                    skipped: previous_state.skipped,
-                    managed_dirs: BTreeSet::new(),
-                    selinux_modules: previous_state.selinux_modules,
-                },
+                &profile_root,
+                &logical_dirs,
+                &previous_managed_dirs,
+                &previous_state,
             )?;
             return Ok(HostLinkSnapshot::default());
         }
     };
     if !current.is_dir() {
-        cleanup_stale(&logical_dirs, paths, &profile_root, &[])?;
-        cleanup_stale_host_dirs(paths, &previous_managed_dirs, &[])?;
-        save_state_if_changed(
+        clear_without_tree(
             paths,
             &name,
-            &HostLinkState {
-                version: HOST_LINK_STATE_VERSION,
-                skipped: previous_state.skipped,
-                managed_dirs: BTreeSet::new(),
-                selinux_modules: previous_state.selinux_modules,
-            },
+            &profile_root,
+            &logical_dirs,
+            &previous_managed_dirs,
+            &previous_state,
         )?;
         return Ok(HostLinkSnapshot::default());
     }
 
     let tree_root = current_link.join("sw");
     if !tree_root.is_dir() {
-        cleanup_stale(&logical_dirs, paths, &profile_root, &[])?;
-        cleanup_stale_host_dirs(paths, &previous_managed_dirs, &[])?;
-        save_state_if_changed(
+        clear_without_tree(
             paths,
             &name,
-            &HostLinkState {
-                version: HOST_LINK_STATE_VERSION,
-                skipped: previous_state.skipped,
-                managed_dirs: BTreeSet::new(),
-                selinux_modules: previous_state.selinux_modules,
-            },
+            &profile_root,
+            &logical_dirs,
+            &previous_managed_dirs,
+            &previous_state,
         )?;
         return Ok(HostLinkSnapshot::default());
     }
@@ -376,44 +369,35 @@ pub(crate) fn sync_in(paths: &Paths) -> Result<HostLinkSnapshot> {
     let (_dirs_changed, managed_dirs) =
         sync_host_dirs(paths, &desired_tree.dirs, &previous_managed_dirs)?;
 
-    let mut actual_desired: Vec<Desired> = Vec::with_capacity(desired_tree.links.len());
-    for want in &desired_tree.links {
-        actual_desired.push(Desired {
-            host: paths.under_path(&want.host),
-            host_name: want.host_name.clone(),
-            target: want.target.clone(),
-            launcher: want.launcher.clone(),
-        });
-    }
-
     // Detect multiple desired links resolving to the same actual host path
     // (e.g. sw/bin/foo and sw/sbin/foo both mapping to the same host file)
     // with different targets, which would make linking non-deterministic.
     {
         let mut seen: BTreeMap<PathBuf, &Desired> = BTreeMap::new();
-        for want in &actual_desired {
-            if let Some(previous) = seen.get(&want.host) {
+        for want in &desired_tree.links {
+            let host = want.host_path(paths);
+            if let Some(previous) = seen.get(&host) {
                 if previous.target != want.target {
                     bail!(
                         "multiple package paths map to the same host path {}: {} and {} have different targets; cannot link them deterministically",
-                        want.host.display(),
+                        host.display(),
                         previous.target.display(),
                         want.target.display()
                     );
                 }
             } else {
-                seen.insert(want.host.clone(), want);
+                seen.insert(host, want);
             }
         }
     }
 
-    let (links_changed, skipped) = ensure_links(&profile_root, &actual_desired)?;
+    let (links_changed, skipped) = ensure_links(&profile_root, paths, &desired_tree.links)?;
 
-    let cleaned = cleanup_stale(&logical_dirs, paths, &profile_root, &actual_desired)?;
+    let cleaned = cleanup_stale(&logical_dirs, paths, &profile_root, &desired_tree.links)?;
     let dirs_cleaned = cleanup_stale_host_dirs(paths, &previous_managed_dirs, &desired_tree.dirs)?;
 
     let drop_in_changed = if paths.root == Path::new("/") && !paths.is_user() {
-        sync_systemd_store_drop_ins(&profile_root, &actual_desired)?
+        sync_systemd_store_drop_ins(&profile_root, paths, &desired_tree.links)?
     } else {
         false
     };
@@ -434,9 +418,11 @@ pub(crate) fn sync_in(paths: &Paths) -> Result<HostLinkSnapshot> {
         Path::new("/usr/lib/systemd/system"),
         Path::new("/usr/lib/systemd/user"),
     ];
-    let systemd_units_linked = actual_desired
-        .iter()
-        .any(|want| systemd_dirs.iter().any(|dir| want.host.starts_with(dir)));
+    let systemd_units_linked = desired_tree.links.iter().any(|want| {
+        systemd_dirs
+            .iter()
+            .any(|dir| want.host_path(paths).starts_with(dir))
+    });
     // A generation switch may leave the host links unchanged (stable
     // `current/sw` targets) yet still change which units are active, so
     // reload whenever systemd unit links are involved.
@@ -448,9 +434,10 @@ pub(crate) fn sync_in(paths: &Paths) -> Result<HostLinkSnapshot> {
 
     let sysusers_dir = Path::new("/usr/lib/sysusers.d");
     if (links_changed || cleaned || dirs_cleaned)
-        && actual_desired
+        && desired_tree
+            .links
             .iter()
-            .any(|want| want.host.starts_with(sysusers_dir))
+            .any(|want| want.host_path(paths).starts_with(sysusers_dir))
     {
         crate::util::note(
             "note: sysusers.d unit linked; systemd-sysusers is applied during activation when available",

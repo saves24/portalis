@@ -281,25 +281,29 @@ fn record_etc_state_hash(
     }
 }
 
-pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()> {
-    if !paths.allows_host_integration() {
-        return Ok(());
+fn read_source_verified(candidate: &EtcCandidate, expected_sha256: &str) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(&candidate.source)
+        .with_context(|| format!("reading source {}", candidate.source.display()))?;
+    let actual = crate::util::sha256_bytes(&bytes);
+    if actual != expected_sha256 {
+        bail!(
+            "store source {} changed after planning (sha256 {}, expected {})",
+            candidate.source.display(),
+            actual,
+            expected_sha256
+        );
     }
-    let etc_root = paths.under_path(Path::new("/etc"));
-    match fs::symlink_metadata(&etc_root) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-        _ => return Ok(()),
-    }
-    let name = profile_name(paths);
-    let state_path = etc_state_path(paths, &name);
-    let mut etc_state = load_etc_state(&state_path);
-    let Some(manifest) = read_current_manifest(paths, &name)? else {
-        return Ok(());
-    };
-    let entries = list_entries(paths)?;
+    Ok(bytes)
+}
 
+fn collect_old_etc_values(
+    paths: &Paths,
+    name: &str,
+    entries: &[crate::store::layout::StoreEntry],
+    old_generation: Option<u64>,
+) -> Result<BTreeMap<(String, String), EtcValue>> {
     let old_manifest = old_generation.and_then(|generation| {
-        let dir = generation_dir(paths, &name, generation);
+        let dir = generation_dir(paths, name, generation);
         read_manifest(&manifest_path_in_generation(&dir)).ok()
     });
 
@@ -333,7 +337,13 @@ pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()>
             }
         }
     }
+    Ok(old_values)
+}
 
+fn collect_etc_candidates(
+    entries: &[crate::store::layout::StoreEntry],
+    manifest: &crate::profile::model::ProfileManifest,
+) -> (BTreeMap<String, EtcCandidate>, usize) {
     let mut members: Vec<&crate::profile::model::ProfileMember> = manifest
         .members
         .iter()
@@ -401,12 +411,15 @@ pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()>
             }
         }
     }
+    (candidates, conflicts)
+}
 
-    let mut skipped = 0usize;
-    let mut local_conflicts = 0usize;
-    let mut failed = 0usize;
-    let mut issues: Vec<(String, String)> = Vec::new();
-
+fn apply_etc_directories(
+    paths: &Paths,
+    candidates: &BTreeMap<String, EtcCandidate>,
+    skipped: &mut usize,
+    issues: &mut Vec<(String, String)>,
+) {
     for candidate in candidates
         .values()
         .filter(|candidate| matches!(candidate.kind, EtcKind::Directory))
@@ -416,7 +429,7 @@ pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()>
         {
             Ok(()) => {}
             Err(error) => {
-                skipped += 1;
+                *skipped += 1;
                 issues.push((
                     candidate.target.clone(),
                     format!("failed to apply directory: {error:#}"),
@@ -424,11 +437,39 @@ pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()>
             }
         }
     }
+}
+
+pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()> {
+    if !paths.allows_host_integration() {
+        return Ok(());
+    }
+    let etc_root = paths.under_path(Path::new("/etc"));
+    match fs::symlink_metadata(&etc_root) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        _ => return Ok(()),
+    }
+    let name = profile_name(paths);
+    let state_path = etc_state_path(paths, &name);
+    let mut etc_state = load_etc_state(&state_path);
+    let Some(manifest) = read_current_manifest(paths, &name)? else {
+        return Ok(());
+    };
+    let entries = list_entries(paths)?;
+
+    let old_values = collect_old_etc_values(paths, &name, &entries, old_generation)?;
+    let (candidates, conflicts) = collect_etc_candidates(&entries, &manifest);
+
+    let mut skipped = 0usize;
+    let mut local_conflicts = 0usize;
+    let mut failed = 0usize;
+    let mut issues: Vec<(String, String)> = Vec::new();
+
+    apply_etc_directories(paths, &candidates, &mut skipped, &mut issues);
 
     for candidate in candidates.values() {
         let (old_value, expected_meta, new_bytes, new_link) = match &candidate.kind {
             EtcKind::Directory => continue,
-            EtcKind::File { .. } => {
+            EtcKind::File { sha256 } => {
                 let host = match ensure_etc_parent(paths, &candidate.target) {
                     Ok(host) => host,
                     Err(error) => {
@@ -442,16 +483,13 @@ pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()>
                 };
                 match fs::symlink_metadata(&host) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        let bytes = match fs::read(&candidate.source) {
+                        let bytes = match read_source_verified(candidate, sha256) {
                             Ok(bytes) => bytes,
                             Err(error) => {
                                 failed += 1;
                                 issues.push((
                                     candidate.target.clone(),
-                                    format!(
-                                        "failed to read source {}: {error}",
-                                        candidate.source.display()
-                                    ),
+                                    format!("failed to read source: {error:#}"),
                                 ));
                                 continue;
                             }
@@ -462,7 +500,7 @@ pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()>
                                 &state_path,
                                 &candidate.package,
                                 &candidate.target,
-                                &crate::util::sha256_bytes(&bytes),
+                                sha256,
                             ),
                             Err(error) => {
                                 failed += 1;
@@ -486,16 +524,13 @@ pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()>
                                 continue;
                             }
                         };
-                        let bytes = match fs::read(&candidate.source) {
+                        let bytes = match read_source_verified(candidate, sha256) {
                             Ok(bytes) => bytes,
                             Err(error) => {
                                 failed += 1;
                                 issues.push((
                                     candidate.target.clone(),
-                                    format!(
-                                        "failed to read source {}: {error}",
-                                        candidate.source.display()
-                                    ),
+                                    format!("failed to read source: {error:#}"),
                                 ));
                                 continue;
                             }
@@ -521,7 +556,7 @@ pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()>
                                         &state_path,
                                         &candidate.package,
                                         &candidate.target,
-                                        &crate::util::sha256_bytes(&bytes),
+                                        sha256,
                                     );
                                 }
                                 continue;
@@ -534,7 +569,7 @@ pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()>
                                     &state_path,
                                     &candidate.package,
                                     &candidate.target,
-                                    &crate::util::sha256_bytes(&bytes),
+                                    sha256,
                                 );
                                 continue;
                             }
@@ -564,8 +599,7 @@ pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()>
                             .contains_key(&(candidate.package.clone(), candidate.target.clone()))
                         {
                             local_conflicts += 1;
-                            match fs::read(&candidate.source)
-                                .map_err(anyhow::Error::from)
+                            match read_source_verified(candidate, sha256)
                                 .and_then(|bytes| write_etc_new_default_file(candidate, &host, &bytes))
                             {
                                 Ok(sidecar) => crate::util::warn(format_args!(

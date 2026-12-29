@@ -555,16 +555,12 @@ fn order_store_targets(targets: Vec<String>) -> Vec<String> {
     ordered
 }
 
+/// Installs one ordered batch of store archives (the existing behavior).
 pub(crate) fn install_store_archives(
     paths: &Paths,
     targets: Vec<String>,
     _lock: &WriteLock,
 ) -> Result<()> {
-    install_store_batch(paths, targets, _lock)
-}
-
-/// Installs one ordered batch of store archives (the existing behavior).
-fn install_store_batch(paths: &Paths, targets: Vec<String>, _lock: &WriteLock) -> Result<()> {
     let targets = order_store_targets(targets);
     let preflight = preflight_failures(&targets);
     run_batch(targets, preflight, |target| {
