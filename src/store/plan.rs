@@ -40,6 +40,7 @@ pub(crate) struct Resolution {
     pub(crate) missing: Vec<MissingDependency>,
 }
 
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum PlanEntryKind {
     File { sha256: String },
@@ -322,3 +323,4 @@ pub(crate) fn build_plan(metadata: &PackageMetadata, host: &dyn HostIndex) -> Re
         hardlinks,
     })
 }
+

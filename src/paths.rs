@@ -143,6 +143,7 @@ impl Paths {
         Ok(user_scoped(&home))
     }
 
+
     pub fn new() -> Self {
         Self::detect().expect("determining Portalis scope")
     }
@@ -193,12 +194,6 @@ impl Paths {
     /// staging) are only writable there.
     pub(crate) fn allows_privileged_files(&self) -> bool {
         self.scope == Scope::System
-    }
-
-    /// Reads policy, trusted keys and the signing key from `root`.
-    pub fn with_config_root(mut self, root: impl Into<PathBuf>) -> Self {
-        self.config_root = root.into();
-        self
     }
 
     /// Prepends the configured root to an absolute path inside it.
@@ -336,16 +331,6 @@ impl Paths {
         }
     }
 
-    /// Parent expected by pstratum as PORTALIS_ROOT.
-    pub fn pstratum_root_override(&self) -> Option<PathBuf> {
-        if !self.is_user() {
-            return None;
-        }
-        self.user_data_root
-            .as_ref()
-            .and_then(|root| root.parent())
-            .map(Path::to_path_buf)
-    }
 
     pub fn validate(&self) -> Result<()> {
         if !self.root.is_absolute() {
@@ -407,11 +392,7 @@ impl Paths {
         self.under(RUNTIME_PSTRATUM_VERSION)
     }
 
-    /// Pstratum binary source for the user scope. The fixed runtime copy at
-    /// `self.pstratum()` is the default; `$PORTALIS_PSTRATUM` acts as an
-    /// explicit override and takes precedence when set and non-empty. If the
-    /// fixed copy is missing, a `pstratum` beside the CLI is tried before
-    /// falling back to the fixed path.
+    /// Returns the pstratum binary path for the user scope.
     pub fn pstratum_source(&self) -> PathBuf {
         if self.is_user() {
             if let Some(value) = std::env::var_os("PORTALIS_PSTRATUM").filter(|v| !v.is_empty()) {
@@ -430,10 +411,6 @@ impl Paths {
             }
         }
         self.pstratum()
-    }
-
-    pub fn last_good(&self) -> PathBuf {
-        self.state_dir().join("last-good.json")
     }
 
     pub fn lock_file(&self) -> PathBuf {
@@ -457,11 +434,6 @@ impl Paths {
 
     pub fn host_deps_dir(&self) -> PathBuf {
         self.under(HOST_DEPS_DIR)
-    }
-
-    pub fn operation_journal(&self, label: &str) -> PathBuf {
-        self.journals_dir()
-            .join(format!("{OPERATION_JOURNAL_PREFIX}{label}.jsonl"))
     }
 
     pub fn db_dir(&self) -> PathBuf {
@@ -621,3 +593,5 @@ fn root_from(value: Option<std::ffi::OsString>) -> PathBuf {
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| PathBuf::from("/"))
 }
+
+

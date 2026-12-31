@@ -125,7 +125,7 @@ pub(crate) fn read_package(archive: &Path) -> Result<RpmPackage> {
         .int32_array(TAG_EPOCH)
         .and_then(|values| values.first().copied())
         .unwrap_or(0);
-    if !crate::recipe::valid_package_name(&name) {
+    if crate::recipe::PackageName::parse(&name).is_err() {
         bail!("invalid RPM package name: {name:?}");
     }
     let version = if release.is_empty() {

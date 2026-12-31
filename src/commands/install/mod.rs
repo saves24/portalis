@@ -204,8 +204,7 @@ pub(crate) fn install_dispatch(
     db: &mut db::Db,
     _lock: &WriteLock,
 ) -> Result<()> {
-    // bundle feature is unfinished: the commands stay hidden and disabled for
-    // now, but the internal bundle implementation is kept for later reuse
+    // Bundle commands stay hidden and disabled.
     if targets.iter().any(|target| {
         target.ends_with(".portalis-bundle")
             || crate::bundle::is_bundle_archive(std::path::Path::new(target))
@@ -216,11 +215,8 @@ pub(crate) fn install_dispatch(
     run_batch(targets, preflight, |target| {
         let path = std::path::Path::new(target);
         if crate::bundle::is_bundle_archive(path) {
-            // bundle import stays disabled until the feature matures; internal
-            // bundle implementation is kept for later reuse
-            return Err(anyhow::anyhow!(
-                "bundle import is disabled: the bundle feature is not complete"
-            ));
+            // Bundle import is disabled.
+            return Err(anyhow::anyhow!("bundle import is disabled: the bundle feature is not complete"));
         }
         if is_store_archive(path) {
             install_store_archive(paths, target, _lock)

@@ -32,7 +32,7 @@ pub(super) fn marker_digest_for(marker: &str, recipe_sha: &str) -> Option<String
         return None;
     }
     let digest = crate::archive::marker_digest(marker)?.trim();
-    if digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()) {
+    if crate::util::is_sha256_hex(digest) {
         Some(digest.to_string())
     } else {
         None
@@ -44,7 +44,7 @@ pub(super) fn marker_tree_for(marker: &str, recipe_sha: &str) -> Option<String> 
         return None;
     }
     let digest = crate::archive::marker_tree(marker)?.trim();
-    if digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()) {
+    if crate::util::is_sha256_hex(digest) {
         Some(digest.to_string())
     } else {
         None

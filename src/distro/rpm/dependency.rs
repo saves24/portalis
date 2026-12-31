@@ -50,7 +50,7 @@ pub(super) fn parse_require(line: &str) -> Option<Dependency> {
         let package = line.split_whitespace().next().unwrap_or(line);
         if !package.starts_with("user(")
             && !package.starts_with("group(")
-            && !crate::recipe::valid_package_name(package)
+            && crate::recipe::PackageName::parse(package).is_err()
         {
             return None;
         }

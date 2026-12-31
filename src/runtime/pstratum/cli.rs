@@ -45,7 +45,9 @@ pub(crate) fn read_config(path: &str) -> Result<PstratumConfig> {
         let owner = metadata.uid();
         let real_uid = unsafe { libc::getuid() };
         if owner != 0 && owner != real_uid {
-            bail!("pstratum configuration is owned by an untrusted uid: {path} (uid {owner})");
+            bail!(
+                "pstratum configuration is owned by an untrusted uid: {path} (uid {owner})"
+            );
         }
         if file_type.is_file() && metadata.len() > MAX_CONFIG {
             bail!("pstratum configuration is larger than {MAX_CONFIG} bytes");

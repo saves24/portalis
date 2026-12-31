@@ -153,3 +153,4 @@ fn os_release_ids(text: &str) -> Vec<String> {
     }
     ids
 }
+

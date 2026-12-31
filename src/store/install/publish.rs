@@ -24,10 +24,10 @@ pub(super) struct PublishJournal {
     pub(super) committed: bool,
     #[serde(default)]
     pub(super) profile_synced: bool,
-    pub(super) id: String,
-    pub(super) name: String,
+    pub(super) id: crate::store::layout::StoreId,
+    pub(super) name: crate::store::layout::StoreId,
     #[serde(default)]
-    pub(super) store_directory: Option<String>,
+    pub(super) store_directory: Option<crate::store::layout::StoreId>,
 }
 
 const PUBLISH_PREFIX: &str = ".publish-tx-";
@@ -178,9 +178,12 @@ pub(crate) fn publish_store(
     let record = PublishJournal {
         committed: false,
         profile_synced: false,
-        id: id.clone(),
-        name: name.clone(),
-        store_directory: existing_same.as_ref().map(|_| directory.clone()),
+        id: crate::store::layout::StoreId::parse(&id)?,
+        name: crate::store::layout::StoreId::parse(&name)?,
+        store_directory: existing_same
+            .as_ref()
+            .map(|_| crate::store::layout::StoreId::parse(&directory))
+            .transpose()?,
     };
     let transaction = create_publish_transaction(paths, &record)?;
     let prepared = (|| -> Result<()> {
@@ -249,8 +252,9 @@ pub(crate) fn publish_store(
                 .with_context(|| "moving the existing store aside for reinstall")?;
             crate::util::sync_dir(&layout::stores(paths))?;
         }
-        std::fs::rename(&payload, &destination)
-            .with_context(|| format!("publishing {}", destination.display()))?;
+        std::fs::rename(&payload, &destination).with_context(|| {
+            format!("publishing {}", destination.display())
+        })?;
         crate::file_capability::ensure_tree_capabilities(
             &destination,
             &expected_capabilities,

@@ -464,3 +464,4 @@ fn undo_missing_file(target_root: &Path, plan: &Entry) -> Result<usize> {
         Err(error) => Err(error).with_context(|| format!("reading {}", live.display())),
     }
 }
+

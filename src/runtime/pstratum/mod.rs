@@ -83,14 +83,12 @@ fn main() {
 
 fn validate_self_executable() -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let path = std::fs::read_link("/proc/self/exe").context("resolving the pstratum executable")?;
+    let path =
+        std::fs::read_link("/proc/self/exe").context("resolving the pstratum executable")?;
     let metadata = std::fs::symlink_metadata(&path)
         .with_context(|| format!("inspecting {}", path.display()))?;
     if !metadata.file_type().is_file() {
-        bail!(
-            "pstratum executable is not a regular file: {}",
-            path.display()
-        );
+        bail!("pstratum executable is not a regular file: {}", path.display());
     }
     if metadata.mode() & 0o111 == 0 {
         bail!("pstratum executable is not executable: {}", path.display());
@@ -140,3 +138,4 @@ fn run() -> Result<i32> {
         PstratumMode::UserContainer => run_user_container(&config, &target, &target_args),
     }
 }
+

@@ -33,7 +33,7 @@ pub(crate) fn rollback_version(
     version: &str,
     _lock: &WriteLock,
 ) -> Result<String> {
-    if !crate::recipe::valid_package_name(software) {
+    if crate::recipe::PackageName::parse(software).is_err() {
         bail!("invalid software name: {software}");
     }
     if version.is_empty()
@@ -73,7 +73,7 @@ pub(crate) fn which(paths: &Paths, query: &str) -> Result<Vec<String>> {
     if query.contains('@') {
         bail!("use the software name without a selector");
     }
-    if !crate::recipe::valid_package_name(query) {
+    if crate::recipe::PackageName::parse(query).is_err() {
         bail!("invalid software name: {query}");
     }
     let entries = layout::list_entries(paths)?;

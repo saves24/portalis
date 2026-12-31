@@ -56,7 +56,7 @@ fn validate_names(recipe: &Recipe) -> Result<()> {
         ("package.name", recipe.package.name.as_str()),
         ("package.version", recipe.package.version.as_str()),
     ] {
-        if label == "package.name" && !crate::recipe::valid_package_name(value) {
+        if label == "package.name" && crate::recipe::PackageName::parse(value).is_err() {
             bail!("{label} contains unsafe characters: {value}");
         }
         if value.contains('/')
@@ -93,7 +93,7 @@ fn validate_names(recipe: &Recipe) -> Result<()> {
 }
 
 fn is_hex_digest(value: &str) -> bool {
-    value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
+    crate::util::is_sha256_hex(value)
 }
 
 fn validate_cargo_args(recipe: &Recipe) -> Result<()> {
@@ -188,3 +188,4 @@ fn validate_kinds(recipe: &Recipe) -> Result<()> {
     }
     Ok(())
 }
+

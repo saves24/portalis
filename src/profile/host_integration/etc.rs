@@ -310,7 +310,7 @@ fn collect_old_etc_values(
     let mut old_values: BTreeMap<(String, String), EtcValue> = BTreeMap::new();
     if let Some(old_manifest) = old_manifest {
         for member in old_manifest.members.iter().filter(|member| member.active) {
-            let Some(store) = entries.iter().find(|entry| entry.id == member.store_id) else {
+            let Some(store) = entries.iter().find(|entry| entry.id == member.store_id.as_str()) else {
                 continue;
             };
             for entry in store.manifest.package_entries() {
@@ -360,7 +360,7 @@ fn collect_etc_candidates(
     let mut candidates: BTreeMap<String, EtcCandidate> = BTreeMap::new();
     let mut conflicts = 0usize;
     for member in members {
-        let Some(store) = entries.iter().find(|entry| entry.id == member.store_id) else {
+        let Some(store) = entries.iter().find(|entry| entry.id == member.store_id.as_str()) else {
             continue;
         };
         for entry in store.manifest.package_entries() {
@@ -702,7 +702,14 @@ pub(crate) fn sync_etc(paths: &Paths, old_generation: Option<u64>) -> Result<()>
                             }
                             continue;
                         };
-                        let current = fs::read_link(&host).ok();
+                        let current = match fs::read_link(&host) {
+                            Ok(target) => Some(target),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                            Err(error) => {
+                                crate::util::warn(format_args!("{}: {error}", host.display()));
+                                None
+                            }
+                        };
                         if current.as_deref() != Some(Path::new(old_target)) {
                             if current.as_deref() == Some(Path::new(new_target)) {
                                 continue;

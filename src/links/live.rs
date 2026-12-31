@@ -274,6 +274,7 @@ pub(crate) fn copy_into_live(
     Ok(format!("{parent}{final_name}"))
 }
 
+
 pub(crate) fn live_path(root: &Path, absolute: &str) -> PathBuf {
     let path = Path::new(absolute);
     if root != Path::new("/") && path.starts_with(root) {
@@ -289,3 +290,5 @@ pub(crate) fn try_live_path(root: &Path, absolute: &str) -> Result<PathBuf> {
     }
     Ok(live_path(root, absolute))
 }
+
+

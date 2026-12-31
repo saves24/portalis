@@ -380,6 +380,7 @@ fn wait_for_child(
     }
 }
 
+
 /// State of a direct child, read without reaping it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChildState {
@@ -447,6 +448,7 @@ fn stop_tree(child: &mut std::process::Child) -> Result<std::process::ExitStatus
     child.wait().context("reaping a stopped child")
 }
 
+
 fn is_path_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'~' | b'+')
 }
@@ -491,3 +493,4 @@ fn rewrite_workspace(text: &str, workspace: &str) -> String {
     rewritten.push_str(&text[cursor..]);
     rewritten
 }
+

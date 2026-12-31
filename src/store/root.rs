@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use super::cas::CasStore;
 use super::plan::{PlanEntryKind, StorePlan};
 
+
 pub(crate) fn assemble_scope(
     plan: &StorePlan,
     cas: &CasStore,
@@ -454,7 +455,7 @@ fn copy_verified_source_to(
     if expected_hash.len() != 64
         || !expected_hash
             .chars()
-            .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase())
+            .all(crate::util::is_lower_hex_digit)
     {
         bail!("invalid CAS content hash");
     }
@@ -610,3 +611,4 @@ fn destination(
     }
     Ok(destination)
 }
+

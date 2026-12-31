@@ -71,3 +71,4 @@ pub(crate) fn resolve_target_from(
     let recipe_path = std::path::PathBuf::from("<automatic>");
     Ok((name, Some(derived), Some((recipe, recipe_path))))
 }
+

@@ -8,6 +8,7 @@ mod targets;
 mod trust;
 mod walk;
 
+
 use targets::is_forbidden_package_path;
 
 use targets::validate_sensitive_path;
@@ -54,6 +55,7 @@ pub(crate) fn validate_package_absolute_target(
     }
     Ok(())
 }
+
 
 /// Validates a manifest against the live root it will be installed into.
 pub fn validate_at(recipe: &Recipe, outcome: &BuildOutcome, target_root: &Path) -> Result<()> {

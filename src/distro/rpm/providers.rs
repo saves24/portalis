@@ -23,7 +23,7 @@ pub(crate) fn installed_provider(requirement: &str) -> Option<String> {
     }
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let name = line.trim();
-        if crate::recipe::valid_package_name(name) {
+        if crate::recipe::PackageName::parse(name).is_ok() {
             return Some(name.to_string());
         }
     }
@@ -87,7 +87,7 @@ pub(crate) fn resolve_providers(
             (None, None)
         };
         if let Some(name) = name {
-            if crate::recipe::valid_package_name(name) {
+            if crate::recipe::PackageName::parse(name).is_ok() {
                 current = Some(name.to_string());
             } else {
                 current = None;
@@ -138,7 +138,7 @@ pub(crate) fn resolve_provider(requirement: &str) -> Result<Option<String>> {
     }
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let name = line.trim();
-        if crate::recipe::valid_package_name(name) {
+        if crate::recipe::PackageName::parse(name).is_ok() {
             return Ok(Some(name.to_string()));
         }
     }

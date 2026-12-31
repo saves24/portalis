@@ -3,7 +3,6 @@
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -60,8 +59,8 @@ pub(super) fn recover_transaction(paths: &Paths, transaction: &Path) -> Result<(
 pub(super) fn validate_journal(journal: &RemovalJournal) -> Result<()> {
     let mut ids = BTreeSet::new();
     for record in &journal.entries {
-        if !crate::recipe::valid_package_name(&record.name)
-            || !valid_removal_id(&record.id)
+        if crate::recipe::PackageName::parse(&record.name).is_err()
+            || !crate::store::layout::is_valid_removal_id(&record.id)
             || !ids.insert(&record.id)
         {
             bail!("invalid store removal journal entry");
@@ -114,15 +113,6 @@ pub(super) fn validate_removal_logical_path(value: &str) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-pub(super) fn valid_removal_id(id: &str) -> bool {
-    !id.is_empty()
-        && id != "."
-        && id != ".."
-        && !id.starts_with('.')
-        && id.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')
-        })
-}
 
 pub(super) fn restore_parent(destination: &Path) -> Result<()> {
     let parent = destination
@@ -297,30 +287,11 @@ pub(super) fn create_transaction_dir(paths: &Paths) -> Result<PathBuf> {
 pub(super) fn write_journal(transaction: &Path, journal: &RemovalJournal) -> Result<()> {
     let journal_path = transaction.join(JOURNAL_NAME);
     let temporary = transaction.join(JOURNAL_TEMP);
-    let body = serde_json::to_vec(journal).context("serializing store removal journal")?;
-    let mut created = false;
-    let result = (|| -> Result<()> {
-        let mut file = crate::util::create_private(&temporary)?;
-        created = true;
-        file.write_all(&body)
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("flushing {}", temporary.display()))?;
-        fs::rename(&temporary, &journal_path)
-            .with_context(|| format!("publishing {}", journal_path.display()))?;
-        crate::util::sync_dir(transaction)?;
-        Ok(())
-    })();
-    if result.is_err() && created {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    crate::util::write_json_atomic(&journal_path, &temporary, journal, "store removal journal")
 }
 
 pub(super) fn read_journal(transaction: &Path) -> Result<RemovalJournal> {
-    let path = transaction.join(JOURNAL_NAME);
-    let body = crate::util::read_regular_nofollow(&path)?;
-    serde_json::from_slice(&body).with_context(|| format!("parsing {}", path.display()))
+    crate::util::read_json_file(&transaction.join(JOURNAL_NAME))
 }
 
 pub(super) fn remove_journal_and_transaction(transaction: &Path) -> Result<()> {

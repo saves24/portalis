@@ -116,7 +116,7 @@ fn collect_specs(paths: &Paths) -> Result<BTreeMap<String, DirSpec>> {
         if !member.active {
             continue;
         }
-        let Some(store) = entries.iter().find(|entry| entry.id == member.store_id) else {
+        let Some(store) = entries.iter().find(|entry| entry.id == member.store_id.as_str()) else {
             continue;
         };
         for entry in &store.manifest.plan.entries {
@@ -229,11 +229,7 @@ fn build_plan(paths: &Paths) -> Result<Option<DirPlan>> {
         validate_target(target)?;
     }
 
-    // Existing paths must be real directories. Targets whose host metadata
-    // mismatches their declared spec, or whose ancestry contains a symlink,
-    // are skipped and recorded in the sidecar state instead of failing the
-    // whole plan. Skipped targets never enter the creation flow, and neither
-    // do their descendants.
+    // Classifies declared directory targets as existing, missing, or skipped.
     let mut missing: Vec<(String, DirSpec)> = Vec::new();
     let mut host_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut skipped: BTreeSet<String> = BTreeSet::new();
@@ -677,3 +673,4 @@ fn verify_one(host: &Path, spec: DirSpec) -> Result<()> {
     }
     Ok(())
 }
+

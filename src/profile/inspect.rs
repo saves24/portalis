@@ -207,7 +207,7 @@ pub(crate) fn inspect(paths: &Paths) -> Result<Vec<ProfileHealth>> {
                 for member in &manifest.members {
                     if !store_entries
                         .iter()
-                        .any(|entry| entry.id == member.store_id)
+                        .any(|entry| entry.id == member.store_id.as_str())
                     {
                         problems.push(format!(
                             "member {} store_id {} is missing from the store",
@@ -247,7 +247,7 @@ pub(crate) fn inspect(paths: &Paths) -> Result<Vec<ProfileHealth>> {
             for member in &manifest.members {
                 if !store_entries
                     .iter()
-                    .any(|entry| entry.id == member.store_id)
+                    .any(|entry| entry.id == member.store_id.as_str())
                 {
                     infos.push(format!(
                         "generation {generation_number} references removed store {}",
@@ -326,3 +326,4 @@ pub(crate) fn recover(paths: &Paths) -> Result<usize> {
     }
     Ok(removed)
 }
+

@@ -474,3 +474,4 @@ fn format_time(time: SystemTime) -> String {
         tm.tm_sec
     )
 }
+

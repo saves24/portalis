@@ -672,3 +672,4 @@ pub(crate) fn upgrade_store_archives(
         upgrade_store_archive(paths, target, _lock)
     })
 }
+

@@ -4,6 +4,7 @@ use crate::paths::Paths;
 use crate::store::layout;
 use crate::store::plan::PlanEntryKind;
 
+
 pub(super) fn cas_integrity_problems(paths: &Paths, stores: &[layout::StoreEntry]) -> Vec<String> {
     use std::collections::BTreeMap;
     let root = layout::cas(paths);
@@ -54,7 +55,7 @@ pub(super) fn cas_integrity_problems(paths: &Paths, stores: &[layout::StoreEntry
         if hash.len() != 64
             || !hash
                 .chars()
-                .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase())
+                .all(crate::util::is_lower_hex_digit)
         {
             for (id, target) in owners {
                 problems.push(format!(
@@ -88,3 +89,4 @@ pub(super) fn cas_integrity_problems(paths: &Paths, stores: &[layout::StoreEntry
     }
     problems
 }
+

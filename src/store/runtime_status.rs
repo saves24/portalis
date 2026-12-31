@@ -8,6 +8,7 @@ use anyhow::Context;
 
 use super::plan::StorePlan;
 
+
 /// Reads every `.json` run record in `<state_dir>/runs`, sorted by path; missing directory yields an empty vector.
 pub(crate) fn read_run_records(state_dir: &Path) -> anyhow::Result<Vec<(PathBuf, RunRecord)>> {
     let runs_dir = state_dir.join("runs");

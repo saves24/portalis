@@ -25,7 +25,7 @@ pub(crate) fn active_store_id(paths: &Paths, name: &str) -> Result<Option<String
     if active.next().is_some() {
         bail!("multiple active profile members for {name}");
     }
-    Ok(first.map(|member| member.store_id))
+    Ok(first.map(|member| member.store_id.as_str().to_string()))
 }
 
 pub(crate) fn active_store_ids(paths: &Paths) -> Result<std::collections::BTreeSet<String>> {
@@ -34,7 +34,7 @@ pub(crate) fn active_store_ids(paths: &Paths) -> Result<std::collections::BTreeS
         .into_iter()
         .flat_map(|manifest| manifest.members)
         .filter(|member| member.active)
-        .map(|member| member.store_id)
+        .map(|member| member.store_id.as_str().to_string())
         .collect();
     Ok(ids)
 }
@@ -79,7 +79,7 @@ pub(crate) fn switch_generation(paths: &Paths, generation: u64, _lock: &WriteLoc
     // Reject a generation whose member stores were removed.
     let entries = crate::store::layout::list_entries_strict(paths)?;
     for member in &manifest.members {
-        if !entries.iter().any(|entry| entry.id == member.store_id) {
+        if !entries.iter().any(|entry| entry.id == member.store_id.as_str()) {
             bail!(
                 "generation {generation} references removed store {}; run `profile wipe` to discard it",
                 member.store_id
@@ -209,3 +209,4 @@ pub(crate) fn wipe_generations(
     }
     Ok(removed)
 }
+

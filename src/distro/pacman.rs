@@ -260,3 +260,4 @@ pub(crate) fn parse_dependency(text: &str) -> Option<Dependency> {
     let (package, operator, version) = split_version(text);
     build_dependency(package, operator, version)
 }
+

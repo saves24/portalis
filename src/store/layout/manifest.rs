@@ -2,11 +2,12 @@
 
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use super::store_paths::{fingerprinted_store_id, store_id};
 use super::types::*;
+
+
 
 /// Reads only the runtime policy section from a manifest file, failing loudly
 /// on any problem instead of degrading silently.
@@ -21,6 +22,10 @@ pub(crate) fn read_runtime_policy(path: &std::path::Path) -> Result<super::types
         serde_json::from_slice(&body).context("parsing store manifest runtime policy")?;
     Ok(envelope.runtime)
 }
+
+
+
+
 
 fn expected_layout_owner() -> u32 {
     unsafe { libc::geteuid() }
@@ -143,19 +148,7 @@ fn write_manifest_temp(path: &std::path::Path, body: &[u8]) -> Result<std::path:
             .unwrap_or_else(|| "manifest".into()),
         std::process::id()
     ));
-    let mut file = crate::util::create_private(&temporary)?;
-    let result = (|| -> Result<()> {
-        file.write_all(body)
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("flushing {}", temporary.display()))?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
+    crate::util::write_temp(&temporary, body, 0o600)?;
     validate_manifest_file(&temporary)?;
     Ok(temporary)
 }
@@ -176,14 +169,15 @@ pub(crate) fn read_manifest_file(path: &Path) -> Result<Manifest> {
 }
 
 fn validate_manifest(manifest: &Manifest) -> Result<()> {
-    if manifest.id.len() > 64
-        || manifest.id.is_empty()
-        || !manifest.id.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')
-        })
-    {
+    if !crate::store::layout::is_valid_manifest_store_id(&manifest.id) {
         anyhow::bail!("invalid store id in manifest: {:?}", manifest.id);
     }
+    let plan_entries: std::collections::HashMap<&str, &crate::store::plan::PlanEntry> = manifest
+        .plan
+        .entries
+        .iter()
+        .map(|entry| (entry.target.as_str(), entry))
+        .collect();
     for command in &manifest.commands {
         if !command.starts_with('/')
             || command.split('/').any(|part| part == "..")
@@ -191,12 +185,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
         {
             anyhow::bail!("invalid command path in store manifest: {command:?}");
         }
-        let Some(entry) = manifest
-            .plan
-            .entries
-            .iter()
-            .find(|entry| &entry.target == command)
-        else {
+        let Some(entry) = plan_entries.get(command.as_str()) else {
             anyhow::bail!("store manifest command is not in the plan: {command:?}");
         };
         if entry.origin != crate::store::plan::PlanEntryOrigin::Package
@@ -205,25 +194,20 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
             anyhow::bail!("store manifest command is not a package executable: {command:?}");
         }
     }
-    if !crate::recipe::valid_package_name(&manifest.plan.metadata.name) {
+    if crate::recipe::PackageName::parse(&manifest.plan.metadata.name).is_err() {
         anyhow::bail!(
             "invalid package name in store manifest: {:?}",
             manifest.plan.metadata.name
         );
     }
-    if manifest.archive_sha256.len() != 64
-        || !manifest
-            .archive_sha256
-            .chars()
-            .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase())
-    {
+    if !crate::util::is_lower_sha256_hex(&manifest.archive_sha256) {
         anyhow::bail!("invalid archive SHA-256 in store manifest: {}", manifest.id);
     }
     if let Some(fingerprint) = &manifest.plan_fingerprint {
         if fingerprint.len() != 64
             || !fingerprint
                 .chars()
-                .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase())
+                .all(crate::util::is_lower_hex_digit)
         {
             anyhow::bail!("invalid plan fingerprint in store manifest: {fingerprint:?}");
         }

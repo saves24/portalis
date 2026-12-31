@@ -58,7 +58,7 @@ pub(crate) fn metadata_from_control(text: &str) -> Result<PackageMetadata> {
     let version = fields
         .get("Version")
         .ok_or_else(|| anyhow::anyhow!("the control file has no Version field"))?;
-    if !crate::recipe::valid_package_name(name) {
+    if crate::recipe::PackageName::parse(name).is_err() {
         bail!("the control file has an invalid Package field: {name:?}");
     }
     if version.is_empty()
@@ -135,3 +135,4 @@ pub(crate) fn provides(archive: &Path) -> Result<Vec<super::depends::Dependency>
         None => Ok(Vec::new()),
     }
 }
+

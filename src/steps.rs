@@ -405,3 +405,4 @@ fn cargo_declares_a_binary(srcdir: &std::path::Path) -> bool {
         .map(|text| text.lines().any(|line| line.trim() == "[[bin]]"))
         .unwrap_or(false)
 }
+

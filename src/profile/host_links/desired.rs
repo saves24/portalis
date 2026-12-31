@@ -129,3 +129,4 @@ pub(crate) fn desired_tree(paths: &Paths, tree_root: &Path) -> Result<DesiredTre
     }
     Ok(tree)
 }
+

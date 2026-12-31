@@ -20,6 +20,7 @@ pub(crate) use core::{
     FILE_CAPABILITY_XATTR,
 };
 
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileCapabilityState {
     Absent,
@@ -373,6 +374,7 @@ pub(crate) fn is_security_capability_key(key: &[u8]) -> bool {
         || key.ends_with(b"xattr.security.capability")
 }
 
+
 #[repr(C)]
 struct OpenHow {
     flags: u64,
@@ -538,6 +540,7 @@ pub(crate) fn readlink_fd(file: &File) -> std::result::Result<PathBuf, FileCapab
     }
 }
 
+
 /// Read-only scan used by remove diagnostics: reports every regular file whose
 /// capability state is not confirmed absent. Read errors are returned, never
 /// treated as absence.
@@ -596,3 +599,5 @@ pub(crate) fn scan_tree(root: &Path) -> Result<Vec<(PathBuf, FileCapabilityState
     }
     Ok(findings)
 }
+
+

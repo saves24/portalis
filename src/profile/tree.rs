@@ -150,7 +150,7 @@ impl Tree {
                 Placement {
                     priority: member.priority,
                     name: member.name.clone(),
-                    store_id: member.store_id.clone(),
+                    store_id: member.store_id.as_str().to_string(),
                     physical: physical_text.to_string(),
                     symlink_target: symlink_target.map(|t| t.to_string()),
                 },
@@ -178,7 +178,7 @@ impl Tree {
             Placement {
                 priority: member.priority,
                 name: member.name.clone(),
-                store_id: member.store_id.clone(),
+                store_id: member.store_id.as_str().to_string(),
                 physical: physical_text.to_string(),
                 symlink_target: symlink_target.map(|t| t.to_string()),
             },
@@ -314,3 +314,4 @@ pub(crate) fn build_tree(
     created.dedup();
     Ok(created)
 }
+

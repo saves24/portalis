@@ -229,7 +229,13 @@ pub(super) fn check_runtime(paths: &Paths, report: &mut Report) {
 pub(super) fn check_stores(paths: &Paths, report: &mut Report) {
     match crate::store::layout::list_entries(paths) {
         Ok(entries) => {
-            let active_ids = crate::profile::active_store_ids(paths).unwrap_or_default();
+            let active_ids = match crate::profile::active_store_ids(paths) {
+                Ok(ids) => ids,
+                Err(error) => {
+                    crate::util::warn(format_args!("active store ids: {error}"));
+                    Default::default()
+                }
+            };
             let active = entries
                 .iter()
                 .filter(|entry| active_ids.contains(&entry.id))

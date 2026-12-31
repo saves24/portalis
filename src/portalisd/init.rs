@@ -162,10 +162,6 @@ fn install_runtime(paths: &Paths) -> Result<()> {
         return Ok(());
     }
     if !paths.pstratum().exists() {
-        // Fresh installs: the installer places pstratum and its version
-        // marker under the data root after initialization and restarts
-        // portalisd; later starts enforce them via
-        // verify_required_layout/verify_runtime.
         return Ok(());
     }
     verify_runtime(paths)
@@ -269,3 +265,4 @@ fn write_marker(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+

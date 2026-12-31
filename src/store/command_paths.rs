@@ -42,3 +42,4 @@ pub(crate) fn is_command_entry(
     ) && is_command_path(target)
         && (mode & 0o111 != 0 || matches!(kind, crate::store::plan::PlanEntryKind::Symlink { .. }))
 }
+

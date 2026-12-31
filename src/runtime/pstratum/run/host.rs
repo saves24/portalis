@@ -153,7 +153,9 @@ pub(crate) fn run_host_view(config: &PstratumConfig, target: &str, args: &[Strin
                     || libc::getegid() != real_gid
                     || libc::getgid() != real_gid
                 {
-                    return Err(std::io::Error::other("privilege drop verification failed"));
+                    return Err(std::io::Error::other(
+                        "privilege drop verification failed",
+                    ));
                 }
             }
             protection::apply_child_protections(limits, privileged_target, privileged_target)?;

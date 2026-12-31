@@ -237,6 +237,7 @@ pub(crate) fn open_checked_view_executable(path: &Path, role: &str) -> Result<fs
     Ok(file)
 }
 
+
 pub(crate) fn store_library_dirs(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for root in roots {

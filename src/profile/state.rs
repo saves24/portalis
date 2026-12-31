@@ -1,7 +1,7 @@
 //! Shared sidecar state files for profiles: trusted reads and atomic 0644 writes.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,17 +82,7 @@ pub fn write_state_file(path: &Path, data: &[u8]) -> Result<()> {
         std::process::id(),
         unique
     ));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o644)
-        .open(&tmp)
-        .with_context(|| format!("creating {}", tmp.display()))?;
-    file.write_all(data)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing {}", tmp.display()))?;
-    drop(file);
+    util::write_temp(&tmp, data, 0o644)?;
     fs::rename(&tmp, path)
         .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o644))

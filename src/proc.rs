@@ -69,6 +69,7 @@ pub(crate) fn processes_using_scoped(store: &Path, user_scope: bool) -> Result<V
         .ok_or_else(|| anyhow::anyhow!("no store"))
 }
 
+
 /// Collect the paths one process may hold (exe, cwd, maps, fd); the second
 /// value says a source could not be read.
 fn process_paths(proc_dir: &Path) -> (Vec<String>, bool) {
@@ -201,3 +202,6 @@ pub(crate) fn processes_using_many_scoped(
 ) -> Result<Vec<Vec<(u32, String)>>> {
     processes_using_many_in(Path::new("/proc"), stores, user_scope)
 }
+
+
+

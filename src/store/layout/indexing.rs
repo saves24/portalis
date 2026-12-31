@@ -181,6 +181,7 @@ pub(crate) fn root(paths: &Paths, id: &str) -> PathBuf {
     directory(paths, id)
 }
 
+
 /// Resolves the active store for `name` from the current profile manifest.
 pub(crate) fn active_id(paths: &Paths, name: &str) -> Result<Option<String>> {
     crate::profile::active_store_id(paths, name)

@@ -344,6 +344,7 @@ fn validate_assembled_privileged_ancestors(plan: &StorePlan, root: &Path) -> Res
     Ok(())
 }
 
+
 pub(crate) fn validate_plan_permissions_scope(plan: &StorePlan, user_scope: bool) -> Result<()> {
     if user_scope {
         let privileged: Vec<String> = plan
@@ -385,6 +386,7 @@ pub(crate) fn validate_plan_permissions_scope(plan: &StorePlan, user_scope: bool
     }
     Ok(())
 }
+
 
 pub(crate) fn validate_assembled_permissions_scope(
     plan: &StorePlan,
@@ -460,3 +462,4 @@ pub(crate) fn validate_assembled_permissions_scope(
     }
     Ok(())
 }
+

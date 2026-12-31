@@ -148,6 +148,24 @@ pub fn warn(arguments: std::fmt::Arguments<'_>) {
     eprintln!("warning: {arguments}");
 }
 
+/// True for a lowercase hexadecimal digit.
+pub fn is_lower_hex_digit(c: char) -> bool {
+    c.is_ascii_digit() || ('a'..='f').contains(&c)
+}
+
+/// True for a 64-character hexadecimal SHA-256 digest (either case).
+pub fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// True when `c` is a character allowed in a lowercase SHA-256 digest.
+pub fn is_lower_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn running_as_root() -> bool {
     // Safety: getuid and geteuid read the process credentials.
     unsafe { libc::getuid() == 0 && libc::geteuid() == 0 }
@@ -390,6 +408,7 @@ fn resolve_group(paths: &crate::paths::Paths, name: &str) -> Result<u32> {
     bail!("the system has no group named {name} in {}", file.display())
 }
 
+
 /// Creates a new file readable and writable by its owner only.
 pub(crate) fn create_private(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -400,6 +419,58 @@ pub(crate) fn create_private(path: &Path) -> Result<std::fs::File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .with_context(|| format!("creating {}", path.display()))
+}
+
+/// Writes `value` as JSON to `journal_path` through `temporary`, then syncs the directory.
+pub(crate) fn write_json_atomic(
+    journal_path: &Path,
+    temporary: &Path,
+    value: &impl serde::Serialize,
+    what: &str,
+) -> Result<()> {
+    let body = serde_json::to_vec(value).with_context(|| format!("serializing {what}"))?;
+    write_temp(temporary, &body, 0o600)?;
+    if let Err(error) = std::fs::rename(temporary, journal_path)
+        .with_context(|| format!("publishing {}", journal_path.display()))
+    {
+        let _ = std::fs::remove_file(temporary);
+        return Err(error);
+    }
+    if let Some(dir) = journal_path.parent() {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Reads a JSON file without following its final path component.
+pub(crate) fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let body = read_regular_nofollow(path)?;
+    serde_json::from_slice(&body).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Creates `temporary` exclusively with `mode`, writes `data` and fsyncs it.
+pub(crate) fn write_temp(temporary: &Path, data: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(temporary)
+        .with_context(|| format!("creating {}", temporary.display()))?;
+    let result = file
+        .write_all(data)
+        .with_context(|| format!("writing {}", temporary.display()))
+        .and_then(|()| {
+            file.sync_all()
+                .with_context(|| format!("syncing {}", temporary.display()))
+        });
+    drop(file);
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
 }
 
 /// Reads a regular file without following its final path component.
@@ -456,7 +527,9 @@ pub fn lock_state(paths: &crate::paths::Paths) -> Result<StateLock> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&external_path)
         .with_context(|| format!("opening {}", external_path.display()))?;
-    let _ = external.set_permissions(std::fs::Permissions::from_mode(0o600));
+    if let Err(error) = external.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+        warn(format_args!("{}: {error}", external_path.display()));
+    }
     lock_exclusive(&external, &external_path, timeout)?;
     mark_lock_activity(&external);
 
@@ -470,7 +543,9 @@ pub fn lock_state(paths: &crate::paths::Paths) -> Result<StateLock> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
-    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+        warn(format_args!("{}: {error}", path.display()));
+    }
     lock_exclusive(&file, &path, timeout)?;
     Ok(StateLock {
         _external: external,
@@ -556,3 +631,4 @@ pub fn human_size(bytes: u64) -> String {
 pub const BUILD_UID: u32 = 65534;
 /// Group id that builds and unpacks run as.
 pub const BUILD_GID: u32 = 65534;
+

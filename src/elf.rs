@@ -480,6 +480,7 @@ pub(crate) fn runnable_elf(path: &Path) -> Result<Option<ElfInfo>> {
     Ok(Some(info))
 }
 
+
 pub(crate) fn elf_header(path: &Path) -> Option<[u8; 18]> {
     use std::io::Read;
     let mut header = [0u8; 18];
@@ -495,3 +496,4 @@ pub(crate) fn elf_header(path: &Path) -> Option<[u8; 18]> {
 pub(crate) fn is_elf(path: &Path) -> bool {
     elf_header(path).is_some()
 }
+

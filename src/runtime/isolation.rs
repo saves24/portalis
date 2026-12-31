@@ -27,6 +27,7 @@ pub(crate) struct RootfsSpec {
     pub(crate) symlinks: Vec<(String, String)>,
 }
 
+
 pub(crate) enum Filesystem {
     Unrestricted,
 }
@@ -44,6 +45,8 @@ pub(crate) struct IsolationConfig {
 }
 
 impl IsolationConfig {
+
+
     pub(crate) fn rootfs(spec: RootfsSpec, network: bool, user_namespace: bool) -> Self {
         Self {
             filesystem: Filesystem::Unrestricted,
@@ -77,3 +80,4 @@ pub(crate) struct Isolation {
 pub(crate) fn rootfs_available() -> bool {
     (unsafe { libc::geteuid() == 0 }) && Path::new("/proc/self/ns/mnt").exists()
 }
+

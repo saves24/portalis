@@ -19,7 +19,7 @@ pub(crate) const PROFILE_SCHEMA: u32 = 1;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ProfileMember {
     pub(crate) name: String,
-    pub(crate) store_id: String,
+    pub(crate) store_id: crate::store::layout::StoreId,
     pub(crate) version: String,
     pub(crate) active: bool,
     pub(crate) priority: i32,
@@ -218,3 +218,4 @@ fn set_file_readable(path: &Path) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o644))
         .with_context(|| format!("setting permissions on {}", path.display()))
 }
+

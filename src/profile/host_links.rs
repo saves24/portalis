@@ -43,3 +43,4 @@ pub(crate) struct HostLinkSnapshot {
     selinux_files: Vec<(PathBuf, String)>,
     selinux_dirs: Vec<(PathBuf, String)>,
 }
+

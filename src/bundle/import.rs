@@ -47,11 +47,7 @@ fn verify_store(dir: &Path, manifest: &crate::store::layout::Manifest) -> anyhow
                     path.display()
                 );
                 let actual = std::fs::read_link(&path)?.to_string_lossy().to_string();
-                anyhow::ensure!(
-                    actual == *target,
-                    "symlink target mismatch for {}",
-                    path.display()
-                );
+                anyhow::ensure!(actual == *target, "symlink target mismatch for {}", path.display());
             }
         }
     }
@@ -109,11 +105,7 @@ fn visit(
             anyhow::anyhow!(
                 "missing dependency for store {}: no alternative of {:?} is available",
                 name,
-                group
-                    .alternatives
-                    .iter()
-                    .map(|a| a.package.as_str())
-                    .collect::<Vec<_>>()
+                group.alternatives.iter().map(|a| a.package.as_str()).collect::<Vec<_>>()
             )
         })?;
         visit(&dep_name, store_map, state, out)?;
@@ -189,7 +181,12 @@ pub(crate) fn import(
         let name = components[1].clone();
         let dir_name = components[2].clone();
         anyhow::ensure!(
-            dir_name == directory_name(&name, &manifest.plan.metadata.version, &manifest.id),
+            dir_name
+                == directory_name(
+                    &name,
+                    &manifest.plan.metadata.version,
+                    &manifest.id
+                ),
             "store dir name {} mismatch for {} {}",
             dir_name,
             name,
@@ -268,7 +265,11 @@ pub(crate) fn import(
             lock,
         )
         .with_context(|| {
-            let remaining: Vec<String> = order.iter().skip(handled.len() + 1).cloned().collect();
+            let remaining: Vec<String> = order
+                .iter()
+                .skip(handled.len() + 1)
+                .cloned()
+                .collect();
             format!(
                 "publishing store {} ({}) failed; handled {:?}, remaining {:?}",
                 name, id, handled, remaining

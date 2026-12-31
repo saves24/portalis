@@ -249,3 +249,4 @@ fn drain_decompressor_tail(stream: &mut impl Read) -> Result<()> {
     }
     Ok(())
 }
+

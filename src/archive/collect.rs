@@ -32,7 +32,7 @@ pub(crate) fn marker_tree(text: &str) -> Option<&str> {
 }
 
 fn is_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    crate::util::is_sha256_hex(value)
 }
 
 pub(crate) fn collect_files(root: &Path) -> Result<Vec<ManifestFile>> {

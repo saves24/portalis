@@ -14,4 +14,8 @@ pub(crate) use indexing::{
 pub(crate) use manifest::{read_manifest_file, read_runtime_policy, write_manifest_file};
 pub(crate) use store_paths::fingerprinted_store_id;
 pub(crate) use store_paths::{active_store_path, directory_name, launcher_commands, stores};
-pub(crate) use types::{printable, selector, short_id, Manifest, RuntimePolicy, StoreEntry};
+pub(crate) use types::{
+    is_valid_manifest_store_id, is_valid_removal_id, printable, selector, short_id, Manifest,
+    RuntimePolicy, StoreEntry, StoreId,
+};
+

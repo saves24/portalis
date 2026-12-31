@@ -300,3 +300,4 @@ fn split_top_level(text: &str, delimiter: char) -> Result<Vec<&str>> {
     parts.push(&text[start..]);
     Ok(parts)
 }
+

@@ -209,8 +209,7 @@ fn run(cli: Cli) -> Result<()> {
     }
     let paths = Paths::detect()?;
     paths.validate()?;
-    // bundle feature is unfinished: the commands stay hidden and disabled for
-    // now, but the internal bundle implementation is kept for later reuse
+    // Bundle commands stay hidden and disabled.
     match command_profile(cli.command.as_ref()) {
         Some(ProfileCommand::Export { .. }) => {
             bail!("bundle export is disabled: the bundle feature is not complete")
@@ -266,3 +265,4 @@ fn run(cli: Cli) -> Result<()> {
     let mut db = open_database(&paths, false)?;
     dispatch(command, &paths, &mut db, &_lock)
 }
+

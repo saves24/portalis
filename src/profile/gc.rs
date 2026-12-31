@@ -23,7 +23,7 @@ pub(crate) fn referenced_store_ids(paths: &Paths) -> Result<BTreeSet<String>> {
                 format!("reading manifest of profile {name} generation {generation}")
             })?;
             for member in manifest.members {
-                ids.insert(member.store_id);
+                ids.insert(member.store_id.as_str().to_string());
             }
         }
     }

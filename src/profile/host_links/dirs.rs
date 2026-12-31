@@ -116,10 +116,7 @@ pub(crate) fn sync_host_dirs(
     Ok((changed, managed))
 }
 
-/// Removes host directories Portalis used to manage that are no longer in
-/// `desired`. Runs after link creation/removal so stale links inside old
-/// directories are gone first. Non-recursive: directories that cannot be
-/// removed (e.g. non-empty) simply lose tracking.
+/// Removes tracked host directories that are no longer in `desired`.
 pub(crate) fn cleanup_stale_host_dirs(
     paths: &Paths,
     previous: &BTreeSet<String>,

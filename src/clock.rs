@@ -61,3 +61,4 @@ pub fn compact() -> String {
         tm.tm_sec
     )
 }
+

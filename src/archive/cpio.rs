@@ -25,3 +25,4 @@ pub(crate) struct RpmPayloadFile {
     pub(crate) user: String,
     pub(crate) group: String,
 }
+

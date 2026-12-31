@@ -22,8 +22,9 @@ pub(crate) fn sidecar_path(archive: &Path) -> PathBuf {
 /// `sha256sum`, BSD `SHA256 (file) = ...`, and a bare digest.
 fn parse_digest(text: &str) -> Option<&str> {
     text.split_whitespace()
-        .find(|word| word.len() == 64 && word.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .find(|word| crate::util::is_sha256_hex(word))
 }
+
 
 /// The same check with a caller-facing archive name for error messages.
 pub(crate) fn inspect_named(archive: &Path, display: &Path) -> Result<ArchiveDigest> {
@@ -66,3 +67,4 @@ fn inspect_impl(archive: &Path, display: &Path) -> Result<ArchiveDigest> {
         Err(error) => Err(error).with_context(|| format!("reading {}", sidecar.display())),
     }
 }
+

@@ -27,7 +27,7 @@ pub(crate) fn remove_entries(
     let mut records = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let name = &entry.manifest.plan.metadata.name;
-        if !valid_removal_id(&entry.id) {
+        if !crate::store::layout::is_valid_removal_id(&entry.id) {
             bail!("invalid store id for removal: {:?}", entry.id);
         }
         if !ids.insert(entry.id.clone()) {
@@ -41,7 +41,7 @@ pub(crate) fn remove_entries(
         if !metadata.file_type().is_dir() {
             bail!("store path is not a directory: {}", entry.path.display());
         }
-        if !crate::recipe::valid_package_name(name) {
+        if crate::recipe::PackageName::parse(name).is_err() {
             bail!("invalid package name in store manifest: {name}");
         }
         let users = &usage[index];

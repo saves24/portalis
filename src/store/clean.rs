@@ -267,3 +267,4 @@ fn reclaim_cas(paths: &Paths) -> Result<()> {
     super::cas::gc(paths).context("reclaiming unreferenced CAS entries")?;
     Ok(())
 }
+

@@ -1,6 +1,5 @@
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -11,92 +10,36 @@ use super::{
 };
 use crate::paths::Paths;
 
-fn valid_publish_id(id: &str) -> bool {
-    !id.is_empty() && id != "." && id != ".." && !id.contains('/') && !id.contains('\0')
-}
-
-fn valid_journal_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
-}
-
 pub(crate) fn create_publish_transaction(
     paths: &Paths,
     record: &PublishJournal,
 ) -> Result<PathBuf> {
-    validate_publish_journal(record)?;
     use std::os::unix::fs::DirBuilderExt;
     let stores = layout::stores(paths);
     fs::create_dir_all(&stores).with_context(|| format!("creating {}", stores.display()))?;
-    for _ in 0..100 {
-        let sequence = PUBLISH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let transaction = stores.join(format!("{PUBLISH_PREFIX}{}-{sequence}", std::process::id()));
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        match builder.create(&transaction) {
-            Ok(()) => {
-                crate::util::sync_dir(&stores)?;
-                match write_publish_journal(&transaction, record) {
-                    Ok(()) => return Ok(transaction),
-                    Err(error) => {
-                        let _ = remove_publish_transaction(&transaction);
-                        return Err(error);
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("creating {}", transaction.display()))
-            }
-        }
+    let sequence = PUBLISH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let transaction = stores.join(format!("{PUBLISH_PREFIX}{}-{sequence}", std::process::id()));
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+        .create(&transaction)
+        .with_context(|| format!("creating {}", transaction.display()))?;
+    crate::util::sync_dir(&stores)?;
+    if let Err(error) = write_publish_journal(&transaction, record) {
+        let _ = remove_publish_transaction(&transaction);
+        return Err(error);
     }
-    bail!("could not allocate a unique store publication transaction directory")
+    Ok(transaction)
 }
 
 pub(crate) fn write_publish_journal(transaction: &Path, record: &PublishJournal) -> Result<()> {
     let journal_path = transaction.join(PUBLISH_JOURNAL);
     let temporary = transaction.join(PUBLISH_JOURNAL_TEMP);
-    let body = serde_json::to_vec(record).context("serializing the publication journal")?;
-    let mut created = false;
-    let result = (|| -> Result<()> {
-        let mut file = crate::util::create_private(&temporary)?;
-        created = true;
-        file.write_all(&body)
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("flushing {}", temporary.display()))?;
-        fs::rename(&temporary, &journal_path)
-            .with_context(|| format!("publishing {}", journal_path.display()))?;
-        crate::util::sync_dir(transaction)?;
-        Ok(())
-    })();
-    if result.is_err() && created {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    crate::util::write_json_atomic(&journal_path, &temporary, record, "the publication journal")
 }
 
 fn read_publish_journal(transaction: &Path) -> Result<PublishJournal> {
-    let path = transaction.join(PUBLISH_JOURNAL);
-    let body = crate::util::read_regular_nofollow(&path)?;
-    serde_json::from_slice(&body).with_context(|| format!("parsing {}", path.display()))
-}
-
-fn validate_publish_journal(record: &PublishJournal) -> Result<()> {
-    if !valid_publish_id(&record.id) {
-        bail!("invalid store id in publication journal: {:?}", record.id);
-    }
-    if !valid_journal_name(&record.name) {
-        bail!(
-            "invalid package name in publication journal: {:?}",
-            record.name
-        );
-    }
-    if let Some(dir) = &record.store_directory {
-        if !valid_publish_id(dir) {
-            bail!("invalid store directory in publication journal: {:?}", dir);
-        }
-    }
-    Ok(())
+    crate::util::read_json_file(&transaction.join(PUBLISH_JOURNAL))
 }
 
 fn remove_path_if_present(path: &Path) -> Result<()> {
@@ -111,9 +54,8 @@ fn remove_path_if_present(path: &Path) -> Result<()> {
 }
 
 fn rollback_publish(paths: &Paths, transaction: &Path, record: &PublishJournal) -> Result<()> {
-    validate_publish_journal(record)?;
     if let Some(directory) = &record.store_directory {
-        let destination = layout::active_store_path(paths, &record.name, directory);
+        let destination = layout::active_store_path(paths, record.name.as_str(), directory.as_str());
         let backup = transaction.join("previous");
         match fs::symlink_metadata(&backup) {
             Ok(meta) if meta.file_type().is_dir() => {
@@ -142,12 +84,12 @@ fn rollback_publish(paths: &Paths, transaction: &Path, record: &PublishJournal) 
     }
     let destination = if let Some(entry) = layout::list_active_entries(paths)?
         .into_iter()
-        .find(|entry| entry.id == record.id)
+        .find(|entry| entry.id == record.id.as_str())
     {
         Some(entry.path)
     } else {
-        let group = layout::stores(paths).join(&record.name);
-        let suffix = format!("@{}", layout::short_id(&record.id));
+        let group = layout::stores(paths).join(record.name.as_str());
+        let suffix = format!("@{}", layout::short_id(record.id.as_str()));
         let mut matches = Vec::new();
         if let Ok(entries) = fs::read_dir(&group) {
             for entry in entries.flatten() {
@@ -166,7 +108,7 @@ fn rollback_publish(paths: &Paths, transaction: &Path, record: &PublishJournal) 
     if let Some(destination) = destination {
         remove_path_if_present(&destination)?;
     }
-    let legacy = layout::stores(paths).join(&record.id);
+    let legacy = layout::stores(paths).join(record.id.as_str());
     if legacy.exists() {
         remove_path_if_present(&legacy)?;
     }
@@ -184,7 +126,7 @@ pub(crate) fn fail_publish(
         Ok(()) => cause,
         Err(rollback) => anyhow::anyhow!(
             "store publication failed: {cause:#}; rollback of {} failed: {rollback:#}",
-            layout::directory(paths, &record.id).display()
+            layout::directory(paths, record.id.as_str()).display()
         ),
     }
 }
@@ -289,7 +231,6 @@ fn recover_publish_transaction(paths: &Paths, transaction: &Path) -> Result<()> 
             })
         }
     };
-    validate_publish_journal(&record)?;
     if record.committed {
         if record.profile_synced {
             remove_publish_transaction(transaction)
@@ -333,7 +274,10 @@ pub(crate) fn reconcile_pending_profile(
         }
         crate::profile::sync_after_store_change_with(
             paths,
-            &[(record.name.clone(), record.id.clone())],
+            &[(
+                record.name.as_str().to_string(),
+                record.id.as_str().to_string(),
+            )],
             lock,
         )?;
         mark_profile_synced(paths, &transaction, &record)?;

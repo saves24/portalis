@@ -19,7 +19,7 @@ pub(crate) fn tmpfiles_managed_var_dirs(paths: &Paths) -> Result<BTreeSet<String
         if !member.active {
             continue;
         }
-        let Some(entry) = entries.iter().find(|entry| entry.id == member.store_id) else {
+        let Some(entry) = entries.iter().find(|entry| entry.id == member.store_id.as_str()) else {
             continue;
         };
         let Some(capability) = &entry.manifest.runtime_capability else {

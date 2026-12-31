@@ -483,3 +483,4 @@ pub fn jobs() -> usize {
     }
     jobs_for(cpu_capacity(), available_memory_bytes())
 }
+

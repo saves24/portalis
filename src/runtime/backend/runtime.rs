@@ -190,6 +190,7 @@ pub(crate) fn available_for(paths: &Paths) -> bool {
     std::fs::symlink_metadata(paths.pstratum()).is_ok()
 }
 
+
 pub(crate) fn status_for(paths: &Paths) -> Result<Option<RuntimeSelection>> {
     select_for(paths)
 }

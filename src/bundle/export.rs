@@ -13,9 +13,14 @@ use crate::store::layout::StoreEntry;
 
 /// Exports `software` and its installed dependency closure as a
 /// `<name>-<version>.portalis-bundle` archive (or at `output` when given).
-pub(crate) fn export(paths: &Paths, software: &str, output: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn export(
+    paths: &Paths,
+    software: &str,
+    output: Option<&Path>,
+) -> Result<PathBuf> {
     let entries = crate::bundle::closure::resolve_export_closure(paths, software)?;
-    let Some(root) = entries.iter().rev().find(|entry| entry.name() == software) else {
+    let Some(root) = entries.iter().rev().find(|entry| entry.name() == software)
+    else {
         bail!("export root {software:?} is missing from the resolved closure");
     };
     if root.version().is_empty() {
@@ -40,7 +45,8 @@ pub(crate) fn export(paths: &Paths, software: &str, output: Option<&Path>) -> Re
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
 
-    let progress = crate::progress::start_bundle(software, root.version(), paths.is_user(), false);
+    let progress =
+        crate::progress::start_bundle(software, root.version(), paths.is_user(), false);
     let result = build_bundle(paths, &entries, &dest, &parent, software);
     if result.is_ok() {
         progress.finish();
@@ -74,8 +80,12 @@ fn prepare_destination(dest: &Path) -> Result<()> {
     };
     if let Err(error) = std::fs::create_dir_all(parent) {
         if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(error)
-                .with_context(|| format!("creating bundle output directory {}", parent.display()));
+            return Err(error).with_context(|| {
+                format!(
+                    "creating bundle output directory {}",
+                    parent.display()
+                )
+            });
         }
     }
     if !parent.is_dir() {
@@ -102,7 +112,12 @@ fn build_bundle(
     let staging = tempfile::Builder::new()
         .prefix(".portalis-bundle-")
         .tempdir_in(parent)
-        .with_context(|| format!("creating bundle staging directory in {}", parent.display()))?;
+        .with_context(|| {
+            format!(
+                "creating bundle staging directory in {}",
+                parent.display()
+            )
+        })?;
     let staging_path = staging.path();
 
     // Copy store trees, dependency-first.
@@ -119,10 +134,12 @@ fn build_bundle(
         ensure_safe_rel_path(rel)?;
         let target = staging_path.join("stores").join(rel);
         if let Some(dir) = target.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("creating {}", dir.display()))?;
         }
-        crate::archive::copy_tree(&entry.path, &target)
-            .with_context(|| format!("copying store {}", entry.path.display()))?;
+        crate::archive::copy_tree(&entry.path, &target).with_context(|| {
+            format!("copying store {}", entry.path.display())
+        })?;
         let rel_string = rel
             .components()
             .filter_map(|c| match c {
@@ -144,7 +161,8 @@ fn build_bundle(
     };
     meta.validate()?;
     let manifest_path = staging_path.join("bundle.json");
-    let manifest_bytes = serde_json::to_vec_pretty(&meta).context("serializing bundle.json")?;
+    let manifest_bytes = serde_json::to_vec_pretty(&meta)
+        .context("serializing bundle.json")?;
     let mut file = std::fs::File::create(&manifest_path)
         .with_context(|| format!("creating {}", manifest_path.display()))?;
     file.write_all(&manifest_bytes)
@@ -154,19 +172,21 @@ fn build_bundle(
 
     // Pack with trusted tar and a compressor.
     crate::progress::enter_phase(2);
-    let tar = crate::util::trusted_program("tar")
-        .context("a trusted `tar` is required to build the bundle but was not found")?;
+    let tar = crate::util::trusted_program("tar").context(
+        "a trusted `tar` is required to build the bundle but was not found",
+    )?;
     let (compressor, args): (std::path::PathBuf, Vec<&'static str>) =
-        if let Some(zstd) = crate::util::trusted_program("zstd") {
-            (zstd, vec!["-q", "-c"])
-        } else if let Some(gzip) = crate::util::trusted_program("gzip") {
-            (gzip, vec!["-c"])
-        } else {
-            bail!(
-                "neither a trusted `zstd` nor a trusted `gzip` is available to \
+        if let Some(zstd) = crate::util::trusted_program("zstd")
+    {
+        (zstd, vec!["-q", "-c"])
+    } else if let Some(gzip) = crate::util::trusted_program("gzip") {
+        (gzip, vec!["-c"])
+    } else {
+        bail!(
+            "neither a trusted `zstd` nor a trusted `gzip` is available to \
              compress the bundle"
-            );
-        };
+        );
+    };
 
     let temp_file = tempfile::NamedTempFile::new_in(parent).with_context(|| {
         format!(
@@ -228,7 +248,10 @@ fn pack_and_land(
             .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("spawning {compressor_label}"))?;
-        let mut pack_stdin = pack_child.stdin.take().expect("piped stdin");
+        let mut pack_stdin = pack_child
+            .stdin
+            .take()
+            .expect("piped stdin");
 
         let mut pump_error: Option<std::io::Error> = None;
         let mut buffer = [0u8; 64 * 1024];
@@ -236,7 +259,8 @@ fn pack_and_land(
             match tar_stdout.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(len) => {
-                    if pack_stdin.write_all(&buffer[..len]).is_err() || pack_stdin.flush().is_err()
+                    if pack_stdin.write_all(&buffer[..len]).is_err()
+                        || pack_stdin.flush().is_err()
                     {
                         break;
                     }
@@ -249,9 +273,9 @@ fn pack_and_land(
         }
         drop(pack_stdin);
 
-        let pack_status = pack_child
-            .wait()
-            .with_context(|| format!("waiting for {compressor_label}"))?;
+        let pack_status = pack_child.wait().with_context(|| {
+            format!("waiting for {compressor_label}")
+        })?;
         let tar_status = tar_child.wait().context("waiting for tar")?;
         if pump_error.is_some() {
             let _ = pack_child.kill();
@@ -273,16 +297,18 @@ fn pack_and_land(
     pack_result?;
 
     temp_file.as_file().sync_all().with_context(|| {
-        format!(
-            "syncing the temporary bundle output {}",
-            temp_path.display()
-        )
+        format!("syncing the temporary bundle output {}", temp_path.display())
     })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(temp_path, std::fs::Permissions::from_mode(0o644))
-            .with_context(|| format!("setting permissions 0o644 on {}", temp_path.display()))?;
+        std::fs::set_permissions(
+            temp_path,
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .with_context(|| {
+            format!("setting permissions 0o644 on {}", temp_path.display())
+        })?;
     }
     match std::fs::hard_link(temp_path, dest) {
         Ok(()) => {}
@@ -290,8 +316,9 @@ fn pack_and_land(
             bail!("output already exists: {}", dest.display());
         }
         Err(error) => {
-            return Err(error)
-                .with_context(|| format!("hard-linking the bundle into {}", dest.display()));
+            return Err(error).with_context(|| {
+                format!("hard-linking the bundle into {}", dest.display())
+            });
         }
     }
     // The file is kept under its final name; only the temporary name is
@@ -302,17 +329,6 @@ fn pack_and_land(
 
 /// Rejects absolute paths and any `..` component in a store-relative path.
 fn ensure_safe_rel_path(rel: &Path) -> Result<()> {
-    if rel.is_absolute() {
-        bail!("store path {:?} must be relative to the store root", rel);
-    }
-    for component in rel.components() {
-        match component {
-            Component::ParentDir => {
-                bail!("store path {:?} escapes the store root", rel);
-            }
-            Component::Normal(_) | Component::CurDir => {}
-            _ => bail!("store path {:?} contains an invalid component", rel),
-        }
-    }
+    crate::relpath::RelPath::parse(rel)?;
     Ok(())
 }

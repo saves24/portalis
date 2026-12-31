@@ -54,8 +54,7 @@ impl CasStore {
         Ok(())
     }
 
-    /// Makes the CAS root private and safely migrates legacy 0444 objects to
-    /// owner-only mode after validating type, ownership and path.
+    /// Makes the CAS root private and adjusts legacy object modes.
     pub(crate) fn ensure_private_storage(&self) -> Result<()> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         if self.validated.get() {
@@ -131,7 +130,7 @@ impl CasStore {
             }
             let is_object = name.len() == 64
                 && name.chars().all(|character| {
-                    character.is_ascii_hexdigit() && !character.is_ascii_uppercase()
+                    crate::util::is_lower_hex_digit(character)
                 });
             if !is_object {
                 if name.starts_with('.') {
@@ -189,7 +188,7 @@ impl CasStore {
         if expected_hash.len() != 64
             || !expected_hash
                 .chars()
-                .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase())
+                .all(crate::util::is_lower_hex_digit)
         {
             bail!("invalid CAS content hash");
         }
@@ -334,7 +333,7 @@ impl CasStore {
             };
             if name.len() != 64
                 || !name.chars().all(|character| {
-                    character.is_ascii_hexdigit() && !character.is_ascii_uppercase()
+                    crate::util::is_lower_hex_digit(character)
                 })
                 || referenced.contains(&name)
             {
@@ -413,7 +412,7 @@ pub(crate) fn inspect_object(path: &Path, expected_hash: &str) -> Result<()> {
     if expected_hash.len() != 64
         || !expected_hash
             .chars()
-            .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase())
+            .all(crate::util::is_lower_hex_digit)
     {
         bail!("invalid CAS content hash");
     }
@@ -506,3 +505,4 @@ fn verify_entry(path: &Path, expected_hash: &str) -> Result<()> {
     }
     Ok(())
 }
+

@@ -21,3 +21,4 @@ pub(crate) fn build(
     let (roots, _payload_work) = payload::add_package_payload(&mut plan, archive)?;
     finalize_plan(plan, &roots, |_| Ok(()), cas, root_path, user_scope, false)
 }
+

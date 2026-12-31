@@ -50,7 +50,7 @@ pub(crate) fn parse_pkginfo(text: &str) -> Result<PackageMetadata> {
     }
     let name = name.ok_or_else(|| anyhow::anyhow!(".PKGINFO has no pkgname"))?;
     let version = version.ok_or_else(|| anyhow::anyhow!(".PKGINFO has no pkgver"))?;
-    if !crate::recipe::valid_package_name(&name) {
+    if crate::recipe::PackageName::parse(&name).is_err() {
         bail!("invalid Arch package name: {name:?}");
     }
     if version.is_empty()
@@ -69,3 +69,4 @@ pub(crate) fn parse_pkginfo(text: &str) -> Result<PackageMetadata> {
         depends,
     })
 }
+

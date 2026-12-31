@@ -33,14 +33,13 @@ impl BundleMeta {
         if self.schema != BUNDLE_SCHEMA {
             bail!(
                 "bundle schema is {}, expected {}",
-                self.schema,
-                BUNDLE_SCHEMA
+                self.schema, BUNDLE_SCHEMA
             );
         }
         if self.root.is_empty() {
             bail!("bundle root package name is empty");
         }
-        if !crate::recipe::valid_package_name(&self.root) {
+        if crate::recipe::PackageName::parse(&self.root).is_err() {
             bail!("bundle root {:?} is not a valid package name", self.root);
         }
         if self.stores.is_empty() {
@@ -79,7 +78,9 @@ fn validate_store_rel_path(rel: &str) -> Result<()> {
         bail!("bundle store path {rel:?} is empty");
     }
     if parts.len() != 3 {
-        bail!("bundle store path {rel:?} must be of the form stores/<name>/<dir>");
+        bail!(
+            "bundle store path {rel:?} must be of the form stores/<name>/<dir>"
+        );
     }
     if parts[0] != "stores" {
         bail!("bundle store path {rel:?} must be under stores/");
@@ -91,8 +92,8 @@ fn validate_store_rel_path(rel: &str) -> Result<()> {
 pub(crate) fn parse_bundle_meta(bytes: &[u8]) -> Result<BundleMeta> {
     let text = std::str::from_utf8(bytes)
         .map_err(|err| anyhow::anyhow!("bundle.json is not valid UTF-8: {err}"))?;
-    let meta: BundleMeta =
-        serde_json::from_str(text).map_err(|err| anyhow::anyhow!("invalid bundle.json: {err}"))?;
+    let meta: BundleMeta = serde_json::from_str(text)
+        .map_err(|err| anyhow::anyhow!("invalid bundle.json: {err}"))?;
     meta.validate()?;
     Ok(meta)
 }
@@ -118,18 +119,9 @@ pub(crate) fn is_bundle_archive(path: &Path) -> bool {
 /// Joins a safe store-relative path to the bundle base, keeping the result
 /// inside the base directory.
 pub(crate) fn resolve_bundle_rel_path(base: &Path, rel: &str) -> Result<PathBuf> {
-    let relative = Path::new(rel);
-    if relative.is_absolute() {
-        bail!("bundle path {rel:?} must be relative");
-    }
-    for component in relative.components() {
-        match component {
-            Component::ParentDir => bail!("bundle path {rel:?} escapes the bundle"),
-            Component::Normal(_) | Component::CurDir => {}
-            _ => bail!("bundle path {rel:?} contains an invalid component"),
-        }
-    }
-    let joined = base.join(relative);
+    let rel_path = crate::relpath::RelPath::parse(rel)?;
+    let relative = rel_path.as_path();
+    let joined = rel_path.join_onto(base);
     // Every non-punct component of the relative path reappears, verbatim, at
     // the end of the joined path.
     let relative_parts: Vec<_> = relative
@@ -148,3 +140,4 @@ pub(crate) fn resolve_bundle_rel_path(base: &Path, rel: &str) -> Result<PathBuf>
     }
     Ok(joined)
 }
+

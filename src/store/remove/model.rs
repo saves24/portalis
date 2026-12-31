@@ -29,6 +29,7 @@ pub(super) struct RemovalRecord {
     pub(super) path: String,
 }
 
+
 /// Removes every published store as one recoverable transaction.
 pub(crate) fn remove_all(paths: &Paths, _lock: &WriteLock) -> Result<Vec<String>> {
     let entries = layout::list_entries_strict(paths)?;

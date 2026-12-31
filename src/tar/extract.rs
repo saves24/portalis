@@ -302,10 +302,7 @@ pub(crate) fn open_member_at(
     Ok(retry)
 }
 
-/// A lexical pre-filter on a link target: a target with more `..` components
-/// than the member has depth is refused before the link is created. It cannot
-/// see through an intermediate symlink — `crate::archive::validate_tree_links`
-/// resolves every component after unpacking and is the check that holds.
+/// Rejects a relative link target with more `..` components than the member depth.
 pub(crate) fn ensure_link_stays_inside(path: &str, target: &str) -> Result<()> {
     if target.starts_with('/') {
         return Ok(());
@@ -329,18 +326,8 @@ pub(crate) fn ensure_link_stays_inside(path: &str, target: &str) -> Result<()> {
 
 /// Splits a member path, refusing anything that could leave the tree.
 pub(crate) fn safe_parts(path: &str) -> Result<Vec<String>> {
-    if path.starts_with('/') {
-        bail!("archive member has an absolute path: {path:?}");
-    }
-    let mut parts = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => continue,
-            ".." => bail!("archive member climbs out of the tree: {path}"),
-            other => parts.push(other.to_string()),
-        }
-    }
-    Ok(parts)
+    let rel = crate::relpath::RelPath::parse(path)?;
+    Ok(rel.components().map(str::to_string).collect())
 }
 
 /// Opens, creating as needed, every directory in `dirs` without following links.
@@ -383,3 +370,4 @@ pub(crate) fn ensure_dirs(
     }
     Ok(current)
 }
+

@@ -33,7 +33,7 @@ pub(crate) fn apply(
         if !member.active {
             continue;
         }
-        let Some(entry) = entries.iter().find(|entry| entry.id == member.store_id) else {
+        let Some(entry) = entries.iter().find(|entry| entry.id == member.store_id.as_str()) else {
             continue;
         };
         let Some(capability) = &entry.manifest.runtime_capability else {

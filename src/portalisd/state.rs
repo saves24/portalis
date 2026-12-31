@@ -10,7 +10,6 @@ use crate::portalisd::{integrity, pending};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -193,20 +192,18 @@ fn write(paths: &Paths, record: &IntegrityState) -> Result<()> {
     let _ = fs::remove_file(&temporary);
     let body = serde_json::to_vec(record).context("encoding the integrity state")?;
     {
-        let mut file = crate::util::create_private(&temporary)?;
-        file.write_all(&body)
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        file.write_all(b"\n")
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing {}", temporary.display()))?;
+        let mut body = body;
+        body.push(b'\n');
+        crate::util::write_temp(&temporary, &body, 0o600)?;
     }
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
         .with_context(|| format!("setting permissions on {}", temporary.display()))?;
     fs::rename(&temporary, &destination)
         .with_context(|| format!("publishing {}", destination.display()))?;
     if let Some(parent) = destination.parent() {
-        let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
+        if let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            crate::util::warn(format_args!("{}: {error}", parent.display()));
+        }
     }
     Ok(())
 }

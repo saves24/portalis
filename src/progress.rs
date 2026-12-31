@@ -136,10 +136,7 @@ fn print_header(state: &mut State) {
     if state.version.is_empty() {
         eprintln!("{} {} ({})", action, state.name, state.scope);
     } else {
-        eprintln!(
-            "{} {} {} ({})",
-            action, state.name, state.version, state.scope
-        );
+        eprintln!("{} {} {} ({})", action, state.name, state.version, state.scope);
     }
     eprintln!();
     state.header_printed = true;
@@ -269,7 +266,12 @@ impl Drop for ProgressGuard {
     }
 }
 
-fn start_with_kind(name: &str, version: &str, user_scope: bool, kind: Kind) -> ProgressGuard {
+fn start_with_kind(
+    name: &str,
+    version: &str,
+    user_scope: bool,
+    kind: Kind,
+) -> ProgressGuard {
     let enabled = !util::is_quiet();
     let state = State {
         enabled,

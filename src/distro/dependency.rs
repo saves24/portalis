@@ -18,7 +18,7 @@ pub(crate) fn build_dependency(
     operator: Option<&str>,
     version: Option<&str>,
 ) -> Option<Dependency> {
-    if !crate::recipe::valid_package_name(package) {
+    if crate::recipe::PackageName::parse(package).is_err() {
         return None;
     }
     let constraint = match (operator, version) {

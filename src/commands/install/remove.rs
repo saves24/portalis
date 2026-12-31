@@ -30,9 +30,9 @@ pub(crate) fn store_remove(
     if name.contains('@') {
         bail!("use the software name without a selector");
     }
-    if !crate::recipe::valid_package_name(name) {
-        bail!("invalid software name: {name}");
-    }
+    let parsed = crate::recipe::PackageName::parse(name)
+        .map_err(|_| anyhow::anyhow!("invalid software name: {name}"))?;
+    let name = parsed.as_str();
     let entries: Vec<_> = crate::store::layout::list_entries_strict(paths)?
         .into_iter()
         .filter(|entry| entry.manifest.plan.metadata.name == name)

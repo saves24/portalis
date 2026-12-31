@@ -62,3 +62,4 @@ fn classify(messages: Vec<String>) -> IntegrityFindings {
 pub fn failures(paths: &Paths) -> Result<Vec<String>> {
     Ok(findings(paths)?.failures)
 }
+

@@ -69,10 +69,7 @@ pub(super) fn activate_and_sync(
     Ok(())
 }
 
-/// Sidecar marker recording a host sync that failed after host integration
-/// took effect; the current sync_host_state always runs the full sync
-/// sequence, and the marker is removed only after every sync stage in the
-/// current run succeeds.
+/// Marks an unfinished host sync until every sync stage succeeds.
 const HOST_SYNC_PENDING: &str = "host-sync-pending";
 
 fn host_sync_pending_path(paths: &Paths) -> PathBuf {
@@ -80,10 +77,6 @@ fn host_sync_pending_path(paths: &Paths) -> PathBuf {
 }
 
 /// Syncs host links, host integration, /var directories, and /etc defaults.
-///
-/// The full sync sequence below is always executed (never skipped by
-/// cached/unchanged paths); when a `host-sync-pending` marker exists it is
-/// removed only after every sync stage in the current run succeeds.
 pub(super) fn sync_host_state(paths: &Paths, old_generation: Option<u64>) -> Result<()> {
     let pending_marker = host_sync_pending_path(paths);
     let pending = matches!(
@@ -174,7 +167,7 @@ pub(crate) fn reconcile(paths: &Paths, _lock: &WriteLock) -> Result<()> {
     let has_missing = current.as_ref().is_some_and(|m| {
         m.members
             .iter()
-            .any(|member| !entries.iter().any(|e| e.id == member.store_id))
+            .any(|member| !entries.iter().any(|e| e.id == member.store_id.as_str()))
     });
     let needs_initial = current.is_none() && !entries.is_empty();
 
@@ -220,7 +213,7 @@ pub(crate) fn sync_after_store_change_with(
             .find(|(candidate, _)| candidate == &name)
             .map(|(_, store_id)| store_id);
         let store_id = if let Some(store_id) = preferred_id {
-            Some(store_id.clone())
+            Some(crate::store::layout::StoreId::parse(store_id)?)
         } else if let Some(manifest) = &current {
             match manifest
                 .members
@@ -237,7 +230,7 @@ pub(crate) fn sync_after_store_change_with(
                 .collect();
             match same_name.len() {
                 0 => continue,
-                1 => Some(same_name[0].id.clone()),
+                1 => Some(crate::store::layout::StoreId::parse(&same_name[0].id)?),
                 _ => bail!(
                     "ambiguous stores for {}: multiple stores exist; specify a preferred store",
                     name
@@ -247,7 +240,7 @@ pub(crate) fn sync_after_store_change_with(
         let Some(store_id) = store_id else {
             continue;
         };
-        let entry = match all_entries.iter().find(|entry| entry.id == store_id) {
+        let entry = match all_entries.iter().find(|entry| entry.id == store_id.as_str()) {
             Some(entry) => entry,
             None => {
                 if preferred_id.is_some() {
@@ -265,7 +258,7 @@ pub(crate) fn sync_after_store_change_with(
         entries.push(entry.clone());
         members.push(ProfileMember {
             name: entry.manifest.plan.metadata.name.clone(),
-            store_id: entry.id.clone(),
+            store_id: crate::store::layout::StoreId::parse(&entry.id)?,
             version: entry.manifest.plan.metadata.version.clone(),
             active: true,
             priority: 0,
@@ -354,7 +347,7 @@ pub(super) fn rebuild_generation_tree(
     let entries = layout::list_entries(paths)?;
     let mut tree_members = Vec::new();
     for member in &manifest.members {
-        let entry = entries.iter().find(|entry| entry.id == member.store_id);
+        let entry = entries.iter().find(|entry| entry.id == member.store_id.as_str());
         let Some(entry) = entry else {
             bail!(
                 "profile member {} store_id {} is missing",

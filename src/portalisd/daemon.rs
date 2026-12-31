@@ -42,6 +42,10 @@ struct FileFingerprint {
     ctime_nsec: i64,
 }
 
+fn warn(message: std::fmt::Arguments<'_>) {
+    eprintln!("portalisd: {message}");
+}
+
 fn fingerprint_meta(path: &std::path::Path, follow_links: bool) -> Option<FileFingerprint> {
     let meta = if follow_links {
         fs::metadata(path).ok()?
@@ -66,8 +70,7 @@ fn integrity_fingerprint(paths: &Paths) -> IntegrityFingerprint {
     }
 }
 
-/// Doubles the monitor interval when a scan took longer than 5 seconds (capped
-/// at 10 minutes) and shrinks it back to the 60-second base otherwise.
+/// Doubles the monitor interval after a slow scan, else resets it to base.
 fn next_monitor_interval(current: Duration, elapsed: Duration) -> Duration {
     if elapsed > MONITOR_SLOW_SCAN {
         std::cmp::min(current.saturating_mul(2), MONITOR_MAX_INTERVAL)
@@ -240,7 +243,7 @@ fn serve(paths: &Paths) -> Result<()> {
     }
 
     if let Err(error) = state::refresh(paths) {
-        eprintln!("portalisd: initial integrity state failed: {error:#}");
+        warn(format_args!("initial integrity state failed: {error:#}"));
         if let Err(write_error) = state::record_failure(paths, &error) {
             eprintln!("portalisd: failed to record integrity failure state: {write_error:#}");
         }
@@ -272,11 +275,9 @@ fn serve(paths: &Paths) -> Result<()> {
                 Ok(record) if record.busy => println!("portalisd: integrity monitor busy"),
                 Ok(record) => println!("portalisd: integrity state {}", record.state),
                 Err(error) => {
-                    eprintln!("portalisd: integrity monitor failed: {error:#}");
+                    warn(format_args!("integrity monitor failed: {error:#}"));
                     if let Err(write_error) = state::record_failure(&monitor_paths, &error) {
-                        eprintln!(
-                            "portalisd: failed to record integrity failure state: {write_error:#}"
-                        );
+                        warn(format_args!("failed to record integrity failure state: {write_error:#}"));
                     }
                 }
             }
@@ -294,14 +295,14 @@ fn serve(paths: &Paths) -> Result<()> {
                     println!("portalisd: maintenance {}", outcome.as_str());
                 }
                 Ok(None) => {}
-                Err(error) => eprintln!("portalisd: maintenance failed: {error:#}"),
+                Err(error) => warn(format_args!("maintenance failed: {error:#}")),
             }
             match recovery::recover(&maintenance_paths) {
                 Ok(restored) if restored > 0 => {
                     println!("portalisd: recovered {restored} interrupted path(s)");
                 }
                 Ok(_) => {}
-                Err(error) => eprintln!("portalisd: journal recovery failed: {error:#}"),
+                Err(error) => warn(format_args!("journal recovery failed: {error:#}")),
             }
         }
     });
@@ -339,10 +340,10 @@ fn serve(paths: &Paths) -> Result<()> {
         match stream {
             Ok(stream) => {
                 if let Err(error) = handle(stream, paths) {
-                    eprintln!("portalisd: request failed: {error:#}");
+                    warn(format_args!("request failed: {error:#}"));
                 }
             }
-            Err(error) => eprintln!("portalisd: accept failed: {error}"),
+            Err(error) => warn(format_args!("accept failed: {error}")),
         }
     }
     Ok(())
@@ -552,3 +553,4 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     }
     Ok(credentials.uid)
 }
+

@@ -44,6 +44,7 @@ fn parts_of(path: &Path) -> Result<Vec<Part>> {
     Ok(parts)
 }
 
+
 pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result<usize> {
     let stage_root = format!("{BUILD_ROOT}/stage");
     let mut rewritten = 0usize;

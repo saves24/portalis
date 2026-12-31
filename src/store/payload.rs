@@ -263,3 +263,4 @@ fn extract_payload(archive: &Path, work: &Path, destination: &Path) -> Result<()
     crate::distro::deb::extract_member(&payload, destination)
         .with_context(|| format!("extracting the payload of {}", archive.display()))
 }
+

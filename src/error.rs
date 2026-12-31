@@ -80,3 +80,4 @@ fn from_errno(error: &std::io::Error) -> Option<Code> {
         _ => None,
     }
 }
+

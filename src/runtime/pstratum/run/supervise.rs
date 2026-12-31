@@ -24,7 +24,7 @@ pub(super) fn supervise_child(
     );
     record.protections = protections;
     if let Err(error) = record::write_run_record(root, &record) {
-        eprintln!("pstratum: warning: cannot write initial run record: {error}");
+        warn(format_args!("cannot write initial run record: {error}"));
     }
 
     let mut status: libc::c_int = 0;
@@ -43,7 +43,7 @@ pub(super) fn supervise_child(
                 record.reason = Some(format!("stopped by signal SIG{signal}"));
                 record.updated_at_ms = protocol::now_ms();
                 if let Err(error) = record::write_run_record(root, &record) {
-                    eprintln!("pstratum: warning: cannot write stopped run record: {error}");
+                    warn(format_args!("cannot write stopped run record: {error}"));
                 }
                 continue;
             }
@@ -52,7 +52,7 @@ pub(super) fn supervise_child(
                 record.reason = None;
                 record.updated_at_ms = protocol::now_ms();
                 if let Err(error) = record::write_run_record(root, &record) {
-                    eprintln!("pstratum: warning: cannot write running run record: {error}");
+                    warn(format_args!("cannot write running run record: {error}"));
                 }
                 continue;
             }
@@ -71,7 +71,7 @@ pub(super) fn supervise_child(
                 }
                 record.updated_at_ms = protocol::now_ms();
                 if let Err(error) = record::write_run_record(root, &record) {
-                    eprintln!("pstratum: warning: cannot write exited run record: {error}");
+                    warn(format_args!("cannot write exited run record: {error}"));
                 }
                 return Ok(code);
             }
@@ -83,7 +83,7 @@ pub(super) fn supervise_child(
                 record.reason = Some(format!("killed by signal {signal}"));
                 record.updated_at_ms = protocol::now_ms();
                 if let Err(error) = record::write_run_record(root, &record) {
-                    eprintln!("pstratum: warning: cannot write failed run record: {error}");
+                    warn(format_args!("cannot write failed run record: {error}"));
                 }
                 unsafe {
                     libc::signal(signal, libc::SIG_DFL);
@@ -95,7 +95,7 @@ pub(super) fn supervise_child(
             record.reason = Some(format!("unexpected wait status {status}"));
             record.updated_at_ms = protocol::now_ms();
             if let Err(error) = record::write_run_record(root, &record) {
-                eprintln!("pstratum: warning: cannot write failed run record: {error}");
+                warn(format_args!("cannot write failed run record: {error}"));
             }
             return Ok(1);
         }
@@ -111,10 +111,14 @@ pub(super) fn supervise_child(
         record.reason = Some(format!("waitpid failed: {error}"));
         record.updated_at_ms = protocol::now_ms();
         if let Err(write_error) = record::write_run_record(root, &record) {
-            eprintln!("pstratum: warning: cannot write failed run record: {write_error}");
+            warn(format_args!("cannot write failed run record: {write_error}"));
         }
         return Err(anyhow::anyhow!(
             "waiting for child process {child_pid}: {error}"
         ));
     }
 }
+fn warn(message: std::fmt::Arguments<'_>) {
+    eprintln!("pstratum: warning: {message}");
+}
+

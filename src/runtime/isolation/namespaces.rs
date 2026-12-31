@@ -168,6 +168,7 @@ impl Isolation {
         Ok(command)
     }
 
+
     pub(crate) fn wait(&self, child: &mut Child) -> Result<ExitStatus> {
         let pid = child.id() as i32;
         if !self.process_group {
@@ -188,6 +189,8 @@ impl Isolation {
         }
         child.wait().context("waiting for an isolated process")
     }
+
+
 
     pub(crate) fn destroy(mut self) -> Result<()> {
         if let Some(scratch) = self.scratch.take() {

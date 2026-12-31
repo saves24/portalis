@@ -162,3 +162,4 @@ pub(crate) fn finish_plan(
     )?;
     finalize(paths, &staging, archive_sha256, plan, mode, _lock)
 }
+

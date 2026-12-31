@@ -88,3 +88,4 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
 
     report.finish()
 }
+

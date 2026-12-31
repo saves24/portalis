@@ -175,3 +175,4 @@ pub(super) fn host_source_is_portalis_owned(source: &Path) -> bool {
     }
     normalized.starts_with(var_root)
 }
+
