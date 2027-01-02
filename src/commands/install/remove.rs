@@ -4,7 +4,8 @@ use crate::paths::Paths;
 use crate::util::WriteLock;
 
 /// Removes an application store. The caller has already taken the state
-/// lock and recovered pending work.
+/// lock and recovered pending work. Removed store directories are deleted
+/// immediately.
 pub(crate) fn store_remove(
     name: Option<&str>,
     all: bool,

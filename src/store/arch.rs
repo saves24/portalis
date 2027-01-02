@@ -34,6 +34,16 @@ pub(crate) fn install(
 ) -> Result<Installed> {
     let package = read_package(archive)?;
     let metadata = package.0.clone();
+    if let Some(installed) = super::install::reuse_same_version_store(
+        paths,
+        &metadata.name,
+        &metadata.version,
+        archive_sha256,
+        _lock,
+    )? {
+        return Ok(installed);
+    }
+    super::install::preflight_native_dependencies(&metadata, super::PackageFormat::Arch, host)?;
     let lifecycle =
         super::lifecycle::inspect_arch(package.1.path(), &metadata.name, &metadata.version)?;
     for name in METADATA_FILES {
@@ -65,6 +75,16 @@ pub(crate) fn install(
 pub(crate) fn read_metadata(archive: &Path) -> Result<PackageMetadata> {
     let package = read_package(archive)?;
     Ok(package.0)
+}
+
+/// Inspects the lifecycle hooks of an Arch package without installing it.
+pub(crate) fn read_lifecycle(
+    archive: &Path,
+    metadata: &PackageMetadata,
+) -> Result<super::lifecycle::PackageLifecycle> {
+    let (package_metadata, package) = read_package(archive)?;
+    let _ = package_metadata;
+    super::lifecycle::inspect_arch(package.path(), &metadata.name, &metadata.version)
 }
 
 fn read_package(archive: &Path) -> Result<(PackageMetadata, tempfile::TempDir)> {
@@ -107,7 +127,6 @@ fn add_host_link(plan: &mut StorePlan, target: &str) -> Result<()> {
         package: None,
         original_mode: None,
         original_capability: None,
-        identity: None,
         mode: metadata.permissions().mode() & 0o7777,
         kind: PlanEntryKind::Symlink {
             target: link.to_string_lossy().to_string(),

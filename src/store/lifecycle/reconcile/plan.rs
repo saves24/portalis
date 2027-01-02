@@ -27,37 +27,6 @@ pub(crate) fn reconcile_plan(
         paths.iter().map(|(target, _)| target.clone()).collect();
     plan.entries
         .retain(|entry| existing_targets.contains(&entry.target));
-    let mut owners = std::collections::BTreeMap::new();
-    let mut inode_groups: std::collections::BTreeMap<(u64, u64), Vec<String>> =
-        std::collections::BTreeMap::new();
-    for (target, path) in &paths {
-        let metadata = fs::symlink_metadata(path)
-            .with_context(|| format!("inspecting lifecycle output {}", path.display()))?;
-        owners.insert(
-            target.clone(),
-            (metadata.uid(), metadata.gid(), metadata.mtime() as u32),
-        );
-        if metadata.file_type().is_file() {
-            inode_groups
-                .entry((metadata.dev(), metadata.ino()))
-                .or_default()
-                .push(target.clone());
-        }
-    }
-    let mut hardlinks = std::collections::BTreeMap::new();
-    for group in inode_groups.values() {
-        if group.len() < 2 {
-            continue;
-        }
-        let representative = group.iter().min().cloned().unwrap_or_default();
-        for alias in group {
-            if alias != &representative {
-                hardlinks.insert(alias.clone(), representative.clone());
-            }
-        }
-    }
-    plan.owners = owners;
-    plan.hardlinks = hardlinks;
     for (target, path) in paths {
         if target == "/manifest.json" {
             continue;
@@ -89,10 +58,25 @@ pub(crate) fn reconcile_plan(
         } else {
             None
         };
+        let needs_owner_normalization = metadata.file_type().is_file()
+            && unsafe { libc::geteuid() } == 0
+            && (metadata.uid() != 0 || metadata.gid() != 0);
         if special_mode != 0 {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).with_context(|| {
                 format!("removing privilege bits from lifecycle output {target}")
             })?;
+        }
+        if needs_owner_normalization {
+            crate::store::root::normalize_store_owner(&path)?;
+            if let Some(hex) = actual_capability.as_deref() {
+                let raw =
+                    crate::file_capability::decode_capability_hex(hex).with_context(|| {
+                        format!("decoding capability for lifecycle output {target}")
+                    })?;
+                crate::file_capability::set_file_capability(&path, &raw).with_context(|| {
+                    format!("restoring capability on lifecycle output {target}")
+                })?;
+            }
         }
         if let Some(existing) = plan.entries.iter_mut().find(|entry| entry.target == target) {
             if special_mode != 0 {
@@ -135,7 +119,6 @@ pub(crate) fn reconcile_plan(
                         .original_mode
                         .or((special_mode != 0).then_some(raw_mode)),
                     original_capability: None,
-                    identity: None,
                     mode,
                     kind: crate::store::plan::PlanEntryKind::Symlink { target: link },
                     origin: crate::store::plan::PlanEntryOrigin::Package,
@@ -157,7 +140,6 @@ pub(crate) fn reconcile_plan(
                         .original_mode
                         .or((special_mode != 0).then_some(raw_mode)),
                     original_capability: None,
-                    identity: None,
                     mode,
                     kind: crate::store::plan::PlanEntryKind::Directory,
                     origin: crate::store::plan::PlanEntryOrigin::Package,
@@ -186,7 +168,6 @@ pub(crate) fn reconcile_plan(
                     } else {
                         actual_capability.clone()
                     },
-                    identity: None,
                     mode,
                     kind,
                     origin: crate::store::plan::PlanEntryOrigin::Package,
@@ -214,7 +195,6 @@ pub(crate) fn reconcile_plan(
             package: Some(plan.metadata.name.clone()),
             original_mode: (special_mode != 0).then_some(raw_mode),
             original_capability: actual_capability.clone(),
-            identity: None,
             mode,
             kind,
             origin: crate::store::plan::PlanEntryOrigin::Package,

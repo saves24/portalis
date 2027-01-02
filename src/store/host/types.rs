@@ -24,6 +24,26 @@ pub(crate) trait HostIndex {
         constraint: Option<&VersionConstraint>,
     ) -> Result<Option<HostPackage>>;
 
+    /// Resolves a package without downloading it; used by preflight checks
+    /// so they agree with resolution while staying read-only.
+    fn package_without_download(
+        &self,
+        name: &str,
+        constraint: Option<&VersionConstraint>,
+    ) -> Result<Option<HostPackage>> {
+        self.package(name, constraint)
+    }
+
+    /// Path to an archive downloaded by `package`, when the host downloads
+    /// package files (used to turn missing host dependencies into stores).
+    fn downloaded_archive_file(
+        &self,
+        _name: &str,
+        _constraint: Option<&VersionConstraint>,
+    ) -> Option<PathBuf> {
+        None
+    }
+
     fn prefetch(&self, _requirements: &[String]) {}
 
     fn architecture(&self) -> Result<String> {
@@ -46,6 +66,11 @@ pub(crate) trait HostIndex {
     /// True when `package` can resolve package names through a native database.
     fn uses_packages(&self) -> bool {
         true
+    }
+
+    /// True when host entries are kept in the plan's package list.
+    fn keeps_host_entries(&self) -> bool {
+        self.uses_packages()
     }
 
     /// Host library files used when the native package database is unavailable.

@@ -2,9 +2,8 @@
 
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
@@ -69,39 +68,11 @@ pub fn read_state_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 /// Writes sidecar JSON atomically: temp create_new, write, sync, rename,
 /// chmod 0644, then syncs the parent directory.
 pub fn write_state_file(path: &Path, data: &[u8]) -> Result<()> {
-    let dir = path
-        .parent()
-        .context("state file has no parent directory")?;
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(
-        ".{}-{}-{}.tmp",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "state".to_string()),
-        std::process::id(),
-        unique
-    ));
-    util::write_temp(&tmp, data, 0o644)?;
-    fs::rename(&tmp, path)
-        .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o644))
-        .with_context(|| format!("setting permissions on {}", path.display()))?;
-    sync_parent(path)
+    let tmp = util::atomic_temp_path(path, "state");
+    util::write_atomic(path, &tmp, data, 0o644, "state file")
 }
 
 /// Removes a sidecar file and syncs the parent directory.
 pub fn remove_state_file(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => sync_parent(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
-    }
-}
-
-fn sync_parent(path: &Path) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        util::sync_dir(dir).with_context(|| format!("syncing directory {}", dir.display()))?;
-    }
-    Ok(())
+    util::remove_file_synced(path)
 }

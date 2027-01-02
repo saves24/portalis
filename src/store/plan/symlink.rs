@@ -150,7 +150,6 @@ pub(crate) fn add_usrmerge_host_links(plan: &mut StorePlan) -> Result<()> {
             package: None,
             original_mode: None,
             original_capability: None,
-            identity: None,
             mode: metadata.permissions().mode() & 0o7777,
             kind: PlanEntryKind::Symlink {
                 target: link_text.to_string(),

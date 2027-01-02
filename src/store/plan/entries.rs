@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::symlink::canonical_usrmerge_target;
+
+use super::StorePlan;
 use super::{PlanEntry, PlanEntryKind, PlanEntryOrigin};
 
 pub(crate) fn normalized_symlink_target(link: &str, target: &str) -> String {
@@ -50,6 +52,21 @@ pub(super) fn plan_entry(
     source: &Path,
     root: Option<&Path>,
     package_origin: bool,
+) -> Result<Option<PlanEntry>> {
+    plan_entry_inner(source, root, package_origin, true)
+}
+
+/// Plans a host library file entry without hashing its contents. The sha256 is
+/// left as an empty placeholder; metadata and capability checks still run.
+pub(super) fn plan_host_library_entry(source: &Path) -> Result<Option<PlanEntry>> {
+    plan_entry_inner(source, None, false, false)
+}
+
+fn plan_entry_inner(
+    source: &Path,
+    root: Option<&Path>,
+    package_origin: bool,
+    hash: bool,
 ) -> Result<Option<PlanEntry>> {
     let metadata = match fs::symlink_metadata(source) {
         Ok(metadata) => metadata,
@@ -100,10 +117,12 @@ pub(super) fn plan_entry(
                 other.description()
             ),
         };
-        let sha256 = if capability.is_some() {
-            crate::store::cas::hash_verified_source_allow_capability(source)?
+        let sha256 = if !hash {
+            String::new()
+        } else if capability.is_some() {
+            crate::store::hash::hash_verified_source_allow_capability(source)?
         } else {
-            crate::store::cas::hash_verified_source(source)?
+            crate::store::hash::hash_verified_source(source)?
         };
         if capability.is_some() {
             original_capability = capability;
@@ -111,15 +130,6 @@ pub(super) fn plan_entry(
         PlanEntryKind::File { sha256 }
     } else {
         anyhow::bail!("unsupported host file type: {}", source.display());
-    };
-    let identity = if metadata.file_type().is_file() {
-        Some((metadata.dev(), metadata.ino()))
-    } else if metadata.file_type().is_symlink() {
-        fs::metadata(source)
-            .ok()
-            .map(|target| (target.dev(), target.ino()))
-    } else {
-        None
     };
     let target = canonical_usrmerge_target(target);
     Ok(Some(PlanEntry {
@@ -129,7 +139,6 @@ pub(super) fn plan_entry(
         package: None,
         original_mode: None,
         original_capability,
-        identity,
         mode,
         kind,
         origin: if package_origin {
@@ -176,3 +185,44 @@ pub(super) fn host_source_is_portalis_owned(source: &Path) -> bool {
     normalized.starts_with(var_root)
 }
 
+
+pub(crate) fn append_host_library_file(
+    plan: &mut StorePlan,
+    source: &std::path::Path,
+) -> Result<bool> {
+    let Some(entry) = plan_host_library_entry(source)? else {
+        return Ok(false);
+    };
+    if plan
+        .entries
+        .iter()
+        .any(|existing| existing.target == entry.target)
+    {
+        return Ok(false);
+    }
+    plan.entries.push(entry);
+    Ok(true)
+}
+
+pub(crate) fn append_package_entries(
+    plan: &mut StorePlan,
+    package: &crate::store::host::HostPackage,
+) -> Result<()> {
+    let mut seen: std::collections::HashSet<String> = plan
+        .entries
+        .iter()
+        .map(|entry| entry.target.clone())
+        .collect();
+    for source in &package.files {
+        let Some(mut entry) = plan_entry(source, package.root.as_deref(), package.root.is_some())?
+        else {
+            continue;
+        };
+        if !seen.insert(entry.target.clone()) {
+            continue;
+        }
+        entry.package = Some(package.name.clone());
+        plan.entries.push(entry);
+    }
+    Ok(())
+}

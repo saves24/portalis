@@ -183,7 +183,7 @@ fn validate_kinds(recipe: &Recipe) -> Result<()> {
         other => bail!("unknown source.kind '{other}'"),
     }
     match recipe.build.system.as_str() {
-        "autotools" | "meson" | "cargo" | "cmake" | "python" | "go" | "custom" => {}
+        "autotools" | "meson" | "cargo" | "cmake" | "python" | "go" | "gn" | "custom" => {}
         other => bail!("unknown build.system '{other}'"),
     }
     Ok(())

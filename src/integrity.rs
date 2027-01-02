@@ -26,6 +26,7 @@ fn parse_digest(text: &str) -> Option<&str> {
 }
 
 
+
 /// The same check with a caller-facing archive name for error messages.
 pub(crate) fn inspect_named(archive: &Path, display: &Path) -> Result<ArchiveDigest> {
     inspect_impl(archive, display)

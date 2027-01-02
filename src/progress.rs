@@ -10,12 +10,6 @@ use crate::util;
 pub(crate) enum Kind {
     Prebuilt,
     Source,
-    // Bundle feature is disabled until complete: keep the variants and their
-    // progress plumbing for later reuse (allow only while the CLI is hidden).
-    #[allow(dead_code)]
-    BundleExport,
-    #[allow(dead_code)]
-    BundleImport,
 }
 
 struct State {
@@ -52,20 +46,6 @@ const SOURCE_LABELS: [&str; 5] = [
     "Compiling",
     "Installing",
 ];
-const BUNDLE_EXPORT_LABELS: [&str; 5] = [
-    "Collecting stores",
-    "Writing manifest",
-    "Packing bundle",
-    "Finalizing bundle",
-    "Done",
-];
-const BUNDLE_IMPORT_LABELS: [&str; 5] = [
-    "Checking bundle",
-    "Verifying stores",
-    "Publishing stores",
-    "Activating profile",
-    "Finalizing import",
-];
 const SPINNER: [&str; 4] = ["   ", ".  ", ".. ", "..."];
 const BAR_WIDTH: usize = 20;
 
@@ -73,8 +53,6 @@ fn labels(kind: Kind) -> &'static [&'static str; 5] {
     match kind {
         Kind::Prebuilt => &PREBUILT_LABELS,
         Kind::Source => &SOURCE_LABELS,
-        Kind::BundleExport => &BUNDLE_EXPORT_LABELS,
-        Kind::BundleImport => &BUNDLE_IMPORT_LABELS,
     }
 }
 
@@ -128,15 +106,14 @@ fn print_header(state: &mut State) {
     if state.header_printed {
         return;
     }
-    let action = match state.kind {
-        Kind::Prebuilt | Kind::Source => "Installing",
-        Kind::BundleExport => "Exporting",
-        Kind::BundleImport => "Importing",
-    };
+    let action = "Installing";
     if state.version.is_empty() {
         eprintln!("{} {} ({})", action, state.name, state.scope);
     } else {
-        eprintln!("{} {} {} ({})", action, state.name, state.version, state.scope);
+        eprintln!(
+            "{} {} {} ({})",
+            action, state.name, state.version, state.scope
+        );
     }
     eprintln!();
     state.header_printed = true;
@@ -266,12 +243,7 @@ impl Drop for ProgressGuard {
     }
 }
 
-fn start_with_kind(
-    name: &str,
-    version: &str,
-    user_scope: bool,
-    kind: Kind,
-) -> ProgressGuard {
+fn start_with_kind(name: &str, version: &str, user_scope: bool, kind: Kind) -> ProgressGuard {
     let enabled = !util::is_quiet();
     let state = State {
         enabled,
@@ -302,22 +274,6 @@ fn start_with_kind(
 
 pub(crate) fn start(name: &str, version: &str, user_scope: bool) -> ProgressGuard {
     start_with_kind(name, version, user_scope, Kind::Prebuilt)
-}
-
-// Bundle feature is disabled until complete: keep for later reuse.
-#[allow(dead_code)]
-pub(crate) fn start_bundle(
-    name: &str,
-    version: &str,
-    user_scope: bool,
-    import: bool,
-) -> ProgressGuard {
-    let kind = if import {
-        Kind::BundleImport
-    } else {
-        Kind::BundleExport
-    };
-    start_with_kind(name, version, user_scope, kind)
 }
 
 pub(crate) fn identity_from_path(target: &str) -> (String, String) {

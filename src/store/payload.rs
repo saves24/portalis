@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -11,9 +11,6 @@ use super::plan::{PlanEntry, PlanEntryKind, PlanEntryOrigin, StorePlan};
 #[derive(Default)]
 pub(crate) struct DeclaredPayloadMetadata {
     pub(crate) mode: u32,
-    pub(crate) uid: Option<u32>,
-    pub(crate) gid: Option<u32>,
-    pub(crate) mtime: i64,
     pub(crate) capability: Option<Vec<u8>>,
 }
 
@@ -52,10 +49,6 @@ pub(crate) fn add_package_payload(
         })?;
         PayloadMetadata::new()
     };
-    crate::file_capability::ensure_tree_absent(
-        &payload_root,
-        &format!("extracted package {}", archive.display()),
-    )?;
     let roots = add_payload_root(plan, &payload_root)?;
     apply_declared_metadata(plan, metadata);
     Ok((roots, work))
@@ -77,9 +70,6 @@ fn package_payload_metadata(payload: &Path) -> Result<PayloadMetadata> {
             target,
             DeclaredPayloadMetadata {
                 mode: member.mode & 0o7777,
-                uid: member.uid,
-                gid: member.gid,
-                mtime: member.mtime,
                 capability: member.capability,
             },
         );
@@ -105,9 +95,6 @@ pub(crate) fn declared_metadata_from_archive(archive: &Path) -> Result<PayloadMe
             target,
             DeclaredPayloadMetadata {
                 mode: member.mode & 0o7777,
-                uid: member.uid,
-                gid: member.gid,
-                mtime: member.mtime,
                 capability: member.capability,
             },
         );
@@ -129,14 +116,6 @@ pub(crate) fn apply_declared_metadata(plan: &mut StorePlan, metadata: PayloadMet
         if plan.entries[index].origin != crate::store::plan::PlanEntryOrigin::Package {
             continue;
         }
-        let owner = plan.owners.entry(target).or_insert((0, 0, 0));
-        if let Some(uid) = declared.uid {
-            owner.0 = uid;
-        }
-        if let Some(gid) = declared.gid {
-            owner.1 = gid;
-        }
-        owner.2 = declared.mtime as u32;
         let entry = &mut plan.entries[index];
         if !matches!(entry.kind, PlanEntryKind::Symlink { .. }) {
             entry.mode = declared.mode;
@@ -153,8 +132,6 @@ pub(crate) fn add_payload_root(plan: &mut StorePlan, payload_root: &Path) -> Res
     crate::file_capability::ensure_tree_absent(payload_root, "payload before CAS")?;
     crate::archive::validate_tree_links(payload_root, true)?;
     let mut roots = Vec::new();
-    let mut hardlink_groups: std::collections::BTreeMap<(u64, u64), (String, String)> =
-        std::collections::BTreeMap::new();
     for entry in WalkDir::new(payload_root)
         .follow_links(false)
         .follow_root_links(false)
@@ -179,19 +156,6 @@ pub(crate) fn add_payload_root(plan: &mut StorePlan, payload_root: &Path) -> Res
         let metadata =
             fs::symlink_metadata(path).with_context(|| format!("reading {}", path.display()))?;
         let mode = metadata.permissions().mode() & 0o7777;
-        let identity = if metadata.file_type().is_file() {
-            Some((metadata.dev(), metadata.ino()))
-        } else if metadata.file_type().is_symlink() {
-            fs::metadata(path)
-                .ok()
-                .map(|target| (target.dev(), target.ino()))
-        } else {
-            None
-        };
-        plan.owners.insert(
-            target.clone(),
-            (metadata.uid(), metadata.gid(), metadata.mtime() as u32),
-        );
         let (source, kind) = if metadata.is_dir() {
             (path.to_path_buf(), PlanEntryKind::Directory)
         } else if metadata.file_type().is_symlink() {
@@ -209,35 +173,12 @@ pub(crate) fn add_payload_root(plan: &mut StorePlan, payload_root: &Path) -> Res
                 },
             )
         } else if metadata.is_file() {
-            let key = (metadata.dev(), metadata.ino());
-            if metadata.nlink() > 1 {
-                if let Some((representative, hash)) = hardlink_groups.get(&key) {
-                    plan.hardlinks
-                        .insert(target.clone(), representative.clone());
-                    let _ = path;
-                    (
-                        path.to_path_buf(),
-                        PlanEntryKind::File {
-                            sha256: hash.clone(),
-                        },
-                    )
-                } else {
-                    let hash = crate::store::cas::hash_verified_source(path)?;
-                    hardlink_groups.insert(key, (target.clone(), hash.clone()));
-                    let source = path.to_path_buf();
-                    if crate::elf::is_elf(&source) {
-                        roots.push(PathBuf::from(&target));
-                    }
-                    (source, PlanEntryKind::File { sha256: hash })
-                }
-            } else {
-                let hash = crate::store::cas::hash_verified_source(path)?;
-                let source = path.to_path_buf();
-                if crate::elf::is_elf(&source) {
-                    roots.push(PathBuf::from(&target));
-                }
-                (source, PlanEntryKind::File { sha256: hash })
+            let hash = crate::store::hash::hash_verified_source(path)?;
+            let source = path.to_path_buf();
+            if crate::elf::is_elf(&source) {
+                roots.push(PathBuf::from(&target));
             }
+            (source, PlanEntryKind::File { sha256: hash })
         } else {
             bail!("unsupported package entry: {}", path.display());
         };
@@ -248,7 +189,6 @@ pub(crate) fn add_payload_root(plan: &mut StorePlan, payload_root: &Path) -> Res
             package: Some(plan.metadata.name.clone()),
             original_mode: None,
             original_capability: None,
-            identity,
             mode,
             kind,
             origin: PlanEntryOrigin::Package,

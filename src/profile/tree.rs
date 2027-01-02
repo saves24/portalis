@@ -50,7 +50,6 @@ fn store_relative(store_root: &Path, base: &Path, target: &str) -> Result<PathBu
 
 #[derive(Clone)]
 struct Placement {
-    priority: i32,
     name: String,
     store_id: String,
     physical: String,
@@ -60,6 +59,7 @@ struct Placement {
 struct Tree {
     placed: std::collections::HashMap<String, Placement>,
     created: Vec<String>,
+    pending_sync: std::collections::BTreeSet<PathBuf>,
 }
 
 impl Tree {
@@ -77,11 +77,7 @@ impl Tree {
             if existing.physical == physical_text {
                 return Ok(true);
             }
-            if member.priority < existing.priority {
-                // Lower priority wins; equal-priority conflicts must match or error.
-            } else if member.priority > existing.priority {
-                return Ok(false);
-            } else {
+            {
                 let mut identical = false;
                 if let (Some(existing_symlink_target), Some(current_symlink_target)) =
                     (existing.symlink_target.as_ref(), symlink_target)
@@ -128,19 +124,15 @@ impl Tree {
                 if identical {
                     return Ok(true);
                 }
-                bail!(
-                "profile tree conflict: equal priority {} for {}: member {} (store {}, priority {}) -> {} vs member {} (store {}, priority {}) -> {}",
-                member.priority,
-                relative,
-                existing.name,
-                existing.store_id,
-                existing.priority,
-                existing.physical,
-                member.name,
-                member.store_id,
-                member.priority,
-                physical_text
-            );
+                crate::util::warn(format_args!(
+                    "profile path conflict: /{} from {} (store {}) overrides/conflicts with {} (store {}); keeping first",
+                    relative,
+                    member.name,
+                    member.store_id,
+                    existing.name,
+                    existing.store_id
+                ));
+                return Ok(false);
             }
         } else if link_path.symlink_metadata().is_ok()
             && fs::read_link(link_path).ok().as_deref() == Some(physical)
@@ -148,7 +140,6 @@ impl Tree {
             self.placed.insert(
                 relative.to_string(),
                 Placement {
-                    priority: member.priority,
                     name: member.name.clone(),
                     store_id: member.store_id.as_str().to_string(),
                     physical: physical_text.to_string(),
@@ -172,11 +163,13 @@ impl Tree {
         symlink(physical, &tmp).with_context(|| format!("creating symlink {}", tmp.display()))?;
         fs::rename(&tmp, link_path)
             .with_context(|| format!("renaming {} to {}", tmp.display(), link_path.display()))?;
+        if let Some(parent) = link_path.parent() {
+            self.pending_sync.insert(parent.to_path_buf());
+        }
 
         self.placed.insert(
             relative.to_string(),
             Placement {
-                priority: member.priority,
                 name: member.name.clone(),
                 store_id: member.store_id.as_str().to_string(),
                 physical: physical_text.to_string(),
@@ -200,15 +193,24 @@ pub(crate) fn build_tree(
         .iter()
         .filter(|(member, _, _)| member.active)
         .collect();
-    ordered.sort_by(|a, b| {
-        a.0.priority
-            .cmp(&b.0.priority)
-            .then_with(|| a.0.name.cmp(&b.0.name))
-    });
+    ordered.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+
+    // Index FHS entry targets -> providing store roots so relative symlink
+    // targets that live in another activated store can be resolved there.
+    let mut target_index: std::collections::HashMap<String, &Path> =
+        std::collections::HashMap::new();
+    for (_, store_root, manifest) in &ordered {
+        for entry in manifest.package_entries() {
+            target_index
+                .entry(entry.target.clone())
+                .or_insert_with(|| store_root.as_path());
+        }
+    }
 
     let mut tree = Tree {
         placed: std::collections::HashMap::new(),
         created: Vec::new(),
+        pending_sync: std::collections::BTreeSet::new(),
     };
 
     for (member, store_root, manifest) in ordered {
@@ -248,6 +250,7 @@ pub(crate) fn build_tree(
                     PlanEntryKind::File { .. } | PlanEntryKind::Symlink { .. } => {}
                 }
 
+                let mut physical_root = store_root.as_path();
                 let physical = match &entry.kind {
                     PlanEntryKind::Symlink { target } => {
                         let base = if target.starts_with('/') {
@@ -262,12 +265,59 @@ pub(crate) fn build_tree(
                             );
                             base
                         };
-                        store_relative(store_root, &base, target).with_context(|| {
-                            format!(
-                                "member {} symlink {} -> {}",
-                                member.name, entry.target, target
-                            )
-                        })?
+                        let resolved =
+                            store_relative(store_root, &base, target).with_context(|| {
+                                format!(
+                                    "member {} symlink {} -> {}",
+                                    member.name, entry.target, target
+                                )
+                            })?;
+                        if fs::symlink_metadata(&resolved).is_err() {
+                            // Dangling inside this store: the target may be
+                            // provided by another activated store. Compute the
+                            // symlink's FHS path and look it up in the index.
+                            let fhs = if target.starts_with('/') {
+                                target.clone()
+                            } else {
+                                let parent = Path::new(&entry.target)
+                                    .parent()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                let joined = if parent.starts_with('/') {
+                                    format!("{parent}/{}", target.trim_start_matches('/'))
+                                } else {
+                                    format!("/{parent}/{target}")
+                                };
+                                store_relative(Path::new("/"), Path::new("/"), &joined)
+                                    .with_context(|| {
+                                        format!(
+                                            "member {} symlink {} -> {}",
+                                            member.name, entry.target, target
+                                        )
+                                    })?
+                                    .to_string_lossy()
+                                    .into_owned()
+                            };
+                            if let Some(other_root) = target_index.get(&fhs) {
+                                if *other_root != store_root.as_path() {
+                                    physical_root = other_root;
+                                    store_relative(other_root, other_root, &fhs).with_context(
+                                        || {
+                                            format!(
+                                                "member {} symlink {} -> {} (store {})",
+                                                member.name, entry.target, target, member.store_id
+                                            )
+                                        },
+                                    )?
+                                } else {
+                                    resolved
+                                }
+                            } else {
+                                resolved
+                            }
+                        } else {
+                            resolved
+                        }
                     }
                     _ => store_relative(store_root, store_root, &entry.target).with_context(
                         || format!("member {} entry {}", member.name, entry.target),
@@ -280,7 +330,7 @@ pub(crate) fn build_tree(
                         entry.target
                     );
                 }
-                crate::store::root::validate_store_path(store_root, &physical).with_context(
+                crate::store::root::validate_store_path(physical_root, &physical).with_context(
                     || {
                         format!(
                             "member {} entry {} resolves outside store via symlinks",
@@ -307,6 +357,10 @@ pub(crate) fn build_tree(
                 }
             }
         }
+    }
+
+    for directory in &tree.pending_sync {
+        crate::util::sync_dir(directory)?;
     }
 
     let mut created: Vec<String> = tree.created;

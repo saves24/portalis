@@ -1,8 +1,6 @@
 //! Internal helpers shared by store installation and recovery.
 
-pub(crate) mod journal;
-mod links;
-pub(crate) mod operations;
+pub(crate) mod pending;
 
 use crate::paths::Paths;
 use crate::util::WriteLock;
@@ -14,7 +12,7 @@ pub(crate) fn recover_after_remove(paths: &Paths, lock: &WriteLock) -> Result<()
     crate::profile::reconcile(paths, lock)
 }
 
-/// Replays interrupted store removal records and cleans up orphaned profiles.
+/// Cleans up interrupted store removal records and orphaned profiles.
 pub(crate) fn recover_interrupted(paths: &Paths) -> Result<usize> {
     crate::store::remove::recover_pending(paths)?;
     crate::profile::recover(paths)

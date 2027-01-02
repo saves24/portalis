@@ -3,13 +3,17 @@ use ::zip::System;
 use anyhow::{bail, Context, Result};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
-use super::fd::{apply_metadata_fd, create_symlink_at, open_root, set_directory_modes};
+mod directory;
+mod extra;
+use super::extract::{create_member_file, DirectoryMetadata, Extractor};
+use super::fd::create_symlink_at;
 use super::stream::MemberMode;
-use crate::tar::extract::{ensure_dirs, open_member_at, safe_parts};
-use crate::tar::{max_unpacked_bytes, MAX_MEMBERS, MAX_PATH_COMPONENTS};
+use crate::archive::budget::MAX_MEMBERS;
+use directory::preflight;
+use extra::inspect_zip_extra_fields;
 
 /// ZIP local, empty-archive, and spanned markers.
 pub(crate) fn is_zip(magic: &[u8]) -> bool {
@@ -18,13 +22,13 @@ pub(crate) fn is_zip(magic: &[u8]) -> bool {
         || magic.starts_with(b"PK\x07\x08")
 }
 
-const EOCD_SIGNATURE: [u8; 4] = *b"PK\x05\x06";
-const ZIP64_LOCATOR_SIGNATURE: [u8; 4] = *b"PK\x06\x07";
-const ZIP64_EOCD_SIGNATURE: [u8; 4] = *b"PK\x06\x06";
+pub(super) const EOCD_SIGNATURE: [u8; 4] = *b"PK\x05\x06";
+pub(super) const ZIP64_LOCATOR_SIGNATURE: [u8; 4] = *b"PK\x06\x07";
+pub(super) const ZIP64_EOCD_SIGNATURE: [u8; 4] = *b"PK\x06\x06";
 
 /// Upper bounds for archive size and central directory.
-const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-const MAX_CENTRAL_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub(super) const MAX_CENTRAL_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MEMBER_PATH_BYTES: usize = 64 * 1024;
 const MAX_TOTAL_PATH_BYTES: usize = 16 * 1024 * 1024;
 
@@ -77,155 +81,6 @@ fn entry_kind(entry: &::zip::read::ZipFile<'_, &mut File>, path: &str) -> Result
     }
 }
 
-fn le_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
-}
-
-fn le_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
-}
-
-fn le_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-        bytes[offset + 4],
-        bytes[offset + 5],
-        bytes[offset + 6],
-        bytes[offset + 7],
-    ])
-}
-
-fn preflight(source: &mut File) -> Result<()> {
-    let length = source.seek(SeekFrom::End(0))?;
-    if length > MAX_ARCHIVE_BYTES {
-        bail!("ZIP archive is larger than {MAX_ARCHIVE_BYTES} bytes");
-    }
-    let directory = directory_info(source, length)?;
-    if directory.entries > MAX_MEMBERS as u64 {
-        bail!("archive holds more than {MAX_MEMBERS} members");
-    }
-    if directory.size > MAX_CENTRAL_DIRECTORY_BYTES {
-        bail!("ZIP central directory is larger than {MAX_CENTRAL_DIRECTORY_BYTES} bytes");
-    }
-    let within_archive = directory
-        .offset
-        .checked_add(directory.size)
-        .is_some_and(|end| end <= length);
-    if !within_archive {
-        bail!("ZIP central directory lies outside the archive");
-    }
-    Ok(())
-}
-
-/// Reads the EOCD and, when needed, the ZIP64 EOCD.
-fn directory_info(source: &mut File, length: u64) -> Result<Directory> {
-    if length < 22 {
-        bail!("ZIP archive has no end-of-central-directory record");
-    }
-    let tail_len = length.min(22 + u64::from(u16::MAX));
-    let tail_start = length - tail_len;
-    let mut tail = vec![0u8; tail_len as usize];
-    source.seek(SeekFrom::Start(tail_start))?;
-    source.read_exact(&mut tail)?;
-
-    let Some(index) = (0..=tail.len() - 22).rev().find(|index| {
-        if tail[*index..*index + 4] != EOCD_SIGNATURE {
-            return false;
-        }
-        let comment = usize::from(le_u16(&tail, *index + 20));
-        *index + 22 + comment <= tail.len()
-    }) else {
-        bail!("ZIP archive has no usable end-of-central-directory record");
-    };
-    let eocd = &tail[index..index + 22];
-    let disk = le_u16(eocd, 4);
-    let directory_disk = le_u16(eocd, 6);
-    let entries_on_disk = le_u16(eocd, 8);
-    let entries = le_u16(eocd, 10);
-    let size = le_u32(eocd, 12);
-    let offset = le_u32(eocd, 16);
-
-    if disk != 0 || directory_disk != 0 {
-        bail!("multi-disk ZIP archives are not supported");
-    }
-    let eocd_offset = tail_start + index as u64;
-    let zip64 = entries == u16::MAX || size == u32::MAX || offset == u32::MAX;
-    if zip64 && has_zip64_locator(source, eocd_offset)? {
-        return zip64_directory(source, length, eocd_offset);
-    }
-    if entries_on_disk != entries {
-        bail!("multi-disk ZIP archives are not supported");
-    }
-    Ok(Directory {
-        entries: u64::from(entries),
-        size: u64::from(size),
-        offset: u64::from(offset),
-    })
-}
-
-fn has_zip64_locator(source: &mut File, eocd_offset: u64) -> Result<bool> {
-    let Some(locator_offset) = eocd_offset.checked_sub(20) else {
-        return Ok(false);
-    };
-    let mut signature = [0u8; 4];
-    source.seek(SeekFrom::Start(locator_offset))?;
-    source.read_exact(&mut signature)?;
-    Ok(signature == ZIP64_LOCATOR_SIGNATURE)
-}
-
-fn zip64_directory(source: &mut File, length: u64, eocd_offset: u64) -> Result<Directory> {
-    let locator_offset = eocd_offset
-        .checked_sub(20)
-        .ok_or_else(|| anyhow::anyhow!("ZIP64 locator does not fit in the archive"))?;
-    let mut locator = [0u8; 20];
-    source.seek(SeekFrom::Start(locator_offset))?;
-    source.read_exact(&mut locator)?;
-    if locator[..4] != ZIP64_LOCATOR_SIGNATURE {
-        bail!("ZIP64 locator is missing");
-    }
-    let record_offset = le_u64(&locator, 8);
-    let record_end = record_offset
-        .checked_add(12)
-        .ok_or_else(|| anyhow::anyhow!("ZIP64 end record offset overflows"))?;
-    let mut header = [0u8; 12];
-    source.seek(SeekFrom::Start(record_offset))?;
-    source.read_exact(&mut header)?;
-    if header[..4] != ZIP64_EOCD_SIGNATURE {
-        bail!("ZIP64 end record is missing");
-    }
-    let record_size = le_u64(&header, 4);
-    let declared_end = record_end
-        .checked_add(record_size)
-        .ok_or_else(|| anyhow::anyhow!("ZIP64 end record size overflows"))?;
-    if declared_end != locator_offset {
-        bail!("ZIP64 end record does not end at its locator");
-    }
-    if record_size < 44 || declared_end > length {
-        bail!("ZIP64 end record is truncated");
-    }
-    let mut record = [0u8; 56];
-    source.seek(SeekFrom::Start(record_offset))?;
-    source.read_exact(&mut record)?;
-    let disk = le_u32(&record, 16);
-    let directory_disk = le_u32(&record, 20);
-    if disk != 0 || directory_disk != 0 {
-        bail!("multi-disk ZIP archives are not supported");
-    }
-    Ok(Directory {
-        entries: le_u64(&record, 32),
-        size: le_u64(&record, 40),
-        offset: le_u64(&record, 48),
-    })
-}
-
 fn check_path_budget(path: &str, total: &mut usize) -> Result<()> {
     if path.len() > MAX_MEMBER_PATH_BYTES {
         bail!("ZIP member path is longer than {MAX_MEMBER_PATH_BYTES} bytes");
@@ -237,7 +92,7 @@ fn check_path_budget(path: &str, total: &mut usize) -> Result<()> {
     Ok(())
 }
 
-const KNOWN_ZIP_EXTRA_IDS: &[u16] = &[
+pub(super) const KNOWN_ZIP_EXTRA_IDS: &[u16] = &[
     0x0001, // Zip64 extended information
     0x000a, // NTFS
     0x000d, // PKWARE Unix
@@ -249,70 +104,6 @@ const KNOWN_ZIP_EXTRA_IDS: &[u16] = &[
     0x9901, // AE-x encryption
     0xa11e, // data stream alignment
 ];
-
-fn zip_extra_contains_capability(payload: &[u8]) -> bool {
-    const MARKERS: &[&[u8]] = &[
-        b"security.capability",
-        b"SCHILY.xattr.",
-        b"LIBARCHIVE.xattr.",
-    ];
-    MARKERS.iter().any(|marker| {
-        payload
-            .windows(marker.len())
-            .any(|window| window == *marker)
-    })
-}
-
-fn scan_zip_extra_data(data: &[u8], member: &str) -> Result<()> {
-    let mut offset = 0usize;
-    while offset < data.len() {
-        if data.len() - offset < 4 {
-            bail!("ZIP member {member} has truncated extra field metadata");
-        }
-        let id = u16::from_le_bytes([data[offset], data[offset + 1]]);
-        let size = u16::from_le_bytes([data[offset + 2], data[offset + 3]]) as usize;
-        let start = offset + 4;
-        let end = start
-            .checked_add(size)
-            .ok_or_else(|| anyhow::anyhow!("ZIP member {member} has an overflowing extra field"))?;
-        if end > data.len() {
-            bail!("ZIP member {member} has a truncated extra field 0x{id:04x}");
-        }
-        let payload = &data[start..end];
-        if zip_extra_contains_capability(payload) {
-            bail!(
-                "ZIP member {member} extra field 0x{id:04x} references security.capability or xattrs; refusing"
-            );
-        }
-        if !KNOWN_ZIP_EXTRA_IDS.contains(&id) {
-            bail!(
-                "ZIP member {member} has unrecognized extra field 0x{id:04x}; cannot confirm it does not carry security.capability metadata"
-            );
-        }
-        offset = end;
-    }
-    Ok(())
-}
-
-fn inspect_zip_extra_fields(entry: &::zip::read::ZipFile<'_, &mut File>) -> Result<()> {
-    let member = entry.name()?.into_owned();
-    for field in entry.extra_data_fields() {
-        if let ::zip::ExtraField::Custom(custom) = field {
-            if !KNOWN_ZIP_EXTRA_IDS.contains(&custom.header_id)
-                || zip_extra_contains_capability(&custom.data)
-            {
-                bail!(
-                    "ZIP member {member} has unrecognized or capability-bearing extra field 0x{:04x}; refusing",
-                    custom.header_id
-                );
-            }
-        }
-    }
-    if let Some(extra) = entry.extra_data() {
-        scan_zip_extra_data(&extra, &member)?;
-    }
-    Ok(())
-}
 
 fn open(source: &mut File) -> Result<::zip::ZipArchive<&mut File>> {
     preflight(source)?;
@@ -355,10 +146,8 @@ pub(crate) fn member_modes(source: &mut File) -> Result<Vec<MemberMode>> {
         members.push(MemberMode {
             path,
             mode: entry_mode(&entry).unwrap_or(fallback),
-            uid: None,
             gid: None,
             gname: None,
-            mtime: 0,
             capability: None,
         });
     }
@@ -368,19 +157,10 @@ pub(crate) fn member_modes(source: &mut File) -> Result<Vec<MemberMode>> {
 /// Unpacks every member below `dest`.
 pub(crate) fn unpack(source: &mut File, dest: &Path) -> Result<()> {
     let mut archive = open(source)?;
-    let root = open_root(dest)?;
-    let root_fd = root.as_raw_fd();
-    let mut created = 0usize;
-    let mut unpacked: u64 = 0;
-    let mut path_components: usize = 0;
+    let mut extractor = Extractor::new(dest)?;
     let mut path_bytes = 0usize;
-    let mut directories: Vec<(Vec<String>, u32)> = Vec::new();
-    let ceiling = max_unpacked_bytes();
 
     for index in 0..archive.len() {
-        if created >= MAX_MEMBERS {
-            bail!("archive holds more than {MAX_MEMBERS} members");
-        }
         let mut entry = archive.by_index(index)?;
         if entry.encrypted() {
             bail!("encrypted ZIP members are not supported");
@@ -388,31 +168,26 @@ pub(crate) fn unpack(source: &mut File, dest: &Path) -> Result<()> {
         let path = entry.name()?.into_owned();
         check_path_budget(&path, &mut path_bytes)?;
         let kind = entry_kind(&entry, &path)?;
-        let parts = safe_parts(&path)?;
-        path_components = path_components.saturating_add(parts.len().max(1));
-        if path_components > MAX_PATH_COMPONENTS {
-            bail!("archive holds more than {MAX_PATH_COMPONENTS} path components");
-        }
-        unpacked = unpacked.saturating_add(entry.size());
-        if unpacked > ceiling {
-            bail!("archive expands past {ceiling} bytes");
-        }
-
-        if parts.is_empty() {
-            if kind == MemberKind::Dir {
-                continue;
-            }
-            bail!("archive member has no usable path: {path:?}");
-        }
-        let Some((name, dirs)) = parts.split_last() else {
-            bail!("archive member has no usable path: {path:?}");
+        let parts = extractor.claim(&path, entry.size(), "archive")?;
+        let Some(prepared) = extractor.prepare(parts, kind == MemberKind::Dir, &path)? else {
+            continue;
         };
-        let dir = ensure_dirs(root_fd, dirs)?;
-        let name_c = std::ffi::CString::new(name.as_str())?;
 
         match kind {
             MemberKind::Dir => {
-                create_directory(dir.as_raw_fd(), &name_c, &entry, &parts, &mut directories)?;
+                extractor.create_directory(
+                    prepared.dir.as_raw_fd(),
+                    &prepared.name,
+                    DirectoryMetadata {
+                        parts: prepared.parts.clone(),
+                        mode: entry_mode(&entry)
+                            .map(|mode| mode & 0o1777)
+                            .unwrap_or(0o755),
+                        mtime: None,
+                        uid: None,
+                        gid: None,
+                    },
+                )?;
             }
             MemberKind::Symlink => {
                 let mut data = Vec::new();
@@ -426,58 +201,48 @@ pub(crate) fn unpack(source: &mut File, dest: &Path) -> Result<()> {
                 let target = String::from_utf8(data).map_err(|_| {
                     anyhow::anyhow!("ZIP member {path:?} has a non-UTF-8 link target")
                 })?;
-                create_symlink_at(dir.as_raw_fd(), &name_c, &path, &target, None, None, None)?;
+                create_symlink_at(
+                    prepared.dir.as_raw_fd(),
+                    &prepared.name,
+                    &path,
+                    &target,
+                    None,
+                    None,
+                    None,
+                )?;
             }
             MemberKind::File => {
-                create_file(&mut entry, dir.as_raw_fd(), &name_c, &path)?;
+                create_file(&mut entry, prepared.dir.as_raw_fd(), &prepared.name, &path)?;
             }
         }
-        created += 1;
     }
 
-    set_directory_modes(root_fd, &directories)?;
-    crate::archive::validate_tree_links(dest, true)?;
-    Ok(())
-}
-
-fn create_directory(
-    dir_fd: RawFd,
-    name: &std::ffi::CString,
-    entry: &::zip::read::ZipFile<'_, &mut File>,
-    parts: &[String],
-    directories: &mut Vec<(Vec<String>, u32)>,
-) -> Result<()> {
-    super::create_directory_at(dir_fd, name)?;
-    let mode = entry_mode(entry).map(|mode| mode & 0o1777).unwrap_or(0o755);
-    directories.push((parts.to_vec(), mode));
+    extractor.finish(dest)?;
     Ok(())
 }
 
 fn create_file(
     entry: &mut ::zip::read::ZipFile<'_, &mut File>,
-    dir_fd: RawFd,
+    dir_fd: std::os::fd::RawFd,
     name: &std::ffi::CString,
     path: &str,
 ) -> Result<()> {
     use std::io::Write as _;
 
-    let fd = open_member_at(dir_fd, name)?;
-    // Safety: fd came from openat just above and is owned here.
-    let mut file = unsafe { File::from_raw_fd(fd) };
     let mode = entry_mode(entry)
         .map(|mode| mode & 0o777)
         .filter(|mode| *mode != 0)
         .unwrap_or(0o644);
     let size = entry.size();
-    let mut limited = (&mut *entry).take(size.saturating_add(1));
-    let copied = std::io::copy(&mut limited, &mut file)
-        .with_context(|| format!("writing ZIP member {path:?}"))?;
-    if copied != size {
-        bail!("ZIP member {path:?} changed size while it was being unpacked");
-    }
-    file.flush()?;
-    // Safety: apply_metadata_fd only reads the descriptor and the mode.
-    apply_metadata_fd(file.as_raw_fd(), mode, None, None, None)?;
-    Ok(())
+    create_member_file(dir_fd, name, mode, None, None, None, |file| {
+        let mut limited = (&mut *entry).take(size.saturating_add(1));
+        let copied = std::io::copy(&mut limited, file)
+            .with_context(|| format!("writing ZIP member {path:?}"))?;
+        if copied != size {
+            bail!("ZIP member {path:?} changed size while it was being unpacked");
+        }
+        file.flush()?;
+        Ok(())
+    })
 }
 

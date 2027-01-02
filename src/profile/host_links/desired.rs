@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use crate::paths::Paths;
 use crate::profile::host_integration;
 
-use super::user_container_launcher;
 use super::{Desired, DesiredTree};
 
 pub(crate) const LINK_DIRS: &[(&str, &str)] = &[
@@ -63,12 +62,30 @@ pub(crate) fn collect_tree(
 }
 
 pub(crate) fn desired_tree(paths: &Paths, tree_root: &Path) -> Result<DesiredTree> {
+    desired_tree_from(paths, tree_root, tree_root)
+}
+
+pub(crate) fn desired_tree_for_generation(
+    paths: &Paths,
+    name: &str,
+    generation: u64,
+    target_root: &Path,
+) -> Result<DesiredTree> {
+    let generation_dir = crate::profile::model::generation_dir(paths, name, generation);
+    desired_tree_from(paths, &generation_dir.join("sw"), target_root)
+}
+
+pub(crate) fn desired_tree_from(
+    paths: &Paths,
+    scan_tree_root: &Path,
+    target_root: &Path,
+) -> Result<DesiredTree> {
     let mut tree = DesiredTree {
         links: Vec::new(),
         dirs: Vec::new(),
     };
     for (rel_dir, logical_dir) in link_dirs(paths) {
-        let scan_root = tree_root.join(rel_dir);
+        let scan_root = scan_tree_root.join(rel_dir);
         let host_dir = Path::new(logical_dir);
         let mut files = Vec::new();
         let mut tree_dirs = Vec::new();
@@ -115,15 +132,9 @@ pub(crate) fn desired_tree(paths: &Paths, tree_root: &Path) -> Result<DesiredTre
                     continue;
                 }
             }
-            let launcher = if paths.is_user() {
-                Some(user_container_launcher(paths, &path, &rel_name)?)
-            } else {
-                None
-            };
             tree.links.push(Desired {
                 host: host_dir.join(&rel_name),
-                target: path,
-                launcher,
+                target: target_root.join(rel_dir).join(&rel_name),
             });
         }
     }

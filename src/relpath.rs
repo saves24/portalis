@@ -41,13 +41,5 @@ impl RelPath {
     pub(crate) fn components(&self) -> impl Iterator<Item = &str> {
         self.parts.iter().map(String::as_str)
     }
-
-    pub(crate) fn as_path(&self) -> &Path {
-        &self.path
-    }
-
-    pub(crate) fn join_onto(&self, base: &Path) -> PathBuf {
-        base.join(&self.path)
-    }
 }
 

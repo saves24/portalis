@@ -24,11 +24,16 @@ pub(crate) fn is_reserved_or_sensitive(path: &str) -> bool {
 }
 
 /// Validates an absolute package symlink target against the package namespace
-/// and the host-sensitive path table.
+/// and the host-sensitive path table. `/dev/null` is also accepted (used for
+/// systemd masking); this is the single authoritative rule for absolute
+/// targets outside the package store.
 pub(crate) fn validate_package_absolute_target(
     target_path: &str,
     resolved: &str,
 ) -> anyhow::Result<()> {
+    if resolved == "/dev/null" {
+        return Ok(());
+    }
     let top = resolved
         .trim_start_matches('/')
         .split('/')
@@ -55,7 +60,6 @@ pub(crate) fn validate_package_absolute_target(
     }
     Ok(())
 }
-
 
 /// Validates a manifest against the live root it will be installed into.
 pub fn validate_at(recipe: &Recipe, outcome: &BuildOutcome, target_root: &Path) -> Result<()> {
@@ -162,6 +166,12 @@ pub(crate) fn validate_link_target(
         bail!("link target is empty or holds a control character: {target:?}");
     }
     let target_path = Path::new(target);
+    if target_path.is_absolute() && !store_path.is_some_and(|store| target_path.starts_with(store))
+    {
+        // Absolute targets outside the package store are governed by the
+        // shared package absolute-target rule (which also accepts /dev/null).
+        return validate_package_absolute_target(live_path, target);
+    }
     let target_root = std::fs::canonicalize(target_root)
         .with_context(|| format!("resolving {}", target_root.display()))?;
     let mut walk = resolve_target_root(&target_root, target_path, live_path)?;
@@ -212,9 +222,6 @@ fn validate_link(
         bail!("manifest link points at the live root: {path}");
     }
     let inside_own_store = Path::new(&target).starts_with(store_path);
-    if parsed.is_absolute() && !inside_own_store {
-        validate_package_absolute_target(path, &target)?;
-    }
     if !inside_own_store && is_forbidden_package_path(&target) {
         bail!("manifest link points at a host-sensitive path: {path} -> {target}");
     }

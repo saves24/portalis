@@ -2,15 +2,13 @@
 mod etc;
 mod links;
 mod rules;
-mod selinux;
-mod var_dirs;
+mod apply;
+pub(crate) use apply::{apply, tmpfiles_managed_var_dirs};
 pub(crate) use etc::sync_etc;
-pub(super) use links::owned_config_link;
+
 pub(super) use rules::{
-    sysusers_config_is_allowed, tmpfiles_config_dir_rules, tmpfiles_config_is_allowed,
+    sysusers_config_is_allowed, tmpfiles_config_is_allowed,
 };
-pub(crate) use selinux::remove_recorded_selinux_modules;
-pub(super) use var_dirs::tmpfiles_managed_var_dirs;
 
 use std::path::PathBuf;
 
@@ -18,7 +16,6 @@ use std::path::PathBuf;
 pub(crate) enum ConfigKind {
     Sysusers,
     Tmpfiles,
-    Selinux,
 }
 
 impl ConfigKind {
@@ -26,7 +23,6 @@ impl ConfigKind {
         match self {
             ConfigKind::Sysusers => "/usr/lib/sysusers.d/",
             ConfigKind::Tmpfiles => "/usr/lib/tmpfiles.d/",
-            ConfigKind::Selinux => "/usr/share/selinux/",
         }
     }
 
@@ -34,13 +30,9 @@ impl ConfigKind {
         match self {
             ConfigKind::Sysusers => "lib/sysusers.d",
             ConfigKind::Tmpfiles => "lib/tmpfiles.d",
-            ConfigKind::Selinux => "share/selinux",
         }
     }
 }
-
-mod apply;
-pub(crate) use apply::apply;
 
 #[derive(Clone, PartialEq, Eq)]
 enum EtcKind {

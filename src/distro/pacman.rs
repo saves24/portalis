@@ -4,11 +4,12 @@
 //! `vercmp`.
 
 use anyhow::{bail, Context, Result};
+use std::cmp::Ordering;
 use std::path::PathBuf;
 use std::process::Command;
 
 use crate::distro::dependency::{build_dependency, split_version};
-use crate::store::depends::{Dependency, VersionConstraint, VersionOp};
+use crate::store::depends::{Dependency, VersionConstraint};
 use crate::store::host::{HostIndex, HostPackage};
 
 pub(crate) struct PacmanHost;
@@ -30,30 +31,34 @@ impl PacmanHost {
             .with_context(|| "running pacman")
     }
 
-    fn version_matches(version: &str, constraint: &VersionConstraint) -> Result<bool> {
+    /// Compares two Arch versions with `vercmp`.
+    pub(crate) fn version_compare(left: &str, right: &str) -> Result<Ordering> {
         let Some(path) = crate::util::trusted_program("vercmp") else {
             bail!("vercmp is not available for pacman version comparison");
         };
         let output = Command::new(path)
             .env_clear()
             .env("LC_ALL", "C")
-            .args([version, constraint.version.as_str()])
+            .args([left, right])
             .output()
             .with_context(|| "running vercmp")?;
         if !output.status.success() {
-            bail!("vercmp failed for {version} and {}", constraint.version);
+            bail!("vercmp failed for {left} and {right}");
         }
         let comparison: i32 = String::from_utf8_lossy(&output.stdout)
             .trim()
             .parse()
             .with_context(|| "parsing vercmp output")?;
-        Ok(match constraint.op {
-            VersionOp::StrictlyBefore => comparison < 0,
-            VersionOp::BeforeOrEqual => comparison <= 0,
-            VersionOp::Exactly => comparison == 0,
-            VersionOp::AfterOrEqual => comparison >= 0,
-            VersionOp::StrictlyAfter => comparison > 0,
+        Ok(match comparison.cmp(&0) {
+            std::cmp::Ordering::Less => Ordering::Less,
+            std::cmp::Ordering::Greater => Ordering::Greater,
+            std::cmp::Ordering::Equal => Ordering::Equal,
         })
+    }
+
+    pub(crate) fn version_matches(version: &str, constraint: &VersionConstraint) -> Result<bool> {
+        let comparison = Self::version_compare(version, &constraint.version)?;
+        Ok(crate::store::depends::constraint_matches(constraint.op, comparison))
     }
 
     fn installed_version(name: &str) -> Result<Option<(String, String)>> {
@@ -88,35 +93,14 @@ impl PacmanHost {
             .next()
             .unwrap_or(requested)
             .trim();
-        let directory = std::path::Path::new("/var/lib/pacman/local");
-        if !directory.is_dir() {
+        let output = Self::query(&["-Qi"])?;
+        if !output.status.success() {
             return Ok(None);
         }
-        let mut entries = std::fs::read_dir(directory)
-            .with_context(|| format!("reading {}", directory.display()))?
-            .flatten()
-            .collect::<Vec<_>>();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let desc = entry.path().join("desc");
-            let Ok(text) = std::fs::read_to_string(&desc) else {
-                continue;
-            };
-            let Some(name) = description_field(&text, "%NAME%") else {
-                continue;
-            };
-            if let Some(provides) = description_field(&text, "%PROVIDES%") {
-                if provides.lines().any(|provide| {
-                    provide
-                        .split(['=', '<', '>'])
-                        .next()
-                        .is_some_and(|provided| provided.trim() == wanted)
-                }) {
-                    return Ok(Some(name));
-                }
-            }
-        }
-        Ok(None)
+        Ok(provider_from_info(
+            &String::from_utf8_lossy(&output.stdout),
+            wanted,
+        ))
     }
 
     fn files(name: &str) -> Result<Vec<PathBuf>> {
@@ -206,47 +190,59 @@ impl HostIndex for PacmanHost {
     }
 }
 
-fn description_field(text: &str, key: &str) -> Option<String> {
+fn provider_from_info(text: &str, wanted: &str) -> Option<String> {
+    for block in text.split("\n\n") {
+        let Some(name) = info_field(block, "Name") else {
+            continue;
+        };
+        let Some(provides) = info_field(block, "Provides") else {
+            continue;
+        };
+        if provides.split_whitespace().any(|provide| {
+            provide
+                .split(['=', '<', '>'])
+                .next()
+                .is_some_and(|provided| provided.trim() == wanted)
+        }) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Returns one `key : value` field, joining continuation lines with spaces.
+fn info_field(text: &str, key: &str) -> Option<String> {
     let mut value = String::new();
-    let mut in_section = false;
+    let mut found = false;
     for line in text.lines() {
-        if in_section {
-            if line.trim().is_empty() {
+        if found {
+            if line.trim().is_empty() || !(line.starts_with(' ') || line.starts_with('\t')) {
                 break;
             }
             if !value.is_empty() {
-                value.push('\n');
+                value.push(' ');
             }
-            value.push_str(line);
+            value.push_str(line.trim());
             continue;
         }
-        if line == key {
-            in_section = true;
+        let Some((field, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if field.trim() == key {
+            found = true;
+            value.push_str(rest.trim());
         }
     }
-    in_section.then_some(value)
+    found.then_some(value)
 }
 
 /// Parses the `Depends On` field from `pacman -Qi` output.
 fn parse_dependencies(text: &str) -> Vec<Dependency> {
-    let mut words = Vec::new();
-    let mut in_depends = false;
-    for line in text.lines() {
-        if let Some((field, value)) = line.split_once(':') {
-            if field.trim() == "Depends On" {
-                in_depends = true;
-                words.extend(value.split_whitespace());
-            } else if in_depends {
-                break;
-            }
-            continue;
-        }
-        if in_depends {
-            words.extend(line.split_whitespace());
-        }
-    }
-    words
-        .into_iter()
+    let Some(value) = info_field(text, "Depends On") else {
+        return Vec::new();
+    };
+    value
+        .split_whitespace()
         .filter(|word| *word != "None")
         .filter_map(parse_dependency)
         .collect()

@@ -45,6 +45,7 @@ pub fn fingerprint() -> Result<String> {
         ("automake", "automake", &["--version"][..]),
         ("meson", "meson", &["--version"][..]),
         ("ninja", "ninja", &["--version"][..]),
+        ("gn", "gn", &["--version"][..]),
         ("cmake", "cmake", &["--version"][..]),
     ] {
         hasher.update(name.as_bytes());

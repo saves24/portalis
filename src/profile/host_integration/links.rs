@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
@@ -134,23 +133,6 @@ pub(super) fn create_host_file(candidate: &EtcCandidate, host: &Path, bytes: &[u
     host_fs::create_file(&host_spec(candidate), host, bytes)
 }
 
-/// Replaces a host file via host_fs.
-pub(super) fn replace_host_file(
-    candidate: &EtcCandidate,
-    host: &Path,
-    expected_bytes: &[u8],
-    expected_meta: &fs::Metadata,
-    new_bytes: &[u8],
-) -> Result<()> {
-    host_fs::replace_file(
-        &host_spec(candidate),
-        host,
-        expected_bytes,
-        expected_meta,
-        new_bytes,
-    )
-}
-
 /// Creates a new host symlink via host_fs.
 pub(super) fn create_host_symlink(
     candidate: &EtcCandidate,
@@ -158,14 +140,4 @@ pub(super) fn create_host_symlink(
     target: &str,
 ) -> Result<()> {
     host_fs::create_symlink(&host_spec(candidate), host, target)
-}
-
-/// Replaces a host symlink via host_fs.
-pub(super) fn replace_host_symlink(
-    candidate: &EtcCandidate,
-    host: &Path,
-    old_target: &str,
-    new_target: &str,
-) -> Result<()> {
-    host_fs::replace_symlink(&host_spec(candidate), host, old_target, new_target)
 }

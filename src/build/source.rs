@@ -58,6 +58,9 @@ fn has_root_source_marker(directory: &Path) -> bool {
         "pyproject.toml",
         "go.mod",
         "build.sh",
+        "BUILD.gn",
+        ".gn",
+        "DEPS",
     ]
     .iter()
     .any(|name| directory.join(name).is_file())

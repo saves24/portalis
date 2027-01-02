@@ -28,6 +28,8 @@ pub(super) fn parse_require(line: &str) -> Option<Dependency> {
     if line.is_empty()
         || line.starts_with("rpmlib(")
         || line.starts_with("filesystem(")
+        || line.starts_with("group(")
+        || line.starts_with("user(")
         || line.starts_with('(')
     {
         return None;

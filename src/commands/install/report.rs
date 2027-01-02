@@ -34,7 +34,7 @@ pub(super) fn report_store(paths: &Paths, installed: &crate::store::install::Ins
     if installed.reinstalled {
         say!("reinstall same store");
     }
-    let runtime_reasons = crate::store::runtime_status::unavailable_reasons(paths, &installed.plan);
+    let runtime_reasons = crate::store::runtime_status::unavailable_reasons(&installed.plan);
     if !runtime_reasons.is_empty() {
         say!("runtime   unavailable: {}", runtime_reasons.join("; "));
     }

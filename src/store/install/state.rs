@@ -5,10 +5,16 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use super::super::layout;
-use crate::paths::Paths;
+use super::super::plan::PlanEntryKind;
+
+/// The package-default value of a path from the previous store's plan.
+#[derive(Clone, Copy)]
+enum DefaultValue<'a> {
+    FileSha(&'a str),
+    SymlinkTarget(&'a str),
+}
 
 pub(crate) fn preserve_store_state(
-    paths: &Paths,
     previous: &layout::StoreEntry,
     next: &Path,
 ) -> Result<Vec<String>> {
@@ -27,16 +33,25 @@ pub(crate) fn preserve_store_state(
     }
     let etc = previous.path.join("etc");
     if etc.is_dir() {
-        let baseline = paths
-            .archive_configs()
-            .join(&previous.manifest.plan.metadata.name)
-            .join(&previous.id)
-            .join("etc");
+        let defaults: BTreeMap<String, DefaultValue<'_>> = previous
+            .manifest
+            .plan
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let default = match &entry.kind {
+                    PlanEntryKind::File { sha256 } => DefaultValue::FileSha(sha256),
+                    PlanEntryKind::Symlink { target } => DefaultValue::SymlinkTarget(target),
+                    PlanEntryKind::Directory => return None,
+                };
+                Some((entry.target.clone(), default))
+            })
+            .collect();
         merge_tree(
             &etc,
             &next.join("etc"),
             Path::new("etc"),
-            Some(&baseline),
+            &defaults,
             &mut warnings,
             &mut hardlinks,
         )?;
@@ -46,27 +61,6 @@ pub(crate) fn preserve_store_state(
         copy_tree_over(&var, &next.join("var"), &mut hardlinks)?;
     }
     Ok(warnings)
-}
-
-/// Saves the package-default configuration of a published store.
-pub(crate) fn write_config_baseline(
-    paths: &Paths,
-    name: &str,
-    id: &str,
-    root: &Path,
-) -> Result<()> {
-    let etc = root.join("etc");
-    if !etc.is_dir() {
-        return Ok(());
-    }
-    let target = paths.archive_configs().join(name).join(id).join("etc");
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if target.exists() {
-        fs::remove_dir_all(&target)?;
-    }
-    copy_tree_over(&etc, &target, &mut BTreeMap::new())
 }
 
 fn copy_regular_file(
@@ -93,8 +87,11 @@ fn copy_regular_file(
         fs::remove_file(target)?;
     }
     fs::copy(source, target)?;
-    fs::set_permissions(target, fs::Permissions::from_mode(meta.mode() & 0o1777))?;
-    crate::archive::apply_metadata(target, meta.uid(), meta.gid(), meta.mtime() as u32, false)?;
+    fs::set_permissions(
+        target,
+        fs::Permissions::from_mode((meta.mode() & 0o1777) | 0o200),
+    )?;
+    crate::store::root::normalize_store_owner(target)?;
     if let Some(key) = key {
         hardlinks.insert(key, target.to_path_buf());
     }
@@ -105,20 +102,26 @@ fn merge_tree(
     source: &Path,
     target: &Path,
     relative: &Path,
-    baseline: Option<&Path>,
+    defaults: &BTreeMap<String, DefaultValue<'_>>,
     warnings: &mut Vec<String>,
     hardlinks: &mut BTreeMap<(u64, u64), PathBuf>,
 ) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = fs::symlink_metadata(source)?;
-    let baseline_path =
-        baseline.map(|baseline| baseline.join(relative.strip_prefix("etc").unwrap_or(relative)));
+    // The previous store's plan records package defaults by absolute target
+    // path; relative store paths ("etc/...") map to "/etc/...".
+    let default = {
+        let text = relative.to_string_lossy();
+        let key = if text.starts_with('/') {
+            text.into_owned()
+        } else {
+            format!("/{text}")
+        };
+        defaults.get(&key).copied()
+    };
     if meta.file_type().is_symlink() {
         let source_link = fs::read_link(source)?;
-        let unchanged = baseline_path
-            .as_deref()
-            .and_then(|path| fs::read_link(path).ok())
-            .is_some_and(|link| link == source_link);
+        let unchanged = matches!(default, Some(DefaultValue::SymlinkTarget(default)) if default == source_link.to_string_lossy().as_ref());
         if fs::symlink_metadata(target).is_ok() {
             if unchanged {
                 return Ok(());
@@ -153,7 +156,10 @@ fn merge_tree(
         }
         fs::create_dir_all(target)?;
         if !target.exists() {
-            fs::set_permissions(target, fs::Permissions::from_mode(meta.mode() & 0o1777))?;
+            fs::set_permissions(
+                target,
+                fs::Permissions::from_mode((meta.mode() & 0o1777) | 0o700),
+            )?;
         }
         for entry in fs::read_dir(source)? {
             let entry = entry?;
@@ -161,7 +167,7 @@ fn merge_tree(
                 &entry.path(),
                 &target.join(entry.file_name()),
                 &relative.join(entry.file_name()),
-                baseline,
+                defaults,
                 warnings,
                 hardlinks,
             )?;
@@ -175,11 +181,12 @@ fn merge_tree(
         copy_regular_file(source, target, &meta, hardlinks)?;
         return Ok(());
     }
-    let current = fs::read(source)?;
-    let unchanged = baseline_path
-        .as_deref()
-        .and_then(|path| fs::read(path).ok())
-        .is_some_and(|old| old == current);
+    let unchanged = match default {
+        Some(DefaultValue::FileSha(expected)) => {
+            crate::util::sha256_file(source).is_ok_and(|sha| sha == expected)
+        }
+        _ => false,
+    };
     if unchanged {
         if meta.nlink() > 1 {
             let key = (meta.dev(), meta.ino());
@@ -221,7 +228,7 @@ fn copy_tree_over(
             fs::create_dir_all(parent)?;
         }
         std::os::unix::fs::symlink(link, target)?;
-        crate::archive::apply_metadata(target, meta.uid(), meta.gid(), meta.mtime() as u32, true)?;
+        crate::store::root::normalize_store_owner(target)?;
         return Ok(());
     }
     if meta.is_dir() {
@@ -237,7 +244,10 @@ fn copy_tree_over(
             }
         }
         fs::create_dir_all(target)?;
-        fs::set_permissions(target, fs::Permissions::from_mode(meta.mode() & 0o1777))?;
+        fs::set_permissions(
+            target,
+            fs::Permissions::from_mode((meta.mode() & 0o1777) | 0o700),
+        )?;
         for entry in fs::read_dir(source)? {
             let entry = entry?;
             copy_tree_over(&entry.path(), &target.join(entry.file_name()), hardlinks)?;

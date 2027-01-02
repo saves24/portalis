@@ -32,7 +32,7 @@ pub struct Source {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Build {
-    /// autotools | meson | cargo | cmake | python | go | custom
+    /// autotools | meson | cargo | cmake | python | go | gn | custom
     #[serde(default = "default_system")]
     pub system: String,
     #[serde(default)]

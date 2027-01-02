@@ -28,6 +28,7 @@ pub(crate) fn parse_pkginfo(text: &str) -> Result<PackageMetadata> {
     let mut name = None;
     let mut version = None;
     let mut depends = Vec::new();
+    let mut provides = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -45,6 +46,14 @@ pub(crate) fn parse_pkginfo(text: &str) -> Result<PackageMetadata> {
                 Some(dependency) => depends.push(dependency),
                 None => bail!("invalid Arch dependency: {value:?}"),
             },
+            "provide" => {
+                if let Some(name) = value.split('=').next() {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        provides.push(name.to_string());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -67,6 +76,7 @@ pub(crate) fn parse_pkginfo(text: &str) -> Result<PackageMetadata> {
         name,
         version,
         depends,
+        provides,
     })
 }
 

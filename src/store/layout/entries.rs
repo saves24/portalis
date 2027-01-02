@@ -77,7 +77,7 @@ pub(crate) fn list_active_entries(paths: &Paths) -> Result<Vec<StoreEntry>> {
     Ok(found)
 }
 
-pub(super) fn sort_entries(found: &mut [StoreEntry]) {
+pub(crate) fn sort_entries(found: &mut [StoreEntry]) {
     found.sort_by(|left, right| {
         left.name()
             .cmp(right.name())

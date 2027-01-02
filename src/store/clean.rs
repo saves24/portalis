@@ -26,14 +26,6 @@ pub(crate) fn inactive_stores(paths: &Paths, roots: &super::gc::GcRoots) -> Resu
     if candidates.is_empty() {
         return Ok(result);
     }
-    if roots.pending_transaction {
-        for entry in candidates {
-            result
-                .in_use
-                .push((entry, vec![(0, "pending store transaction".to_string())]));
-        }
-        return Ok(result);
-    }
     let store_paths: Vec<&Path> = candidates
         .iter()
         .map(|entry| entry.path.as_path())
@@ -141,6 +133,7 @@ fn clean_build_cache(
     if yes {
         let lock = _lock.context("clean --yes requires a write lock")?;
         for path in &cache.reclaimable {
+            let _ = crate::util::make_tree_writable(path);
             std::fs::remove_dir_all(path)
                 .with_context(|| format!("removing {}", path.display()))?;
             if let Some(parent) = path.parent() {
@@ -182,89 +175,53 @@ pub(crate) fn clean(paths: &Paths, yes: bool, _lock: Option<&WriteLock>) -> Resu
             manifest_problems.join("; ")
         );
     }
-    let gc_plan = super::gc::plan(paths)?;
-    if gc_plan.roots.pending_transaction {
-        say!("store transaction pending; skipping store cleanup");
-    }
-    let stale = super::runtime_status::stale_records(paths)?;
-    if stale.is_empty() {
-        // nothing stale in this scope
-    } else if yes {
-        for (path, _) in &stale {
-            std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            say!("removed  stale runtime record {name}");
-        }
-        say!("removed {} stale runtime record(s)", stale.len());
-    } else {
-        for (path, reason) in &stale {
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            say!("stale    {name} ({reason})");
-        }
-        say!("would remove {} stale runtime record(s)", stale.len());
-        say!("re-run with --yes to delete");
-    }
+    let super::gc::GcPlan {
+        inactive: candidates,
+        build_cache,
+        ..
+    } = super::gc::plan(paths)?;
     let entries = layout::list_entries(paths)?;
     if entries.is_empty() {
         say!("no stores");
-        clean_build_cache(paths, yes, _lock, &gc_plan.build_cache)?;
-        if yes {
-            reclaim_cas(paths)?;
-        }
-        return Ok(());
-    }
-    let candidates = gc_plan.inactive;
-    for (entry, users) in &candidates.in_use {
-        let selector = layout::selector(entry.name(), &entry.id);
-        say!(
-            "in use   {selector} {} (skipped: used by {})",
-            entry.version(),
-            describe_users(users)
-        );
-    }
-    let inactive = candidates.reclaimable;
-    if inactive.is_empty() {
-        if candidates.in_use.is_empty() {
-            say!("no inactive stores");
-        }
     } else {
-        if yes {
-            super::remove::remove_entries(
-                paths,
-                &inactive,
-                _lock.context("clean --yes requires a write lock")?,
-            )?;
-        }
-        for entry in &inactive {
+        for (entry, users) in &candidates.in_use {
             let selector = layout::selector(entry.name(), &entry.id);
+            say!(
+                "in use   {selector} {} (skipped: used by {})",
+                entry.version(),
+                describe_users(users)
+            );
+        }
+        let inactive = candidates.reclaimable;
+        if inactive.is_empty() {
+            if candidates.in_use.is_empty() {
+                say!("no inactive stores");
+            }
+        } else {
             if yes {
-                say!("removed  {selector} {}", entry.version());
+                super::remove::remove_entries(
+                    paths,
+                    &inactive,
+                    _lock.context("clean --yes requires a write lock")?,
+                )?;
+            }
+            for entry in &inactive {
+                let selector = layout::selector(entry.name(), &entry.id);
+                if yes {
+                    say!("removed  {selector} {}", entry.version());
+                } else {
+                    say!("inactive {selector} {}", entry.version());
+                }
+            }
+            if yes {
+                say!("removed {} store(s)", inactive.len());
             } else {
-                say!("inactive {selector} {}", entry.version());
+                say!("would remove {} store(s)", inactive.len());
+                say!("re-run with --yes to delete");
             }
         }
-        if yes {
-            say!("removed {} store(s)", inactive.len());
-        } else {
-            say!("would remove {} store(s)", inactive.len());
-            say!("re-run with --yes to delete");
-        }
     }
-    clean_build_cache(paths, yes, _lock, &gc_plan.build_cache)?;
-    if yes {
-        reclaim_cas(paths)?;
-    }
-    Ok(())
-}
-
-fn reclaim_cas(paths: &Paths) -> Result<()> {
-    super::cas::gc(paths).context("reclaiming unreferenced CAS entries")?;
+    clean_build_cache(paths, yes, _lock, &build_cache)?;
     Ok(())
 }
 

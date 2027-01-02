@@ -123,12 +123,18 @@ fn enqueue_provider(
 ) {
     let Some(base) = basename(name) else {
         queue.extend(unnamed.iter().copied());
-        missing.push(name.to_string());
+        if !missing.iter().any(|entry| entry == name) {
+            missing.push(name.to_string());
+        }
         return;
     };
     match by_name.get(base) {
         Some(index) => queue.push_back(*index),
-        None => missing.push(name.to_string()),
+        None => {
+            if !missing.iter().any(|entry| entry == name) {
+                missing.push(name.to_string());
+            }
+        }
     }
     if let Some(aliases) = by_target_name.get(base) {
         queue.extend(aliases.iter().copied());

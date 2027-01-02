@@ -4,17 +4,16 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
 
-use super::model::*;
-use super::transaction::*;
 use crate::paths::Paths;
 use crate::store::layout;
 
-/// Restores or finishes any transaction interrupted by a process or system failure.
+const STAGING_PREFIX: &str = ".portalis-staging-";
+const LEGACY_TRANSACTION_PREFIX: &str = ".remove-tx-";
+
+/// Cleans stale staging, legacy removal leftovers and store temporaries.
 pub(crate) fn recover_pending(paths: &Paths) -> Result<()> {
-    crate::install::operations::recover_store_operations(paths)?;
     let directory = layout::stores(paths);
-    let mut transactions = Vec::new();
-    let mut staging = Vec::new();
+    let mut stale = Vec::new();
     let mut stores = Vec::new();
     match fs::read_dir(&directory) {
         Ok(entries) => {
@@ -23,10 +22,11 @@ pub(crate) fn recover_pending(paths: &Paths) -> Result<()> {
                 let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                     continue;
                 };
-                if name.starts_with(TRANSACTION_PREFIX) {
-                    transactions.push(entry.path());
-                } else if name.starts_with(STAGING_PREFIX) || name.starts_with(".tmp") {
-                    staging.push(entry.path());
+                if name.starts_with(STAGING_PREFIX)
+                    || name.starts_with(".tmp")
+                    || name.starts_with(LEGACY_TRANSACTION_PREFIX)
+                {
+                    stale.push(entry.path());
                 } else if !name.starts_with('.') {
                     stores.push(entry.path());
                 }
@@ -37,25 +37,22 @@ pub(crate) fn recover_pending(paths: &Paths) -> Result<()> {
             return Err(error).with_context(|| format!("reading {}", directory.display()))
         }
     }
-    transactions.sort();
-    for transaction in transactions {
-        recover_transaction(paths, &transaction)?;
-    }
     crate::store::install::recover_publish(paths)?;
-    staging.sort();
-    for staging in staging {
-        remove_stale_staging(&staging)?;
+    stale.sort();
+    for path in stale {
+        remove_stale_staging(&path)?;
     }
     stores.sort();
     for store in stores {
         cleanup_store_temporaries(&store)?;
     }
-    crate::store::cas::cleanup_temporaries(&layout::cas(paths))?;
     crate::util::cleanup_private_dirs();
     Ok(())
 }
 
-pub(super) fn remove_stale_staging(path: &Path) -> Result<()> {
+/// Removes a stale temporary directory (staging or publish transaction) if
+/// present. Shared by removal recovery and publication rollback.
+pub(crate) fn remove_stale_staging(path: &Path) -> Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -64,6 +61,7 @@ pub(super) fn remove_stale_staging(path: &Path) -> Result<()> {
     if !metadata.file_type().is_dir() {
         return Ok(());
     }
+    let _ = crate::util::make_tree_writable(path);
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -71,7 +69,7 @@ pub(super) fn remove_stale_staging(path: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn cleanup_store_temporaries(group: &Path) -> Result<()> {
+fn cleanup_store_temporaries(group: &Path) -> Result<()> {
     cleanup_manifest_temporaries(group)?;
     let entries = match fs::read_dir(group) {
         Ok(entries) => entries,
@@ -102,7 +100,7 @@ pub(super) fn cleanup_store_temporaries(group: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn cleanup_manifest_temporaries(directory: &Path) -> Result<()> {
+fn cleanup_manifest_temporaries(directory: &Path) -> Result<()> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

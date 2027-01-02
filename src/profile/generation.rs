@@ -8,12 +8,15 @@ use crate::paths::Paths;
 use crate::util::WriteLock;
 
 use super::model::{
-    current_generation, generation_dir, list_generations, manifest_path_in_generation, profile_dir,
+    current_generation, generation_dir, list_generations, manifest_path_in_generation,
     profile_name, read_current_manifest, read_manifest,
 };
 
 mod activation;
-pub(crate) use activation::{reconcile, sync_after_store_change, sync_after_store_change_with};
+
+pub(crate) use activation::{
+    reconcile, sync_after_store_change_with, sync_after_store_removal,
+};
 
 pub(crate) fn active_store_id(paths: &Paths, name: &str) -> Result<Option<String>> {
     let current = read_current_manifest(paths, &profile_name(paths))?;
@@ -79,7 +82,10 @@ pub(crate) fn switch_generation(paths: &Paths, generation: u64, _lock: &WriteLoc
     // Reject a generation whose member stores were removed.
     let entries = crate::store::layout::list_entries_strict(paths)?;
     for member in &manifest.members {
-        if !entries.iter().any(|entry| entry.id == member.store_id.as_str()) {
+        if !entries
+            .iter()
+            .any(|entry| entry.id == member.store_id.as_str())
+        {
             bail!(
                 "generation {generation} references removed store {}; run `profile wipe` to discard it",
                 member.store_id
@@ -100,8 +106,7 @@ pub(crate) fn switch_generation(paths: &Paths, generation: u64, _lock: &WriteLoc
         ),
     }
 
-    let old_current = current_generation(paths, &name);
-    activation::activate_and_sync(paths, &name, generation, old_current, None)?;
+    activation::activate_and_sync(paths, &name, generation)?;
     Ok(())
 }
 
@@ -113,7 +118,7 @@ pub(crate) fn repair_current(paths: &Paths, _lock: &WriteLock) -> Result<u64> {
     let manifest = read_manifest(&manifest_path_in_generation(&dir))?;
     manifest.validate_identity(&manifest_path_in_generation(&dir), &name, current)?;
     activation::rebuild_generation_tree(paths, &name, current, &manifest)?;
-    activation::reconcile_host_state(paths)?;
+    activation::reconcile_host_state(paths);
     let health = super::inspect::inspect(paths)?;
     let entry = health
         .iter()
@@ -190,23 +195,6 @@ pub(crate) fn wipe_generations(
         removed.push(number);
     }
     removed.sort_unstable();
-    // Remove a `previous` symlink whose target generation was wiped or no
-    // longer exists, so no dangling link is left behind.
-    let previous_link = profile_dir(paths, &name).join("previous");
-    if let Ok(target) = fs::read_link(&previous_link) {
-        let dangling = match target.file_name().and_then(|c| c.to_str()) {
-            Some(component) => match component.parse::<u64>() {
-                Ok(number) => {
-                    removed.contains(&number) || !generation_dir(paths, &name, number).exists()
-                }
-                Err(_) => true,
-            },
-            None => true,
-        };
-        if dangling {
-            let _ = fs::remove_file(&previous_link);
-        }
-    }
     Ok(removed)
 }
 

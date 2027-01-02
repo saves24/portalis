@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-use super::{layout, runtime_status};
+use super::layout;
 use crate::paths::Paths;
 
 pub(crate) fn list(paths: &Paths) -> Result<()> {
@@ -19,13 +19,6 @@ pub(crate) fn list(paths: &Paths) -> Result<()> {
                 "could not read active profile members: {error:#}"
             ));
             std::collections::BTreeSet::new()
-        }
-    };
-    let run_records = match runtime_status::run_records(paths) {
-        Ok(records) => Some(records),
-        Err(error) => {
-            crate::util::warn(format_args!("could not read run records: {error:#}"));
-            None
         }
     };
     for entry in entries {
@@ -49,11 +42,6 @@ pub(crate) fn list(paths: &Paths) -> Result<()> {
                 }
             })
         );
-        if let Some(records) = &run_records {
-            if let Some(record) = runtime_status::latest_for_store(records, &entry.path) {
-                say!("  runtime  {}", runtime_status::summary(record));
-            }
-        }
     }
     Ok(())
 }

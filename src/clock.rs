@@ -31,11 +31,6 @@ pub fn date_time() -> String {
     format_date_time(&local_fields())
 }
 
-/// `2026-11-28 21:30:05` for a given Unix timestamp.
-pub fn date_time_at(seconds: u64) -> String {
-    format_date_time(&local_fields_at(seconds as libc::c_long))
-}
-
 fn format_date_time(tm: &libc::tm) -> String {
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",

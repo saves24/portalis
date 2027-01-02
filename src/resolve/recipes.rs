@@ -17,7 +17,13 @@ pub(super) fn basic_source_recipe(
         Some("go.mod") => ("go", ""),
         Some("Makefile") => ("custom", "build.args = make, make install\n"),
         Some("build.sh") => ("custom", "build.args = sh build.sh\n"),
+        Some("BUILD.gn" | ".gn" | "DEPS") => ("gn", ""),
         _ => ("custom", ""),
+    };
+    let prefix = if system == "gn" {
+        format!("/usr/lib/{}", derived.recipe.package.name)
+    } else {
+        "/usr".to_string()
     };
     let marker = derived.source_like.as_deref().unwrap_or("source tree");
     Ok(format!(
@@ -29,7 +35,7 @@ pub(super) fn basic_source_recipe(
          source.file = {file_name}\n\
          source.sha256 = {sha}\n\
          build.system = {system}\n\
-         {args}install.prefix = /usr\n",
+         {args}install.prefix = {prefix}\n",
         name = derived.recipe.package.name,
         version = derived.recipe.package.version,
     ))

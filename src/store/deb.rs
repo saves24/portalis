@@ -24,11 +24,21 @@ pub(crate) fn install(
     crate::util::set_limits(crate::util::default_limits(&paths.state_dir()));
     let archive_sha256 = archive_sha256.to_string();
     let metadata = read_metadata(archive)?;
-    let (staging, cas) = super::install::staging_setup(paths)?;
+    if let Some(installed) = super::install::reuse_same_version_store(
+        paths,
+        &metadata.name,
+        &metadata.version,
+        &archive_sha256,
+        _lock,
+    )? {
+        return Ok(installed);
+    }
+    super::install::preflight_native_dependencies(&metadata, super::PackageFormat::Deb, host)?;
+    let staging = super::install::staging_setup(paths)?;
     let mut plan = super::build::build(
+        paths,
         archive,
         host,
-        &cas,
         &staging.path().join("root"),
         paths.is_user(),
     )?;
@@ -39,7 +49,11 @@ pub(crate) fn install(
     if crate::progress::store_flow_active() {
         crate::progress::enter_phase(3);
     }
+    let cross_format = super::lifecycle::lifecycle_is_cross_format(lifecycle.format);
     plan.package_lifecycle = vec![lifecycle];
+    if cross_format {
+        super::lifecycle::validate_cross_format_lifecycle(paths, &plan)?;
+    }
     super::install::finalize(paths, &staging, archive_sha256, plan, mode, _lock)
 }
 
@@ -75,10 +89,19 @@ pub(crate) fn metadata_from_control(text: &str) -> Result<PackageMetadata> {
             depends.extend(parse_depends(value).with_context(|| format!("parsing {field}"))?);
         }
     }
+    let mut provides = Vec::new();
+    if let Some(value) = fields.get("Provides") {
+        for dependency in parse_depends(value).with_context(|| "parsing Provides")? {
+            for alternative in dependency.alternatives {
+                provides.push(alternative.package);
+            }
+        }
+    }
     Ok(PackageMetadata {
         name: name.clone(),
         version: version.clone(),
         depends,
+        provides,
     })
 }
 

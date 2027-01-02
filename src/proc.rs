@@ -1,4 +1,3 @@
-//! Process inspection: who is using a store or a live path.
 
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -68,6 +67,7 @@ pub(crate) fn processes_using_scoped(store: &Path, user_scope: bool) -> Result<V
         .next()
         .ok_or_else(|| anyhow::anyhow!("no store"))
 }
+
 
 
 /// Collect the paths one process may hold (exe, cwd, maps, fd); the second

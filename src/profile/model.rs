@@ -1,10 +1,7 @@
 //! Profile and generation model.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -22,7 +19,6 @@ pub(crate) struct ProfileMember {
     pub(crate) store_id: crate::store::layout::StoreId,
     pub(crate) version: String,
     pub(crate) active: bool,
-    pub(crate) priority: i32,
 }
 
 /// A profile generation: an immutable snapshot recorded as a manifest.
@@ -88,6 +84,11 @@ pub(crate) fn current_path(paths: &Paths, name: &str) -> PathBuf {
     profile_dir(paths, name).join("current")
 }
 
+/// Logical path of the active generation's `sw` tree.
+pub(crate) fn current_sw_path(paths: &Paths) -> PathBuf {
+    current_path(paths, &profile_name(paths)).join("sw")
+}
+
 /// Path of the manifest file inside a generation directory.
 pub(crate) fn manifest_path_in_generation(dir: &Path) -> PathBuf {
     dir.join("manifest.json")
@@ -138,30 +139,8 @@ pub(crate) fn write_manifest(path: &Path, manifest: &ProfileManifest) -> Result<
 
     let json = serde_json::to_string_pretty(manifest).context("serializing manifest")?;
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".manifest-{}-{unique}.tmp", std::process::id()));
-
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("creating temp manifest {}", tmp.display()))?;
-    file.write_all(json.as_bytes())
-        .with_context(|| format!("writing temp manifest {}", tmp.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing temp manifest {}", tmp.display()))?;
-    drop(file);
-
-    fs::rename(&tmp, path)
-        .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
-    set_file_readable(path)?;
-    if let Some(parent) = path.parent() {
-        crate::util::sync_dir(parent)
-            .with_context(|| format!("syncing directory {}", parent.display()))?;
-    }
-    Ok(())
+    let tmp = crate::util::atomic_temp_path(path, "manifest");
+    crate::util::write_atomic(path, &tmp, json.as_bytes(), 0o644, "manifest")
 }
 
 /// Returns the generation number the `current` symlink points at, using only
@@ -170,6 +149,18 @@ pub(crate) fn current_generation(paths: &Paths, name: &str) -> Option<u64> {
     let target = fs::read_link(current_path(paths, name)).ok()?;
     let component = target.file_name()?;
     component.to_string_lossy().parse().ok()
+}
+
+/// Returns the generation directly before the current one, if any.
+pub(crate) fn previous_generation(paths: &Paths, name: &str) -> Result<Option<u64>> {
+    let Some(current) = current_generation(paths, name) else {
+        return Ok(None);
+    };
+    let generations = list_generations(paths, name)?;
+    Ok(generations
+        .into_iter()
+        .rev()
+        .find(|generation| *generation < current))
 }
 
 /// Lists all numeric generation directories of a profile, ascending.
@@ -211,11 +202,5 @@ fn set_dir_private(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o755))
         .with_context(|| format!("setting permissions on {}", dir.display()))
-}
-
-fn set_file_readable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o644))
-        .with_context(|| format!("setting permissions on {}", path.display()))
 }
 

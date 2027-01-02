@@ -76,29 +76,44 @@ pub(crate) fn unpack_package(archive: &Path, destination: &Path) -> anyhow::Resu
 
 /// Returns the native package database host for this system.
 pub(crate) fn native_host() -> Option<Box<dyn HostIndex>> {
+    detect_native_kind().map(|kind| kind.host())
+}
+
+/// Detects the native package manager from os-release, falling back to
+/// well-known database directories and trusted programs.
+fn detect_native_kind() -> Option<NativeKind> {
     let ids = std::fs::read_to_string("/etc/os-release")
         .ok()
         .map(|text| os_release_ids(&text))
         .unwrap_or_default();
     if let Some(kind) = native_kind(&ids) {
-        return Some(kind.host());
+        return Some(kind);
     }
     if std::path::Path::new("/var/lib/pacman/local").is_dir()
         && crate::util::trusted_program("pacman").is_some()
     {
-        return Some(Box::new(pacman::PacmanHost::new()));
+        return Some(NativeKind::Pacman);
     }
     if std::path::Path::new("/var/lib/rpm").is_dir()
         && crate::util::trusted_program("rpm").is_some()
     {
-        return Some(Box::new(rpm::RpmHost::new()));
+        return Some(NativeKind::Rpm);
     }
     if crate::util::trusted_program("dpkg-query").is_some()
         && std::path::Path::new("/var/lib/dpkg/status").is_file()
     {
-        return Some(Box::new(crate::store::host::DpkgHost::new()));
+        return Some(NativeKind::Dpkg);
     }
     None
+}
+
+/// Returns the package format of the native package database, when known.
+pub(crate) fn native_package_format() -> Option<crate::store::PackageFormat> {
+    detect_native_kind().map(|kind| match kind {
+        NativeKind::Pacman => crate::store::PackageFormat::Arch,
+        NativeKind::Rpm => crate::store::PackageFormat::Rpm,
+        NativeKind::Dpkg => crate::store::PackageFormat::Deb,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

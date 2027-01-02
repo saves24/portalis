@@ -56,13 +56,11 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
     }
     say!("Portalis Doctor (system scope)\n");
 
-    check_portalisd(paths, &mut report);
+    check_integrity(paths, &mut report);
 
     check_layout(paths, &mut report);
-    check_runtime(paths, &mut report);
     check_stores(paths, &mut report);
     check_reclaimable(paths, &mut report);
-    check_run_records(paths, &mut report);
     check_profiles(paths, &mut report);
     check_sandbox(paths, &mut report);
     check_disk(paths, &mut report);
@@ -88,4 +86,3 @@ pub(crate) fn doctor(paths: &Paths) -> Result<()> {
 
     report.finish()
 }
-

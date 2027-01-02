@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -9,6 +10,7 @@ use super::{
     PublishJournal, PUBLISH_JOURNAL, PUBLISH_JOURNAL_TEMP, PUBLISH_PREFIX, PUBLISH_SEQUENCE,
 };
 use crate::paths::Paths;
+use crate::store::remove::remove_stale_staging;
 
 pub(crate) fn create_publish_transaction(
     paths: &Paths,
@@ -45,6 +47,7 @@ fn read_publish_journal(transaction: &Path) -> Result<PublishJournal> {
 fn remove_path_if_present(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_dir() => {
+            let _ = crate::util::make_tree_writable(path);
             fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))
         }
         Ok(_) => fs::remove_file(path).with_context(|| format!("removing {}", path.display())),
@@ -55,7 +58,8 @@ fn remove_path_if_present(path: &Path) -> Result<()> {
 
 fn rollback_publish(paths: &Paths, transaction: &Path, record: &PublishJournal) -> Result<()> {
     if let Some(directory) = &record.store_directory {
-        let destination = layout::active_store_path(paths, record.name.as_str(), directory.as_str());
+        let destination =
+            layout::active_store_path(paths, record.name.as_str(), directory.as_str());
         let backup = transaction.join("previous");
         match fs::symlink_metadata(&backup) {
             Ok(meta) if meta.file_type().is_dir() => {
@@ -66,6 +70,9 @@ fn rollback_publish(paths: &Paths, transaction: &Path, record: &PublishJournal) 
                 fs::rename(&backup, &destination).with_context(|| {
                     format!("restoring the previous store to {}", destination.display())
                 })?;
+                fs::set_permissions(&destination, fs::Permissions::from_mode(0o555)).with_context(
+                    || format!("restoring permissions on {}", destination.display()),
+                )?;
                 if let Some(parent) = destination.parent() {
                     crate::util::sync_dir(parent)?;
                 }
@@ -153,16 +160,11 @@ pub(crate) fn commit_publish(
 }
 
 pub(crate) fn remove_publish_transaction(transaction: &Path) -> Result<()> {
-    match fs::remove_dir_all(transaction) {
-        Ok(()) => {
-            if let Some(parent) = transaction.parent() {
-                crate::util::sync_dir(parent)?;
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("removing {}", transaction.display())),
+    remove_stale_staging(transaction)?;
+    if let Some(parent) = transaction.parent() {
+        crate::util::sync_dir(parent)?;
     }
+    Ok(())
 }
 
 /// Replays publication transactions left by a process or system failure.

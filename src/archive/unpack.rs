@@ -6,10 +6,21 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 
-use super::stream::{decompressor, drain_tail};
+use super::stream::{decompressor, drain_tail, spawn_decompressor};
 
 /// Bytes allowed after the end-of-archive marker.
 const MAX_TAIL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Refuses anything but padding beyond the end-of-archive marker.
+fn drain_archive_tail(stream: &mut impl std::io::Read, limit: u64) -> Result<()> {
+    match drain_tail(stream, limit) {
+        Ok(_) => Ok(()),
+        Err(error) if error.to_string() == "trailing data" => {
+            bail!("archive carries more than {limit} bytes after the end-of-archive marker")
+        }
+        Err(error) => Err(error.into()),
+    }
+}
 
 /// Unpacks `source` into `dest` in a child process.
 pub(crate) fn unpack_archive(
@@ -133,7 +144,21 @@ fn wait_for_unpack(pid: libc::pid_t, log: &mut std::fs::File) -> Result<()> {
             let _ = writeln!(log, "unpack   stopped by signal {signal}: {reason}");
             bail!("unpacking was stopped by signal {signal}: {reason}");
         }
-        bail!("unpacking the archive failed; the reason is in the build log");
+        // Read the build log to surface the concrete failure reason.
+        let detail = {
+            use std::os::fd::AsRawFd;
+            let path = format!("/proc/self/fd/{}", log.as_raw_fd());
+            std::fs::read_to_string(&path).ok().and_then(|text| {
+                text.lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .map(str::to_owned)
+            })
+        };
+        match detail {
+            Some(detail) => bail!("unpacking the archive failed: {detail}"),
+            None => bail!("unpacking the archive failed; the reason is in the build log"),
+        }
     }
     Ok(())
 }
@@ -182,11 +207,7 @@ fn unpack_as(
 }
 
 pub(crate) fn unpack(source: &mut std::fs::File, dest: &Path) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let mut magic = [0u8; 6];
-    let read = source.read(&mut magic)?;
-    source.seek(SeekFrom::Start(0))?;
+    let (magic, read) = super::stream::peek_magic(source)?;
 
     if crate::archive::is_zip(&magic[..read]) {
         return crate::archive::unpack_zip(source, dest);
@@ -196,33 +217,16 @@ pub(crate) fn unpack(source: &mut std::fs::File, dest: &Path) -> Result<()> {
         None => {
             crate::tar::extract(source, dest)?;
             // Only padding may follow the end-of-archive marker.
-            if let Err(error) = drain_tail(source, MAX_TAIL_BYTES) {
-                if error.to_string() == "trailing data" {
-                    bail!(
-                        "archive carries more than {MAX_TAIL_BYTES} bytes after the \
-                         end-of-archive marker"
-                    );
-                }
-                return Err(error.into());
-            }
+            drain_archive_tail(source, MAX_TAIL_BYTES)?;
         }
         Some(program) => {
-            let Some(program) = crate::util::trusted_program(program) else {
-                bail!("the decompressor {program} is not available in a system path");
-            };
-            let mut child = std::process::Command::new(&program)
-                .env_clear()
-                .arg("-dc")
-                .stdin(Stdio::from(source.try_clone()?))
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "cannot start {} to decompress the archive: {error}",
-                        program.display()
-                    )
-                })?;
+            let mut child = spawn_decompressor(
+                program,
+                Stdio::from(source.try_clone()?),
+                Stdio::piped(),
+                Stdio::null(),
+                None,
+            )?;
             let mut stream = child
                 .stdout
                 .take()
@@ -233,23 +237,14 @@ pub(crate) fn unpack(source: &mut std::fs::File, dest: &Path) -> Result<()> {
                 let _ = child.wait();
                 return Err(error);
             }
-            if let Err(error) = drain_tail(&mut stream, MAX_TAIL_BYTES) {
+            if let Err(error) = drain_archive_tail(&mut stream, MAX_TAIL_BYTES) {
                 let _ = child.kill();
                 let _ = child.wait();
-                if error.to_string() == "trailing data" {
-                    bail!(
-                        "archive carries more than {MAX_TAIL_BYTES} bytes after the \
-                         end-of-archive marker"
-                    );
-                }
-                return Err(error.into());
+                return Err(error);
             }
             let status = child.wait()?;
             if !status.success() {
-                bail!(
-                    "{} failed while decompressing the archive ({status})",
-                    program.display()
-                );
+                bail!("{program} failed while decompressing the archive ({status})");
             }
         }
     }

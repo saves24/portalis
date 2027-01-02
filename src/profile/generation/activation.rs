@@ -1,8 +1,14 @@
 //! Activation and host-side effects for profile generations.
 
+mod build;
+mod host_sync;
+use build::build_generation;
+pub(super) use build::rebuild_generation_tree;
+
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
@@ -17,6 +23,7 @@ use super::super::model::{
 };
 use super::super::tree::build_tree;
 use super::generation_target;
+pub(crate) use host_sync::{reconcile_host_state, sync_host_state};
 
 /// Points `current` at `generation`; no-op if already active.
 pub(super) fn activate_generation(paths: &Paths, name: &str, generation: u64) -> Result<()> {
@@ -29,121 +36,10 @@ pub(super) fn activate_generation(paths: &Paths, name: &str, generation: u64) ->
     )
 }
 
-/// Activates `generation`, syncs host state, and rolls back to `old_current`
-/// on failure. When `orphan_dir` is `Some`, removes it after a successful
-/// rollback if `current` no longer points at `generation`.
-pub(super) fn activate_and_sync(
-    paths: &Paths,
-    name: &str,
-    generation: u64,
-    old_current: Option<u64>,
-    orphan_dir: Option<&Path>,
-) -> Result<()> {
+/// Activates `generation`, then syncs host state best-effort.
+pub(super) fn activate_and_sync(paths: &Paths, name: &str, generation: u64) -> Result<()> {
     activate_generation(paths, name, generation)?;
-    if let Err(error) = sync_host_state(paths, old_current) {
-        let restore = restore_symlink(&current_path(paths, name), old_current);
-        if let Err(sync_error) = crate::profile::host_links::sync(paths) {
-            crate::util::warn(format_args!(
-                "profile rollback could not restore host links: {sync_error:#}"
-            ));
-        }
-        match restore {
-            Ok(()) => {
-                if let Some(orphan_dir) = orphan_dir {
-                    // Remove the orphaned newly created generation directory.
-                    if current_generation(paths, name) != Some(generation) {
-                        let _ = fs::remove_dir_all(orphan_dir);
-                    }
-                }
-                return Err(error).context("profile activation was rolled back");
-            }
-            Err(restore_error) => {
-                // Current may still point at the new generation; do not
-                // remove it here.
-                return Err(anyhow::anyhow!(
-                    "profile activation rollback failed: restoring the current symlink failed: {restore_error}; host links sync failed: {error}; current may still point at generation {generation}"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Marks an unfinished host sync until every sync stage succeeds.
-const HOST_SYNC_PENDING: &str = "host-sync-pending";
-
-fn host_sync_pending_path(paths: &Paths) -> PathBuf {
-    profile_dir(paths, &profile_name(paths)).join(HOST_SYNC_PENDING)
-}
-
-/// Syncs host links, host integration, /var directories, and /etc defaults.
-pub(super) fn sync_host_state(paths: &Paths, old_generation: Option<u64>) -> Result<()> {
-    let pending_marker = host_sync_pending_path(paths);
-    let pending = matches!(
-        crate::profile::state::read_state_file::<u64>(&pending_marker),
-        Ok(Some(_))
-    );
-    let links = crate::profile::host_links::sync(paths)?;
-    crate::runtime::backend::ensure_runtime(paths)?;
-    crate::profile::var_dirs::preflight(paths)?;
-    let integrated = crate::profile::host_integration::apply(paths, &links)?;
-    let var_dirs_result = crate::profile::var_dirs::sync(paths);
-    if let Err(error) = var_dirs_result {
-        if integrated {
-            let generation = current_generation(paths, &profile_name(paths))
-                .or(old_generation)
-                .unwrap_or(0);
-            if let Err(write_error) = crate::profile::state::write_state_file(
-                &pending_marker,
-                generation.to_string().as_bytes(),
-            ) {
-                crate::util::warn(format_args!(
-                    "failed to write {HOST_SYNC_PENDING} marker: {write_error:#}"
-                ));
-            }
-            return Err(error).context(
-                "var directory sync failed; sysusers/tmpfiles host registration may have already taken effect and will not be rolled back",
-            );
-        }
-        return Err(error).context("var directory sync failed");
-    }
-    let etc_ok = match crate::profile::host_integration::sync_etc(paths, old_generation) {
-        Ok(()) => true,
-        Err(error) => {
-            crate::util::warn(format_args!(
-                "/etc configuration sync failed: {error:#}; continuing"
-            ));
-            false
-        }
-    };
-    if pending && etc_ok {
-        if let Err(error) = crate::profile::state::remove_state_file(&pending_marker) {
-            crate::util::warn(format_args!(
-                "failed to remove {HOST_SYNC_PENDING} marker: {error:#}"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Syncs host links, host integration, /var directories, and /etc defaults.
-pub(super) fn reconcile_host_state(paths: &Paths) -> Result<()> {
-    sync_host_state(paths, None)
-}
-
-fn restore_symlink(link: &Path, generation: Option<u64>) -> Result<()> {
-    match generation {
-        Some(generation) => {
-            crate::util::replace_symlink_atomic(OsStr::new(&generation_target(generation)), link)?;
-        }
-        None => match fs::remove_file(link) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("removing {}", link.display()));
-            }
-        },
-    }
+    sync_host_state(paths);
     Ok(())
 }
 
@@ -152,11 +48,19 @@ fn members_equal(a: &ProfileMember, b: &ProfileMember) -> bool {
         && a.store_id == b.store_id
         && a.version == b.version
         && a.active == b.active
-        && a.priority == b.priority
 }
 
 pub(crate) fn sync_after_store_change(paths: &Paths, _lock: &WriteLock) -> Result<()> {
-    sync_after_store_change_with(paths, &[], _lock)
+    sync_profile(paths, &[], &BTreeSet::new(), _lock)
+}
+
+pub(crate) fn sync_after_store_removal(
+    paths: &Paths,
+    removed: &[String],
+    _lock: &WriteLock,
+) -> Result<()> {
+    let removed: BTreeSet<String> = removed.iter().cloned().collect();
+    sync_profile(paths, &[], &removed, _lock)
 }
 
 pub(crate) fn reconcile(paths: &Paths, _lock: &WriteLock) -> Result<()> {
@@ -174,7 +78,7 @@ pub(crate) fn reconcile(paths: &Paths, _lock: &WriteLock) -> Result<()> {
     if has_missing || needs_initial {
         sync_after_store_change(paths, _lock)?;
     } else {
-        reconcile_host_state(paths)?;
+        reconcile_host_state(paths);
     }
     Ok(())
 }
@@ -184,11 +88,147 @@ pub(crate) fn sync_after_store_change_with(
     preferred: &[(String, String)],
     _lock: &WriteLock,
 ) -> Result<()> {
+    sync_profile(paths, preferred, &BTreeSet::new(), _lock)
+}
+
+fn sync_profile(
+    paths: &Paths,
+    preferred: &[(String, String)],
+    removed: &BTreeSet<String>,
+    _lock: &WriteLock,
+) -> Result<()> {
     let name = profile_name(paths);
     let dir = profile_dir(paths, &name);
 
     let current = read_current_manifest(paths, &name)?;
-    let all_entries = layout::list_entries(paths)?;
+    let all_entries: Vec<layout::StoreEntry> = layout::list_entries(paths)?
+        .into_iter()
+        .filter(|entry| !removed.contains(&entry.id))
+        .collect();
+
+    // Dependency versions follow the application switch: each preferred store's
+    // resolved packages are added as preferred stores too, but a dependency
+    // another active application pins to a different (or unknown) version is
+    // left alone so switching does not override the version in use there.
+    // Only pure libraries (no command entries) follow automatically; a
+    // dependency that is itself an application keeps its active version.
+    let mut effective_preferred: Vec<(String, String)> = preferred.to_vec();
+    let explicit_names: BTreeSet<&str> = preferred.iter().map(|(name, _)| name.as_str()).collect();
+    let mut pins: Vec<(String, String, String, String)> = Vec::new();
+    for (name, store_id) in preferred {
+        let Some(store) = all_entries.iter().find(|entry| entry.id == *store_id) else {
+            continue;
+        };
+        for package in &store.manifest.plan.packages {
+            let bare = crate::store::depends::base_package_name(&package.name);
+            if bare == name
+                || explicit_names.contains(bare)
+                || pins.iter().any(|(_, b, _, _)| b == bare)
+            {
+                continue;
+            }
+            let candidates: Vec<&layout::StoreEntry> = all_entries
+                .iter()
+                .filter(|entry| {
+                    entry.manifest.plan.metadata.name == bare
+                        && entry.manifest.plan.metadata.version == package.version
+                })
+                .collect();
+            let Some(chosen) = candidates
+                .iter()
+                .copied()
+                .find(|entry| {
+                    layout::active_id(paths, bare)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|active| active == entry.id)
+                })
+                .or_else(|| candidates.first().copied())
+            else {
+                continue;
+            };
+            // Pure-library condition: only follow dependency stores that expose
+            // no command entries; application-like dependencies keep their own
+            // active version.
+            if !layout::launcher_commands(&chosen.manifest).is_empty() {
+                continue;
+            }
+            // If the currently active member for this bare name is itself an
+            // application (its store has command entries), do not switch it.
+            if let Some(manifest) = &current {
+                let active_bare_store = manifest.members.iter().find_map(|member| {
+                    if member.active && member.name == bare {
+                        all_entries
+                            .iter()
+                            .find(|entry| entry.id == member.store_id.as_str())
+                    } else {
+                        None
+                    }
+                });
+                if active_bare_store
+                    .is_some_and(|entry| !layout::launcher_commands(&entry.manifest).is_empty())
+                {
+                    continue;
+                }
+            }
+            pins.push((
+                name.clone(),
+                bare.to_string(),
+                package.version.clone(),
+                chosen.id.clone(),
+            ));
+        }
+    }
+
+    // Conflict checks against other active members happen after collection: a
+    // dependency another active application pins to a different (or records as
+    // a bare entry) version is left alone.
+    let pin_names: BTreeSet<&str> = pins.iter().map(|(_, bare, _, _)| bare.as_str()).collect();
+    let mut followed_names: BTreeSet<String> = BTreeSet::new();
+    for (name, bare, version, store_id) in &pins {
+        let mut conflict = false;
+        if let Some(manifest) = &current {
+            for member in &manifest.members {
+                if !member.active
+                    || member.name == *name
+                    || member.name == *bare
+                    || pin_names.contains(member.name.as_str())
+                    || explicit_names.contains(member.name.as_str())
+                {
+                    continue;
+                }
+                let Some(other) = all_entries
+                    .iter()
+                    .find(|entry| entry.id == member.store_id.as_str())
+                else {
+                    continue;
+                };
+                let recorded = other.manifest.plan.packages.iter().find(|package| {
+                    crate::store::depends::base_package_name(&package.name) == bare
+                });
+                let conflicts = match recorded {
+                    Some(recorded) => recorded.version != *version,
+                    None => other
+                        .manifest
+                        .plan
+                        .entries
+                        .iter()
+                        .any(|entry| entry.package.as_deref() == Some(bare.as_str())),
+                };
+                if conflicts {
+                    conflict = true;
+                    break;
+                }
+            }
+        }
+        if conflict {
+            continue;
+        }
+        if followed_names.insert(bare.clone()) {
+            effective_preferred.push((bare.clone(), store_id.clone()));
+        }
+    }
+
 
     let mut names: Vec<String> = Vec::new();
     for entry in &all_entries {
@@ -199,7 +239,7 @@ pub(crate) fn sync_after_store_change_with(
             names.push(member.name.clone());
         }
     }
-    for (name, _) in preferred {
+    for (name, _) in &effective_preferred {
         names.push(name.clone());
     }
     names.sort();
@@ -208,7 +248,7 @@ pub(crate) fn sync_after_store_change_with(
     let mut members: Vec<ProfileMember> = Vec::new();
     let mut entries: Vec<layout::StoreEntry> = Vec::new();
     for name in names {
-        let preferred_id = preferred
+        let preferred_id = effective_preferred
             .iter()
             .find(|(candidate, _)| candidate == &name)
             .map(|(_, store_id)| store_id);
@@ -220,6 +260,7 @@ pub(crate) fn sync_after_store_change_with(
                 .iter()
                 .find(|member| member.name == name && member.active)
             {
+                Some(member) if removed.contains(member.store_id.as_str()) => continue,
                 Some(member) => Some(member.store_id.clone()),
                 None => continue,
             }
@@ -240,7 +281,10 @@ pub(crate) fn sync_after_store_change_with(
         let Some(store_id) = store_id else {
             continue;
         };
-        let entry = match all_entries.iter().find(|entry| entry.id == store_id.as_str()) {
+        let entry = match all_entries
+            .iter()
+            .find(|entry| entry.id == store_id.as_str())
+        {
             Some(entry) => entry,
             None => {
                 if preferred_id.is_some() {
@@ -255,21 +299,24 @@ pub(crate) fn sync_after_store_change_with(
                 continue;
             }
         };
+        let member_name = entry.manifest.plan.metadata.name.clone();
         entries.push(entry.clone());
         members.push(ProfileMember {
-            name: entry.manifest.plan.metadata.name.clone(),
+            name: member_name,
             store_id: crate::store::layout::StoreId::parse(&entry.id)?,
             version: entry.manifest.plan.metadata.version.clone(),
             active: true,
-            priority: 0,
         });
     }
 
     members.sort_by(|a, b| a.name.cmp(&b.name));
 
     if members.is_empty() {
-        crate::profile::host_integration::remove_recorded_selinux_modules(paths)?;
-        crate::profile::host_links::cleanup_for_empty_profile(paths)?;
+        if let Err(error) = crate::profile::host_links::cleanup_for_empty_profile(paths) {
+            crate::util::warn(format_args!(
+                "host link cleanup failed: {error:#}; continuing"
+            ));
+        }
         if let Err(error) = super::super::cleanup_empty_profile(paths, &name) {
             crate::util::warn(format_args!(
                 "profile var directory cleanup failed: {error:#}"
@@ -282,7 +329,7 @@ pub(crate) fn sync_after_store_change_with(
                 return Err(error).with_context(|| format!("removing {}", dir.display()));
             }
         }
-        reconcile_host_state(paths)?;
+        reconcile_host_state(paths);
         let _ = fs::remove_dir(profiles_root(paths));
         return Ok(());
     }
@@ -299,7 +346,7 @@ pub(crate) fn sync_after_store_change_with(
         None => false,
     };
     if unchanged {
-        reconcile_host_state(paths)?;
+        reconcile_host_state(paths);
         return Ok(());
     }
     if entries.is_empty() && current.is_none() && !dir.is_dir() {
@@ -333,113 +380,6 @@ pub(crate) fn sync_after_store_change_with(
     crate::util::sync_dir(&generations_parent)
         .with_context(|| format!("syncing directory {}", generations_parent.display()))?;
 
-    let old_current = current_generation(paths, &name);
-    activate_and_sync(paths, &name, generation, old_current, Some(&target))?;
-    Ok(())
-}
-
-pub(super) fn rebuild_generation_tree(
-    paths: &Paths,
-    name: &str,
-    generation: u64,
-    manifest: &ProfileManifest,
-) -> Result<()> {
-    let entries = layout::list_entries(paths)?;
-    let mut tree_members = Vec::new();
-    for member in &manifest.members {
-        let entry = entries.iter().find(|entry| entry.id == member.store_id.as_str());
-        let Some(entry) = entry else {
-            bail!(
-                "profile member {} store_id {} is missing",
-                member.name,
-                member.store_id
-            );
-        };
-        let store_root = entry.path.clone();
-        tree_members.push((member.clone(), store_root, entry.manifest.clone()));
-    }
-
-    let gen = generation_dir(paths, name, generation);
-    let staging = gen.join(format!(".sw-rebuild-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging).with_context(|| format!("creating {}", staging.display()))?;
-    if let Err(error) = build_tree(paths, &staging, &tree_members) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(error);
-    }
-    let new_sw = staging.join("sw");
-    let old_sw = gen.join("sw");
-    let old_backup = gen.join(format!(".sw-old-{}", std::process::id()));
-    let had_old = old_sw.symlink_metadata().is_ok();
-    let swap = (|| -> Result<()> {
-        if had_old {
-            fs::rename(&old_sw, &old_backup).with_context(|| {
-                format!("renaming {} to {}", old_sw.display(), old_backup.display())
-            })?;
-        }
-        if let Err(error) = fs::rename(&new_sw, &old_sw) {
-            let error = anyhow::anyhow!(
-                "renaming {} to {}: {error}",
-                new_sw.display(),
-                old_sw.display()
-            );
-            if had_old {
-                // Keep the old backup if restore fails.
-                match fs::rename(&old_backup, &old_sw) {
-                    Ok(()) => return Err(error),
-                    Err(restore_error) => {
-                        return Err(anyhow::anyhow!(
-                            "sw tree swap failed and restoring the old tree from {} also failed ({restore_error}); {} was left in place; swap error: {error}",
-                            old_backup.display(),
-                            old_backup.display()
-                        ));
-                    }
-                }
-            }
-            return Err(error);
-        }
-        Ok(())
-    })();
-    if let Err(error) = swap {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(error);
-    }
-    if let Err(error) = crate::util::sync_dir(&gen) {
-        let error = anyhow::anyhow!("syncing directory {}: {error}", gen.display());
-        let _ = fs::remove_dir_all(&staging);
-        return Err(error);
-    }
-    let _ = fs::remove_dir_all(&staging);
-    if had_old {
-        let _ = fs::remove_dir_all(&old_backup);
-    }
-    Ok(())
-}
-
-fn build_generation(
-    paths: &Paths,
-    staging: &Path,
-    name: &str,
-    generation: u64,
-    members: Vec<ProfileMember>,
-    entries: Vec<layout::StoreEntry>,
-) -> Result<()> {
-    fs::create_dir_all(staging).with_context(|| format!("creating {}", staging.display()))?;
-
-    let mut tree_members = Vec::new();
-    for (member, entry) in members.iter().zip(&entries) {
-        let store_root = entry.path.clone();
-        tree_members.push((member.clone(), store_root, entry.manifest.clone()));
-    }
-    build_tree(paths, staging, &tree_members)?;
-
-    let manifest = ProfileManifest {
-        schema: PROFILE_SCHEMA,
-        profile: name.to_string(),
-        generation,
-        created_at: now_unix(),
-        members,
-    };
-    write_manifest(&manifest_path_in_generation(staging), &manifest)?;
+    activate_and_sync(paths, &name, generation)?;
     Ok(())
 }

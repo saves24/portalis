@@ -28,6 +28,16 @@ pub(crate) fn install(
 ) -> Result<Installed> {
     let (package, input) = read_package(archive)?;
     let metadata = package.metadata.clone();
+    if let Some(installed) = super::install::reuse_same_version_store(
+        paths,
+        &metadata.name,
+        &metadata.version,
+        archive_sha256,
+        _lock,
+    )? {
+        return Ok(installed);
+    }
+    super::install::preflight_native_dependencies(&metadata, super::PackageFormat::Rpm, host)?;
     let lifecycle = super::lifecycle::inspect_rpm_lifecycle(&package);
     let package_root = tempfile::TempDir::new().with_context(|| "creating a package directory")?;
     extract_payload(input.archive.as_path(), &package, package_root.path())?;
@@ -55,14 +65,10 @@ fn declared_metadata(package: &crate::distro::rpm::RpmPackage) -> super::payload
         if !matches!(kind, 0o100000 | 0o040000 | 0o120000) {
             continue;
         }
-        let (uid, gid) = crate::archive::resolve_owner(&file.user, &file.group);
         metadata.insert(
             file.path.clone(),
             super::payload::DeclaredPayloadMetadata {
                 mode: file.mode & 0o7777,
-                uid: Some(uid),
-                gid: Some(gid),
-                mtime: i64::from(file.mtime),
                 capability: package.file_capabilities.get(&file.path).cloned(),
             },
         );
@@ -73,6 +79,12 @@ fn declared_metadata(package: &crate::distro::rpm::RpmPackage) -> super::payload
 pub(crate) fn read_metadata(archive: &Path) -> Result<PackageMetadata> {
     let (package, _input) = read_package(archive)?;
     Ok(package.metadata)
+}
+
+/// Inspects the lifecycle hooks of an RPM package without installing it.
+pub(crate) fn read_lifecycle(archive: &Path) -> Result<super::lifecycle::PackageLifecycle> {
+    let (package, _input) = read_package(archive)?;
+    Ok(super::lifecycle::inspect_rpm_lifecycle(&package))
 }
 
 pub(crate) fn provides(archive: &Path) -> Result<Vec<super::depends::Dependency>> {

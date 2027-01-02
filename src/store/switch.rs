@@ -9,10 +9,6 @@ use crate::util::WriteLock;
 pub(crate) fn switch(paths: &Paths, selector: &str, _lock: &WriteLock) -> Result<String> {
     let entry = layout::find_selector(paths, selector)?;
     let name = entry.manifest.plan.metadata.name.clone();
-    let commands = layout::launcher_commands(&entry.manifest);
-    if commands.is_empty() {
-        bail!("store {} has no application entry", entry.id);
-    }
     let deferred_selector = layout::selector(&name, &entry.id);
     let active_id = layout::active_id(paths, &name)?;
     if active_id.as_deref() == Some(entry.id.as_str()) {

@@ -1,4 +1,4 @@
-//! The database schema shared by the CLI and portalisd.
+//! The database schema for the CLI.
 
 use anyhow::{bail, Result};
 use rusqlite::{Connection, OptionalExtension};

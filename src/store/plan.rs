@@ -3,8 +3,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::depends::Dependency;
@@ -15,17 +13,23 @@ mod fingerprint;
 mod merge;
 mod resolve;
 mod symlink;
+pub(crate) use entries::append_host_library_file;
+pub(crate) use entries::append_package_entries;
+
 use entries::*;
 pub(crate) use entries::{is_host_identity_target, normalized_symlink_target};
 pub(crate) use fingerprint::plan_fingerprint;
 pub(crate) use resolve::resolve;
 pub(crate) use symlink::add_usrmerge_host_links;
 
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PackageMetadata {
     pub(crate) name: String,
     pub(crate) version: String,
     pub(crate) depends: Vec<Dependency>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) provides: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,8 +71,6 @@ pub(crate) struct PlanEntry {
     pub(crate) original_mode: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) original_capability: Option<String>,
-    #[serde(skip)]
-    pub(crate) identity: Option<(u64, u64)>,
     pub(crate) mode: u32,
     pub(crate) kind: PlanEntryKind,
     pub(crate) origin: PlanEntryOrigin,
@@ -96,8 +98,7 @@ impl StorePlan {
     }
 
     /// Maps each store path that must carry a declared `security.capability`
-    /// value to the exact bytes to apply, as root-relative paths. Hardlink
-    /// aliases share the capability of their representative.
+    /// value to the exact bytes to apply, as root-relative paths.
     pub(crate) fn expected_capabilities(&self) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
         fn relative_target(target: &str) -> Result<PathBuf> {
             let path = Path::new(target);
@@ -129,40 +130,6 @@ impl StorePlan {
             let relative = relative_target(&entry.target)?;
             expected.insert(relative, raw);
         }
-        for (alias, representative) in &self.hardlinks {
-            let alias_raw = self
-                .entry(alias)
-                .and_then(|entry| entry.original_capability.as_deref())
-                .map(|hex| {
-                    crate::file_capability::decode_capability_hex(hex)
-                        .with_context(|| format!("decoding the capability for store entry {alias}"))
-                })
-                .transpose()?;
-            let representative_raw = self
-                .entry(representative)
-                .and_then(|entry| entry.original_capability.as_deref())
-                .map(|hex| {
-                    crate::file_capability::decode_capability_hex(hex).with_context(|| {
-                        format!("decoding the capability for store entry {representative}")
-                    })
-                })
-                .transpose()?;
-            if alias_raw.is_none() && representative_raw.is_none() {
-                continue;
-            }
-            if let (Some(alias_raw), Some(representative_raw)) = (&alias_raw, &representative_raw) {
-                if alias_raw != representative_raw {
-                    bail!(
-                        "hardlink group {alias} -> {representative} disagrees on capability values"
-                    );
-                }
-            }
-            let raw = alias_raw
-                .or(representative_raw)
-                .expect("one side has a capability");
-            expected.insert(relative_target(alias)?, raw.clone());
-            expected.insert(relative_target(representative)?, raw);
-        }
         Ok(expected)
     }
 }
@@ -175,23 +142,6 @@ pub(crate) struct StorePlan {
     pub(crate) missing: Vec<MissingDependency>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) package_lifecycle: Vec<crate::store::lifecycle::PackageLifecycle>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) owners: BTreeMap<String, (u32, u32, u32)>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) hardlinks: BTreeMap<String, String>,
-}
-
-/// Directories whose contents are writable at runtime or are user/configuration
-/// data. Extra files there are not treated as image tampering.
-pub(crate) fn is_runtime_path(path: &Path) -> bool {
-    matches!(
-        path.components().next(),
-        Some(std::path::Component::Normal(name))
-            if matches!(
-                name.to_str(),
-                Some("tmp" | "var" | "run" | "home" | "root" | "dev" | "proc" | "sys")
-            )
-    )
 }
 
 type StoredPrivilegeMetadata = BTreeMap<String, (Option<u32>, Option<String>)>;
@@ -225,7 +175,9 @@ pub(crate) fn build_plan(metadata: &PackageMetadata, host: &dyn HostIndex) -> Re
                     .collect()
             });
         for source in &package.files {
-            let Some(mut entry) = plan_entry(source, package.root.as_deref(), true)? else {
+            let Some(mut entry) =
+                plan_entry(source, package.root.as_deref(), package.root.is_some())?
+            else {
                 continue;
             };
             if is_host_identity_target(&entry.target) {
@@ -244,6 +196,11 @@ pub(crate) fn build_plan(metadata: &PackageMetadata, host: &dyn HostIndex) -> Re
                 }
             }
             if let Some(existing) = by_target.get(&entry.target) {
+                if matches!(existing.kind, PlanEntryKind::Directory)
+                    && matches!(entry.kind, PlanEntryKind::Directory)
+                {
+                    continue;
+                }
                 let same_symlink = match (&existing.kind, &entry.kind) {
                     (
                         PlanEntryKind::Symlink { target: left },
@@ -254,11 +211,39 @@ pub(crate) fn build_plan(metadata: &PackageMetadata, host: &dyn HostIndex) -> Re
                     }
                     _ => false,
                 };
+                if same_symlink {
+                    continue;
+                }
+                let usrmerge_alias = |link: &str| -> bool {
+                    matches!(link, "/usr/lib" | "/usr/bin" | "/usr/sbin" | "/usr/lib64")
+                };
+                let host_alias_target = |target: &str| -> bool {
+                    matches!(target, "/lib" | "/bin" | "/sbin" | "/lib64")
+                };
+                let usrmerge_symlink_dir = match (&existing.kind, &entry.kind) {
+                    (PlanEntryKind::Directory, PlanEntryKind::Symlink { target }) => {
+                        host_alias_target(&entry.target)
+                            && usrmerge_alias(&normalized_symlink_target(&entry.target, target))
+                    }
+                    (PlanEntryKind::Symlink { target }, PlanEntryKind::Directory) => {
+                        host_alias_target(&existing.target)
+                            && usrmerge_alias(&normalized_symlink_target(&existing.target, target))
+                    }
+                    _ => false,
+                };
+                if usrmerge_symlink_dir {
+                    if matches!(existing.kind, PlanEntryKind::Symlink { .. }) {
+                        continue;
+                    }
+                    by_target.insert(entry.target.clone(), entry);
+                    continue;
+                }
                 if existing.mode != entry.mode || (existing.kind != entry.kind && !same_symlink) {
-                    anyhow::bail!(
-                        "two host packages map different content to {}",
+                    crate::util::warn(format_args!(
+                        "two host packages map different content to {}; keeping first",
                         entry.target
-                    );
+                    ));
+                    continue;
                 }
                 continue;
             }
@@ -270,7 +255,7 @@ pub(crate) fn build_plan(metadata: &PackageMetadata, host: &dyn HostIndex) -> Re
         if is_host_identity_target(&target) || by_target.contains_key(&target) {
             continue;
         }
-        let Some(entry) = plan_entry(&source, None, false)? else {
+        let Some(entry) = plan_host_library_entry(&source)? else {
             continue;
         };
         if by_target.contains_key(&entry.target) {
@@ -279,48 +264,12 @@ pub(crate) fn build_plan(metadata: &PackageMetadata, host: &dyn HostIndex) -> Re
         by_target.insert(entry.target.clone(), entry);
     }
     let entries: Vec<PlanEntry> = by_target.into_values().collect();
-    let mut owners = std::collections::BTreeMap::new();
-    let mut groups: BTreeMap<(u64, u64), Vec<String>> = BTreeMap::new();
-    for entry in &entries {
-        if Path::new(&entry.target)
-            .components()
-            .all(|component| matches!(component, Component::RootDir | Component::CurDir))
-        {
-            continue;
-        }
-        let metadata = fs::symlink_metadata(&entry.source)
-            .with_context(|| format!("reading {}", entry.source.display()))?;
-        owners.insert(
-            entry.target.clone(),
-            (metadata.uid(), metadata.gid(), metadata.mtime() as u32),
-        );
-        if metadata.file_type().is_file() {
-            groups
-                .entry((metadata.dev(), metadata.ino()))
-                .or_default()
-                .push(entry.target.clone());
-        }
-    }
-    let mut hardlinks = std::collections::BTreeMap::new();
-    for group in groups.values() {
-        if group.len() < 2 {
-            continue;
-        }
-        let representative = group.iter().min().cloned().unwrap_or_default();
-        for alias in group {
-            if alias != &representative {
-                hardlinks.insert(alias.clone(), representative.clone());
-            }
-        }
-    }
     Ok(StorePlan {
         metadata: metadata.clone(),
         packages: resolution.packages,
         entries,
         missing: resolution.missing,
         package_lifecycle: Vec::new(),
-        owners,
-        hardlinks,
     })
 }
 

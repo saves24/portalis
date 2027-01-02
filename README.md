@@ -4,17 +4,13 @@
 
 ## What it is
 
-Portalis is a lightweight, Nix-inspired package manager for Linux with immutable content-addressed stores, atomic profile generations, rollback, and sandboxed package lifecycle management. It installs software from local archives, creates host launchers for installed commands, and supports upgrade, rollback and removal. The installed command is `moirse`.
+Portalis is a lightweight, Nix-inspired package manager for Linux with immutable content-addressed stores, atomic profile generations, rollback, and package lifecycle management. It installs software from local archives, creates host launchers for installed commands, and supports upgrade, rollback and removal. The installed command is `moirse`.
 
 Dependencies of a prebuilt archive are placed with the software in its own directory and are not installed into the host package manager. Source archives are built in their own directory. Installation reports the services associated with the software; enabling, disabling or removing them remains the user's choice.
 
-## User containers
+## User stores
 
-The user scope installs and runs self-contained software without root privileges. User-scope data is stored under `~/.portalis/`, and command launchers are installed in `~/.local/bin/`. Operations in this scope do not modify system directories or the system-wide software environment.
-
-User containers are sandboxed Store Views derived from the same stores, profile generations, and `current` generation view as system-scope software; they are not independent container images. The standard system installation provides the root-owned, non-setuid `/portalis/runtime/pstratum-sandbox`. User-scope commands use `~/.portalis/runtime/pstratum`, which normally links to that runtime; on systems where AppArmor restricts unprivileged user namespaces, the corresponding `portalis-user-pstratum` AppArmor profile is required as well.
-
-The private home for each software item is `~/.portalis/containers/<software>/home`. Execution permissions are read from the `runtime` section of the store manifest, which declares `network`, `home`, `host_paths`, and `runtime_dir`. A package archive may include a `.portalis-runtime.json` file at its root to declare these `manifest.runtime` permissions; installation validates the file and records the resulting policy in the store manifest. An invalid permissions file causes installation to fail. System-level integration is supported only in the system scope.
+The user scope installs self-contained software without root privileges, using `--user`. User-scope data is stored under `~/.portalis/`, and command entry points are ordinary Store symlinks in `~/.local/bin/`. Commands run directly with the current user's privileges, without a sandbox or a private home, and without network or filesystem permission isolation. Operations in this scope do not modify system directories or the system-wide software environment.
 
 User-scope installation supports self-contained software only and rejects:
 
@@ -23,12 +19,14 @@ User-scope installation supports self-contained software only and rejects:
 - system-level integration, including systemd, sysusers, tmpfiles, udev, dbus, firmware, kernel modules, early-boot requirements, and system integration paths;
 - packages containing lifecycle scripts, triggers, or intercepted service actions.
 
-System-wide installation still requires root privileges.
+System-wide installation still requires root privileges and uses `--system`. System Store files preserve the owner, setuid/setgid bits, and file capabilities recorded in the package, so privileged system programs work normally; the user scope still rejects them. In the system scope, locally provided prebuilt DEB, RPM, and Arch packages can be installed into the same Store, running on the current host runtime with ELF shared-library dependencies checked; incompatible packages are rejected before anything is written to the Store. The user-scope restrictions are unchanged. Cross-format lifecycle scripts run in the system scope with the host's existing tools; unsupported triggers and hooks are rejected before execution.
+
+Cross-format installation supports local prebuilt packages, but it does not guarantee that every package will run: lifecycle scripts, host libraries, and ABI expectations may differ between distributions. For important or system-level software, prefer building from source with Portalis or using a package in the host's native format.
 
 ## Requirements
 
 - Linux on x86_64 or aarch64.
-- System-wide installation requires root privileges. Once the system runtime is installed, user-scope operations do not require root privileges.
+- System-wide installation requires root privileges. User-scope operations do not require root privileges.
 
 ## Install
 
@@ -66,19 +64,32 @@ All user-facing commands are provided by `moirse`:
 
 | Command | Purpose |
 | --- | --- |
-| `moirse profile install ARCHIVE...` | Install one or more source or prebuilt archives. |
-| `moirse profile upgrade ARCHIVE...` | Upgrade installed software from one or more archives. |
-| `moirse profile remove NAME` | Remove all stores for a software name; `moirse profile remove --all` removes every store. |
-| `moirse profile ls` | List installed software and command launchers. |
-| `moirse profile which SOFTWARE` | Show the installed store selected for a software name. |
-| `moirse profile rollback NAME VERSION` | Switch a software name back to an archived version. |
-| `moirse profile clean` | Show collectible stores; `moirse profile clean --yes` removes them. |
-| `moirse profile generations` | List the generations recorded for the current profile. |
-| `moirse profile use [GENERATION]` | Switch to a previous generation by default, or to a specific generation number. |
-| `moirse profile wipe [KEEP]` | Remove old generations, keeping the current one plus the newest KEEP old generations (default 1; 0 keeps only the current one). |
-| `moirse profile repair` | By default, rebuild the current generation's sw tree and host links, prepare the runtime, then validate; `--runtime-only` only prepares the runtime. |
-| `moirse profile doctor` | Check the Portalis layout, stores, runtime and host integration health. |
-| `moirse profile config` | Show the current store unit configuration and status. |
+| `moirse profile install --user ARCHIVE...` | Install one or more source or prebuilt archives into the user store. |
+| `sudo moirse profile install --system ARCHIVE...` | Install one or more source or prebuilt archives into the system store. |
+| `moirse profile upgrade --user ARCHIVE...` | Upgrade installed software in the user store from one or more archives. |
+| `sudo moirse profile upgrade --system ARCHIVE...` | Upgrade installed software in the system store from one or more archives. |
+| `moirse profile remove --user NAME` | Remove all stores for a software name in the user store; `moirse profile remove --user --all` removes every store. |
+| `sudo moirse profile remove --system NAME` | Remove all stores for a software name in the system store; `sudo moirse profile remove --system --all` removes every store. |
+| `moirse profile ls --user` | List installed software and command entry points in the user store. |
+| `sudo moirse profile ls --system` | List installed software and command entry points in the system store. |
+| `moirse profile which --user SOFTWARE` | Show the installed store selected for a software name in the user store. |
+| `sudo moirse profile which --system SOFTWARE` | Show the installed store selected for a software name in the system store. |
+| `moirse profile rollback --user NAME VERSION` | Switch a software name in the user store back to an archived version. |
+| `sudo moirse profile rollback --system NAME VERSION` | Switch a software name in the system store back to an archived version. |
+| `moirse profile clean --user` | Show collectible stores in the user store; `moirse profile clean --user --yes` removes them. |
+| `sudo moirse profile clean --system` | Show collectible stores in the system store; `sudo moirse profile clean --system --yes` removes them. |
+| `moirse profile generations --user` | List the generations recorded for the current user profile. |
+| `sudo moirse profile generations --system` | List the generations recorded for the current system profile. |
+| `moirse profile use --user [GENERATION]` | Switch the user profile to a previous generation by default, or to a specific generation number. |
+| `sudo moirse profile use --system [GENERATION]` | Switch the system profile to a previous generation by default, or to a specific generation number. |
+| `moirse profile wipe --user [KEEP]` | Remove old user-profile generations, keeping the current one plus the newest KEEP old generations (default 1; 0 keeps only the current one). |
+| `sudo moirse profile wipe --system [KEEP]` | Remove old system-profile generations, keeping the current one plus the newest KEEP old generations (default 1; 0 keeps only the current one). |
+| `moirse profile repair --user` | Rebuild and validate the current generation of the user profile. |
+| `sudo moirse profile repair --system` | Rebuild and validate the current generation of the system profile. |
+| `moirse profile doctor --user` | Check the Portalis layout, stores and build sandbox health for the user scope. |
+| `sudo moirse profile doctor --system` | Check the Portalis layout, stores and host integration health for the system scope. |
+| `moirse profile config --user` | Show the current store unit configuration and status for the user scope. |
+| `sudo moirse profile config --system` | Show the current store unit configuration and status for the system scope. |
 | `moirse --version` | Print the installed Portalis version. |
 | `moirse --help` | Show command help; `moirse <command> --help` shows options for one command. |
 
@@ -92,7 +103,7 @@ All user-facing commands are provided by `moirse`:
 ## Stores, generations and host links
 
 - Stores are immutable: an upgrade or re-install creates a new store directory instead of modifying the old one, and old store directories are kept until pruned.
-- The profile's current generation determines which store is active; old stores become collectible only after a generation wipe/prune followed by `moirse profile clean`.
+- The profile's current generation determines which store is active; old stores become collectible only after a generation wipe/prune followed by `moirse profile clean --user` (or `sudo moirse profile clean --system`).
 - Host links: commands, systemd units, sysusers, tmpfiles and similar integration files are linked from the store to host paths. When host links change, systemd units are linked and a `daemon-reload` is attempted, but units are not automatically enabled or started; the user enables and starts them explicitly.
 - Missing `/etc` configuration files are copied from the store to the host; existing host files are preserved, and unmodified defaults are updated during generation changes using three-way comparison.
 

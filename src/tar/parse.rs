@@ -92,17 +92,12 @@ pub(super) fn header_name(header: &[u8; BLOCK]) -> Result<String> {
 
 /// A long name or a pax header is metadata, not payload; anything larger is a
 /// sign the archive is not to be trusted.
-pub(super) const MAX_METADATA: u64 = 1024 * 1024;
-pub(super) const MAX_METADATA_TOTAL: u64 = 16 * 1024 * 1024;
-
-/// An archive of a source tree or a binary package stays well under these.
-pub(crate) const MAX_MEMBERS: usize = 200_000;
-/// Upper bound on the path components the unpacker will create.
-pub(crate) const MAX_PATH_COMPONENTS: usize = 2_000_000;
+pub(crate) use crate::archive::budget::{
+    MAX_MEMBERS, MAX_METADATA, MAX_METADATA_TOTAL, MAX_UNPACKED_BYTES,
+};
 /// Extended headers count against this too; a header is never smaller than a
 /// block.
 pub(super) const MAX_HEADERS: usize = MAX_MEMBERS;
-pub(crate) const MAX_UNPACKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// The unpacking ceiling, overridable for hosts that build larger payloads.
 pub(crate) fn max_unpacked_bytes() -> u64 {

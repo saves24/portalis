@@ -7,10 +7,9 @@ mod extract;
 mod links;
 mod metadata;
 pub(crate) use extract::*;
-pub(crate) use metadata::{apply_metadata, host_group_exists, host_user_exists, resolve_owner};
+pub(crate) use metadata::{apply_metadata, host_group_exists, host_user_exists};
 
 const HEADER: usize = 110;
-const MAX_MEMBERS: usize = 1_000_000;
 
 /// File metadata from an RPM header used by the stripped cpio payload format.
 #[derive(Debug, Clone, PartialEq, Eq)]

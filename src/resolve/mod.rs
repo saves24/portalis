@@ -10,7 +10,7 @@ mod bare_elf;
 mod recipes;
 mod versions;
 
-pub(crate) use versions::{compare_versions, ARCH_SEGMENTS};
+pub(crate) use versions::ARCH_SEGMENTS;
 
 use archive::archive_identity;
 use bare_elf::{import_bare_elf, is_bare_elf};

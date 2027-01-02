@@ -1,11 +1,9 @@
-//! Shared modules for the CLI, the management daemon and pstratum.
+//! Shared modules for the Portalis CLI.
 
 #[macro_use]
 mod json;
 pub(crate) mod archive;
 // Bundle CLI is disabled.
-#[allow(dead_code)]
-pub(crate) mod bundle;
 mod archive_analysis;
 pub(crate) mod build;
 pub(crate) mod build_types;
@@ -24,12 +22,10 @@ pub(crate) mod host_abi;
 pub(crate) mod install;
 pub(crate) mod integrity;
 pub(crate) mod landlock;
-pub(crate) mod links;
-pub(crate) mod lsm;
+pub(crate) mod layout_init;
 pub mod paths;
 pub mod pax;
 pub(crate) mod policy;
-pub mod portalisd;
 pub(crate) mod proc;
 pub(crate) mod profile;
 pub(crate) mod progress;

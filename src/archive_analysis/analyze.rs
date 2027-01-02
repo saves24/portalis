@@ -3,13 +3,26 @@
 use anyhow::{bail, Result};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use crate::store::command_paths::is_command_path;
 
 use super::entries::*;
 use super::types::*;
 use super::units::*;
+
+fn add_layout_mapping(
+    mappings: &mut Vec<PathMapping>,
+    used_targets: &mut BTreeSet<String>,
+    warnings: &mut Vec<String>,
+    from: String,
+    to: String,
+    kind: MappingKind,
+) {
+    if let Err(error) = add_mapping(mappings, used_targets, from, to, kind) {
+        warnings.push(format!("skipped layout mapping: {error:#}"));
+    }
+}
 
 /// Analyzes a private extracted stage tree without changing it.
 pub(crate) fn analyze_stage(root: &Path, package_name: &str) -> Result<ArchiveAnalysis> {
@@ -23,9 +36,9 @@ pub(crate) fn analyze_stage(root: &Path, package_name: &str) -> Result<ArchiveAn
     let flat_executables: Vec<&EntryInfo> = entries
         .iter()
         .filter(|entry| {
-            entry.rel.split('/').count() == 1
+            entry.is_top_level()
                 && entry.executable_file()
-                && executable_path_kind(&entry.path).ok().flatten().is_some()
+                && executable_path_kind(&entry.path).is_ok_and(|runnable| runnable)
         })
         .collect();
     let layout = if has_usr {
@@ -47,19 +60,22 @@ pub(crate) fn analyze_stage(root: &Path, package_name: &str) -> Result<ArchiveAn
     if layout == LayoutKind::Rootless {
         for name in ROOTLESS_DIRS {
             if dirs.contains(name) {
-                if let Err(error) = add_mapping(
+                add_layout_mapping(
                     &mut mappings,
                     &mut used_targets,
+                    &mut warnings,
                     logical(name),
                     format!("/usr/{name}"),
-                ) {
-                    warnings.push(format!("skipped layout mapping: {error:#}"));
-                }
+                    MappingKind::Move,
+                );
             }
         }
     }
 
     let mut unit_files = Vec::new();
+    let mut unit_refs = Vec::new();
+    let mut config_paths = BTreeSet::new();
+    let mut data_paths = BTreeSet::new();
     for entry in &entries {
         if !is_unit_file(entry)? {
             continue;
@@ -68,77 +84,57 @@ pub(crate) fn analyze_stage(root: &Path, package_name: &str) -> Result<ArchiveAn
         let target = if standard_unit_path(&entry.rel) {
             source.clone()
         } else {
-            let name = Path::new(&entry.rel)
+            let name = entry
                 .file_name()
-                .and_then(|name| name.to_str())
                 .ok_or_else(|| anyhow::anyhow!("systemd unit has no file name: {}", entry.rel))?;
             format!("/usr/lib/systemd/system/{name}")
         };
         if target != source {
-            if let Err(error) = add_mapping(
+            add_layout_mapping(
                 &mut mappings,
                 &mut used_targets,
+                &mut warnings,
                 source.clone(),
-                target.clone(),
-            ) {
-                warnings.push(format!("skipped layout mapping: {error:#}"));
-            }
+                target,
+                MappingKind::Move,
+            );
         }
-        unit_files.push(UnitCandidate { source });
+        if let Ok(text) = fs::read_to_string(&entry.path) {
+            unit_refs.extend(unit_exec_paths(&text));
+            let (unit_config, unit_data) = unit_path_hints(&text);
+            config_paths.extend(unit_config);
+            data_paths.extend(unit_data);
+        }
+        unit_files.push(source);
     }
 
     for entry in &flat_executables {
-        let name = Path::new(&entry.rel)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&entry.rel);
+        let name = entry.name();
         if is_installer_name(name) {
             continue;
         }
         let command = command_name_for(name);
         let target = format!("/usr/bin/{command}");
-        if let Err(error) = add_link_mapping(
+        add_layout_mapping(
             &mut mappings,
             &mut used_targets,
+            &mut warnings,
             logical(&entry.rel),
             target,
-        ) {
-            warnings.push(format!("skipped layout mapping: {error:#}"));
-        }
+            MappingKind::Link,
+        );
     }
 
     for entry in &entries {
-        if entry.rel.split('/').count() != 1 || entry.is_dir || !entry.is_symlink {
+        if !entry.is_top_level() || entry.is_dir || !entry.is_symlink {
             continue;
         }
         let Ok(link_target) = fs::read_link(&entry.path) else {
             continue;
         };
-        if link_target.is_absolute() {
+        let Some(source_target) = resolve_relative_link(&link_target) else {
             continue;
-        }
-        let mut resolved = Vec::new();
-        let mut valid = true;
-        for component in link_target.components() {
-            match component {
-                Component::CurDir => {}
-                Component::Normal(name) => resolved.push(name.to_string_lossy().to_string()),
-                Component::ParentDir => {
-                    if resolved.pop().is_none() {
-                        valid = false;
-                        break;
-                    }
-                }
-                Component::RootDir | Component::Prefix(_) => {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        if !valid || resolved.is_empty() {
-            continue;
-        }
-        let source_target = format!("/{}", resolved.join("/"));
+        };
         let Some(mapped) = mapped_target(&source_target, &mappings) else {
             continue;
         };
@@ -149,25 +145,22 @@ pub(crate) fn analyze_stage(root: &Path, package_name: &str) -> Result<ArchiveAn
         } else {
             continue;
         };
-        let name = Path::new(&entry.rel)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&entry.rel);
+        let name = entry.name();
         if is_installer_name(name) {
             continue;
         }
-        if let Err(error) = add_mapping(
+        add_layout_mapping(
             &mut mappings,
             &mut used_targets,
+            &mut warnings,
             logical(&entry.rel),
             format!("{prefix}/{name}"),
-        ) {
-            warnings.push(format!("skipped layout mapping: {error:#}"));
-        }
+            MappingKind::Move,
+        );
     }
 
     for entry in &entries {
-        if entry.rel.split('/').count() != 1 || entry.is_dir || entry.is_symlink {
+        if !entry.is_top_level() || entry.is_dir || entry.is_symlink {
             continue;
         }
         let Some(info) = crate::elf::elf_info(&entry.path) else {
@@ -180,40 +173,35 @@ pub(crate) fn analyze_stage(root: &Path, package_name: &str) -> Result<ArchiveAn
         if !library {
             continue;
         }
-        let name = Path::new(&entry.rel)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&entry.rel);
+        let name = entry.name();
         let target = format!("/usr/lib/{name}");
-        if let Err(error) = add_mapping(
+        add_layout_mapping(
             &mut mappings,
             &mut used_targets,
+            &mut warnings,
             logical(&entry.rel),
             target,
-        ) {
-            warnings.push(format!("skipped layout mapping: {error:#}"));
-        }
+            MappingKind::Move,
+        );
     }
-
-    let unit_refs = unit_reference_paths(&entries, &unit_files);
 
     let mut commands = Vec::new();
     for entry in &entries {
-        if entry.is_dir || entry.is_symlink || !entry.executable_file() {
+        if !entry.executable_file() {
             continue;
         }
         let source = logical(&entry.rel);
         let mapped = mapped_target(&source, &mappings);
-        let target = mapped.clone().unwrap_or_else(|| source.clone());
-        if layout != LayoutKind::Flat && !is_command_path(&target) {
-            continue;
-        }
         if layout == LayoutKind::Flat && mapped.is_none() {
             continue;
         }
+        let target = mapped.unwrap_or_else(|| source.clone());
+        if layout != LayoutKind::Flat && !is_command_path(&target) {
+            continue;
+        }
         match executable_path_kind(&entry.path) {
-            Ok(Some(_)) => {}
-            Ok(None) => continue,
+            Ok(true) => {}
+            Ok(false) => continue,
             Err(error) => {
                 warnings.push(format!(
                     "skipped command candidate {}: {error:#}; the software may be incompatible with this host",
@@ -265,22 +253,10 @@ pub(crate) fn analyze_stage(root: &Path, package_name: &str) -> Result<ArchiveAn
             .then_with(|| left.target.cmp(&right.target))
     });
 
-    let primary = {
-        let mut best: Option<&CommandCandidate> = None;
-        let mut tied = false;
-        for command in &commands {
-            match best {
-                None => best = Some(command),
-                Some(current) if command.score > current.score => {
-                    best = Some(command);
-                    tied = false;
-                }
-                Some(current) if command.score == current.score => tied = true,
-                _ => {}
-            }
-        }
-        best.filter(|command| !tied && command.score > 0)
-            .map(|command| command.target.clone())
+    let primary = match commands.as_slice() {
+        [best] if best.score > 0 => Some(best.target.clone()),
+        [best, next, ..] if best.score > 0 && next.score < best.score => Some(best.target.clone()),
+        _ => None,
     };
 
     if commands.len() > 1 && primary.is_none() {
@@ -294,14 +270,12 @@ pub(crate) fn analyze_stage(root: &Path, package_name: &str) -> Result<ArchiveAn
         ));
     }
 
-    let mut config_paths = BTreeSet::new();
-    let mut data_paths = BTreeSet::new();
     for entry in &entries {
         if entry.is_dir {
             continue;
         }
         let source = logical(&entry.rel);
-        let target = mapped_target(&source, &mappings).unwrap_or_else(|| source.clone());
+        let target = mapped_target(&source, &mappings).unwrap_or(source);
         if target.starts_with("/etc/") {
             config_paths.insert(target.clone());
         }
@@ -310,14 +284,6 @@ pub(crate) fn analyze_stage(root: &Path, package_name: &str) -> Result<ArchiveAn
             || target.starts_with("/var/cache/")
         {
             data_paths.insert(target);
-        }
-    }
-    for unit in &unit_files {
-        let path = root.join(relative(&unit.source));
-        if let Ok(text) = fs::read_to_string(path) {
-            let (unit_config, unit_data) = unit_path_hints(&text);
-            config_paths.extend(unit_config);
-            data_paths.extend(unit_data);
         }
     }
 

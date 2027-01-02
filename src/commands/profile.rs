@@ -64,15 +64,9 @@ pub(crate) fn wipe(paths: &Paths, keep: usize, _lock: &WriteLock) -> Result<()> 
     Ok(())
 }
 
-pub(crate) fn repair(paths: &Paths, _lock: &WriteLock, runtime_only: bool) -> Result<()> {
-    if runtime_only {
-        crate::runtime::backend::ensure_runtime(paths)?;
-        say!("runtime prepared");
-        return Ok(());
-    }
+pub(crate) fn repair(paths: &Paths, _lock: &WriteLock) -> Result<()> {
     if !crate::profile::has_current_generation(paths) {
-        crate::runtime::backend::ensure_runtime(paths)?;
-        say!("no current profile generation; runtime prepared");
+        say!("no current profile generation");
         return Ok(());
     }
     let generation = crate::profile::repair_current(paths, _lock)?;

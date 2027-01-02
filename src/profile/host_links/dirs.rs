@@ -55,42 +55,16 @@ pub(super) fn create_host_dir_safe(paths: &Paths, host: &Path) -> Result<bool> {
     Ok(true)
 }
 
-pub(crate) fn managed_dir_key(paths: &Paths, key: &str) -> String {
-    managed_dir_host_path(paths, key)
-        .to_string_lossy()
-        .into_owned()
-}
-
-pub(super) fn managed_dir_host_path(paths: &Paths, key: &str) -> PathBuf {
-    let path = Path::new(key);
-    if path.starts_with(&paths.root) {
-        path.to_path_buf()
-    } else {
-        paths.under_path(path)
-    }
-}
-
-pub(crate) fn sync_host_dirs(
-    paths: &Paths,
-    desired: &[PathBuf],
-    previous: &BTreeSet<String>,
-) -> Result<(bool, BTreeSet<String>)> {
+pub(crate) fn sync_host_dirs(paths: &Paths, desired: &[PathBuf]) -> Result<bool> {
     let mut dirs: Vec<PathBuf> = desired.to_vec();
     dirs.sort();
     dirs.dedup();
     dirs.sort_by_key(|path| path.components().count());
     let mut changed = false;
-    let mut managed = BTreeSet::new();
     for dir in &dirs {
         let host = paths.under_path(dir);
-        let key = host.to_string_lossy().into_owned();
         match fs::symlink_metadata(&host) {
-            Ok(meta) if meta.is_dir() => {
-                // Only keep tracking directories Portalis created before.
-                if previous.contains(&key) {
-                    managed.insert(key);
-                }
-            }
+            Ok(meta) if meta.is_dir() => {}
             Ok(_) => {
                 crate::util::warn(format_args!(
                     "host directory path exists but is not a real directory; skipping: {}",
@@ -99,7 +73,6 @@ pub(crate) fn sync_host_dirs(
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if create_host_dir_safe(paths, &host)? {
-                    managed.insert(key);
                     changed = true;
                 }
             }
@@ -113,13 +86,14 @@ pub(crate) fn sync_host_dirs(
         }
     }
 
-    Ok((changed, managed))
+    Ok(changed)
 }
 
-/// Removes tracked host directories that are no longer in `desired`.
+/// Removes host directories desired by the previous generation that are no
+/// longer desired by the current one.
 pub(crate) fn cleanup_stale_host_dirs(
     paths: &Paths,
-    previous: &BTreeSet<String>,
+    previous: &[PathBuf],
     desired: &[PathBuf],
 ) -> Result<bool> {
     let desired_keys: BTreeSet<String> = desired
@@ -129,44 +103,40 @@ pub(crate) fn cleanup_stale_host_dirs(
 
     let mut stale: Vec<String> = previous
         .iter()
-        .filter(|key| !desired_keys.contains(*key))
-        .cloned()
+        .map(|path| paths.under_path(path).to_string_lossy().into_owned())
+        .filter(|key| !desired_keys.contains(key))
         .collect();
+    stale.sort();
+    stale.dedup();
     stale.sort_by_key(|key| std::cmp::Reverse(Path::new(key).components().count()));
 
     let mut changed = false;
     for key in stale {
-        let host = managed_dir_host_path(paths, &key);
+        let host = PathBuf::from(&key);
         let meta = match fs::symlink_metadata(&host) {
             Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                changed = true;
-                continue;
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 crate::util::warn(format_args!(
-                    "cannot inspect managed host directory {}: {}; dropping tracking",
+                    "cannot inspect stale host directory {}: {}",
                     host.display(),
                     error
                 ));
-                changed = true;
                 continue;
             }
         };
         if meta.file_type().is_symlink() {
             crate::util::warn(format_args!(
-                "managed host directory {} is now a symlink; dropping tracking",
+                "stale host directory {} is now a symlink; skipping",
                 host.display()
             ));
-            changed = true;
             continue;
         }
         if !meta.is_dir() {
             crate::util::warn(format_args!(
-                "managed host directory {} is now not a directory; dropping tracking",
+                "stale host directory {} is now not a directory; skipping",
                 host.display()
             ));
-            changed = true;
             continue;
         }
         match fs::remove_dir(&host) {
@@ -175,18 +145,16 @@ pub(crate) fn cleanup_stale_host_dirs(
             }
             Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
                 crate::util::warn(format_args!(
-                    "managed host directory {} is not empty; keeping its contents and dropping tracking",
+                    "stale host directory {} is not empty; keeping its contents",
                     host.display()
                 ));
-                changed = true;
             }
             Err(error) => {
                 crate::util::warn(format_args!(
-                    "failed to remove managed host directory {}: {}; dropping tracking",
+                    "failed to remove stale host directory {}: {}",
                     host.display(),
                     error
                 ));
-                changed = true;
             }
         }
     }

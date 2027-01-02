@@ -2,22 +2,15 @@
 //! under `renameat2`, with temporary-file cleanup guards.
 
 use std::ffi::CString;
-use std::fs::{self, Metadata, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
-
-/// Desired content of a host config path.
-#[derive(Clone, PartialEq, Eq)]
-pub enum HostConfigValue {
-    File(Vec<u8>),
-    Symlink(String),
-}
 
 /// Mode and ownership applied to a host config file or symlink.
 #[derive(Clone, Copy)]
@@ -59,7 +52,7 @@ fn host_temp_path(parent: &Path, tag: &str) -> PathBuf {
     ))
 }
 
-fn renameat2_flags(from: &Path, to: &Path, flags: u32) -> Result<()> {
+pub(crate) fn renameat2_flags(from: &Path, to: &Path, flags: u32) -> Result<()> {
     let from_c = CString::new(from.as_os_str().as_bytes())?;
     let to_c = CString::new(to.as_os_str().as_bytes())?;
     // Safety: both C strings remain valid for the duration of the syscall.
@@ -156,39 +149,6 @@ pub fn create_file(spec: &HostFileSpec, host: &Path, bytes: &[u8]) -> Result<()>
     }
 }
 
-/// Replaces `host` atomically when its metadata and contents still match
-/// `expected_meta`/`expected_bytes`.
-pub fn replace_file(
-    spec: &HostFileSpec,
-    host: &Path,
-    expected_bytes: &[u8],
-    expected_meta: &Metadata,
-    new_bytes: &[u8],
-) -> Result<()> {
-    let parent = host
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
-    let (temp, mut guard) = write_temp_file(parent, new_bytes, spec.mode, spec.uid, spec.gid)?;
-    renameat2_flags(&temp, host, 2)?;
-    let old_meta = fs::symlink_metadata(&temp)?;
-    let unchanged = old_meta.file_type().is_file()
-        && old_meta.uid() == expected_meta.uid()
-        && old_meta.gid() == expected_meta.gid()
-        && old_meta.permissions().mode() & 0o7777 == expected_meta.permissions().mode() & 0o7777
-        && fs::read(&temp).is_ok_and(|bytes| bytes == expected_bytes);
-    if unchanged {
-        fs::remove_file(&temp)?;
-        guard.disarm();
-        crate::util::sync_dir(parent)?;
-        Ok(())
-    } else {
-        let _ = renameat2_flags(&temp, host, 2);
-        Err(anyhow::anyhow!(
-            "target changed concurrently; keeping host file"
-        ))
-    }
-}
-
 /// Creates `host` as a new symlink, failing softly when the target appeared
 /// concurrently.
 pub fn create_symlink(spec: &HostFileSpec, host: &Path, target: &str) -> Result<()> {
@@ -219,34 +179,5 @@ pub fn create_symlink(spec: &HostFileSpec, host: &Path, target: &str) -> Result<
                 Err(error)
             }
         }
-    }
-}
-
-/// Replaces `host` atomically when it still points at `old_target`.
-pub fn replace_symlink(
-    spec: &HostFileSpec,
-    host: &Path,
-    old_target: &str,
-    new_target: &str,
-) -> Result<()> {
-    let parent = host
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
-    let temp = host_temp_path(parent, "link");
-    let mut guard = HostTemp::new(temp.clone());
-    std::os::unix::fs::symlink(new_target, &temp)?;
-    set_host_owner(&temp, spec.uid, spec.gid)?;
-    renameat2_flags(&temp, host, 2)?;
-    let unchanged = fs::read_link(&temp).is_ok_and(|link| link == Path::new(old_target));
-    if unchanged {
-        fs::remove_file(&temp)?;
-        guard.disarm();
-        crate::util::sync_dir(parent)?;
-        Ok(())
-    } else {
-        let _ = renameat2_flags(&temp, host, 2);
-        Err(anyhow::anyhow!(
-            "target changed concurrently; keeping host link"
-        ))
     }
 }

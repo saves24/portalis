@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicU64;
 
 use super::super::layout;
 use super::entries::{ensure_store_destination_absent, find_host_entry};
-use super::state::{preserve_store_state, write_config_baseline};
+use super::state::preserve_store_state;
 use super::Installed;
 use crate::paths::Paths;
 use crate::store::plan::StorePlan;
@@ -51,14 +51,12 @@ fn validate_user_scope_plan(
             privileged.join(", ")
         );
     }
-    if !paths.allows_lifecycle_hooks()
-        && plan.package_lifecycle.iter().any(|lifecycle| {
-            !lifecycle.scripts.is_empty()
-                || !lifecycle.triggers.is_empty()
-                || !lifecycle.intercepted_services.is_empty()
-        })
+    if plan
+        .package_lifecycle
+        .iter()
+        .any(crate::store::lifecycle::lifecycle_has_effective_hooks)
     {
-        bail!("user scope cannot run system package lifecycle hooks; install from the system/root scope");
+        crate::store::lifecycle::ensure_lifecycle_scope(paths)?;
     }
     let mut integration = Vec::new();
     if !paths.allows_host_services() {
@@ -98,6 +96,24 @@ fn validate_user_scope_plan(
     Ok(())
 }
 
+/// Fails when processes still use the published store tree.
+pub(crate) fn ensure_store_not_in_use(paths: &Paths, existing: &layout::StoreEntry) -> Result<()> {
+    let name = existing.manifest.plan.metadata.name.clone();
+    let users = crate::proc::processes_using_scoped(&existing.path, paths.is_user())?;
+    if !users.is_empty() {
+        let who: Vec<String> = users
+            .iter()
+            .take(5)
+            .map(|(pid, command)| format!("{command}({pid})"))
+            .collect();
+        bail!(
+            "{name} is in use by {}; close the running processes before reinstalling",
+            who.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Writes the manifest, publishes the staging directory, and installs the
 /// entry launcher.
 pub(crate) fn publish_store(
@@ -109,11 +125,6 @@ pub(crate) fn publish_store(
     entry: Option<String>,
     _lock: &crate::util::WriteLock,
 ) -> Result<Installed> {
-    let cas_root = layout::cas(paths);
-    if cas_root.is_dir() {
-        crate::util::sync_filesystem(&cas_root)
-            .with_context(|| format!("syncing {}", cas_root.display()))?;
-    }
     let name = plan.metadata.name.clone();
     let version = plan.metadata.version.clone();
     let host_entry = find_host_entry(&plan);
@@ -137,27 +148,11 @@ pub(crate) fn publish_store(
                 existing.path.display()
             );
         }
-        let users = crate::proc::processes_using_scoped(&existing.path, paths.is_user())?;
-        if !users.is_empty() {
-            let who: Vec<String> = users
-                .iter()
-                .take(5)
-                .map(|(pid, command)| format!("{command}({pid})"))
-                .collect();
-            bail!(
-                "{name} is in use by {}; close the running processes before reinstalling",
-                who.join(", ")
-            );
-        }
+        ensure_store_not_in_use(paths, existing)?;
     } else {
         ensure_store_destination_absent(&destination)?;
     }
 
-    if let Err(error) = write_config_baseline(paths, &name, &id, &payload) {
-        crate::util::warn(format_args!(
-            "configuration baseline was not saved: {error:#}"
-        ));
-    }
     let manifest_problems = layout::store_manifest_problems(paths);
     if !manifest_problems.is_empty() {
         bail!(
@@ -188,7 +183,7 @@ pub(crate) fn publish_store(
     let transaction = create_publish_transaction(paths, &record)?;
     let prepared = (|| -> Result<()> {
         if let Some(previous) = previous.as_ref() {
-            preserve_store_state(paths, previous, &payload)?;
+            preserve_store_state(previous, &payload)?;
         }
         crate::store::permissions::validate_plan_permissions_scope(&plan, paths.is_user())?;
         let expected_capabilities = plan.expected_capabilities()?;
@@ -198,41 +193,6 @@ pub(crate) fn publish_store(
             &format!("staged store {name} {version}"),
         )?;
         crate::store::root::validate_store_tree(&payload)?;
-        let runtime_policy_path = payload.join(".portalis-runtime.json");
-        let runtime_policy = match fs::symlink_metadata(&runtime_policy_path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                crate::store::layout::RuntimePolicy::default()
-            }
-            Err(error) => {
-                return Err(anyhow::anyhow!(
-                    "inspecting {}: {error}",
-                    runtime_policy_path.display()
-                ))
-            }
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-                return Err(anyhow::anyhow!(
-                    "runtime policy sidecar {} must be a regular file, not a symlink or other file type",
-                    runtime_policy_path.display()
-                ))
-            }
-            Ok(_) => match fs::read(&runtime_policy_path) {
-                Ok(body) => {
-                    serde_json::from_slice::<crate::store::layout::RuntimePolicy>(&body)
-                        .map_err(|error| {
-                            anyhow::anyhow!("parsing {}: {error:#}", runtime_policy_path.display())
-                        })?
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    crate::store::layout::RuntimePolicy::default()
-                }
-                Err(error) => {
-                    return Err(anyhow::anyhow!(
-                        "reading {}: {error}",
-                        runtime_policy_path.display()
-                    ))
-                }
-            },
-        };
         let manifest = layout::Manifest {
             id: id.clone(),
             archive_sha256,
@@ -241,29 +201,57 @@ pub(crate) fn publish_store(
             host_entry: host_entry.clone(),
             plan: plan.clone(),
             runtime_capability: Some(detected),
-            payload_cas: false,
             plan_fingerprint: Some(crate::store::plan::plan_fingerprint(&plan)),
-            runtime: runtime_policy,
         };
         layout::write_manifest_file(&payload.join("manifest.json"), &manifest)?;
+        crate::util::make_tree_read_only(&payload)?;
+        // Directory rename needs write permission on the moved directory itself.
+        fs::set_permissions(&payload, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("setting permissions on {}", payload.display()))?;
         if existing_same.is_some() {
             let backup = transaction.join("previous");
-            fs::rename(&destination, &backup)
-                .with_context(|| "moving the existing store aside for reinstall")?;
-            crate::util::sync_dir(&layout::stores(paths))?;
+            crate::util::make_dir_writable(&destination)?;
+            match crate::util::host_fs::renameat2_flags(&destination, &payload, 2) {
+                Ok(()) => {
+                    fs::rename(&payload, &backup)
+                        .with_context(|| format!("moving the replaced store to {}", backup.display()))?;
+                    crate::util::sync_dir(&layout::stores(paths))?;
+                }
+                Err(error)
+                    if matches!(
+                        error
+                            .downcast_ref::<std::io::Error>()
+                            .and_then(|error| error.raw_os_error()),
+                        Some(libc::EINVAL) | Some(libc::ENOSYS)
+                    ) =>
+                {
+                    fs::rename(&destination, &backup)
+                        .with_context(|| "moving the existing store aside for reinstall")?;
+                    crate::util::sync_dir(&layout::stores(paths))?;
+                    std::fs::rename(&payload, &destination)
+                        .with_context(|| format!("publishing {}", destination.display()))?;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "exchanging {} with {}",
+                            destination.display(),
+                            payload.display()
+                        )
+                    })
+                }
+            }
+        } else {
+            std::fs::rename(&payload, &destination)
+                .with_context(|| format!("publishing {}", destination.display()))?;
         }
-        std::fs::rename(&payload, &destination).with_context(|| {
-            format!("publishing {}", destination.display())
-        })?;
-        crate::file_capability::ensure_tree_capabilities(
-            &destination,
-            &expected_capabilities,
-            &format!("published store {name} {version}"),
-        )?;
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o555))
+            .with_context(|| format!("setting permissions on {}", destination.display()))?;
         crate::util::sync_dir(&layout::stores(paths))?;
         Ok(())
     })();
     if let Err(error) = prepared {
+        let _ = crate::util::make_tree_writable(&payload);
         return Err(fail_publish(paths, &transaction, &record, error));
     }
     commit_publish(paths, &transaction, &record)?;

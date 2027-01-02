@@ -132,9 +132,6 @@ fn preflight_failures(targets: &[String]) -> BTreeMap<String, String> {
         if !path.is_file() {
             continue;
         }
-        if crate::bundle::is_bundle_archive(path) {
-            continue;
-        }
         if let Err(error) = crate::integrity::inspect_named(path, path) {
             failures.insert(target.clone(), format!("{error:#}"));
         }
@@ -204,20 +201,9 @@ pub(crate) fn install_dispatch(
     db: &mut db::Db,
     _lock: &WriteLock,
 ) -> Result<()> {
-    // Bundle commands stay hidden and disabled.
-    if targets.iter().any(|target| {
-        target.ends_with(".portalis-bundle")
-            || crate::bundle::is_bundle_archive(std::path::Path::new(target))
-    }) {
-        bail!("bundle import is disabled: the bundle feature is not complete")
-    }
     let preflight = preflight_failures(&targets);
     run_batch(targets, preflight, |target| {
         let path = std::path::Path::new(target);
-        if crate::bundle::is_bundle_archive(path) {
-            // Bundle import is disabled.
-            return Err(anyhow::anyhow!("bundle import is disabled: the bundle feature is not complete"));
-        }
         if is_store_archive(path) {
             install_store_archive(paths, target, _lock)
         } else {

@@ -240,7 +240,9 @@ pub(super) fn place_store(
                 store_path.display()
             );
         }
-        eprintln!("note: cannot rename the stage into the store ({error}); copying instead");
+        crate::util::note(&format!(
+            "note: cannot rename the stage into the store ({error}); copying instead"
+        ));
         if let Err(copy_error) = copy_tree(stage, store_path) {
             let _ = fs::remove_dir_all(store_path);
             return Err(copy_error);

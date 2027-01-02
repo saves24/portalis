@@ -1,4 +1,4 @@
-//! Database access shared by the CLI and portalisd.
+//! Database access for the CLI.
 
 use crate::paths::Paths;
 use anyhow::{bail, Context};

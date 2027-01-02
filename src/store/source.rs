@@ -1,7 +1,6 @@
 //! Assembles a store from a source build's store output.
 
 use anyhow::{bail, Context, Result};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::depends::{Alternative, Dependency};
@@ -35,6 +34,7 @@ pub(crate) fn install(
                 }],
             })
             .collect(),
+        provides: Vec::new(),
     };
     for package in automatic_host_dependencies(outcome, host, &metadata.name) {
         if metadata.depends.iter().any(|dependency| {
@@ -59,17 +59,19 @@ pub(crate) fn install(
     } else {
         outcome.manifest.archive_sha256.clone()
     };
-    let (staging, cas) = super::install::staging_setup(paths)?;
+    let staging = super::install::staging_setup(paths)?;
     let mut plan = super::install::build_plan_base(&metadata, host)?;
     let roots = add_store_entries(&mut plan, &outcome.store_path, &outcome.manifest)?;
     let plan = super::install::finalize_plan(
         plan,
+        paths,
         &roots,
         |_| Ok(()),
-        &cas,
         &staging.path().join("root"),
         paths.is_user(),
-        true,
+        super::install::FinalizeOptions {
+            keep_host_entries: true,
+        },
     )?;
     super::install::finalize(
         paths,
@@ -172,17 +174,9 @@ fn add_store_entries(
     store: &Path,
     manifest: &crate::recipe::BuildManifest,
 ) -> Result<Vec<PathBuf>> {
-    let mut inode_groups: std::collections::BTreeMap<(u64, u64), Vec<String>> =
-        std::collections::BTreeMap::new();
     for directory in &manifest.dirs {
         let target = clean_target(&directory.path)?;
         let source = store.join(target.trim_start_matches('/'));
-        if let Ok(metadata) = std::fs::symlink_metadata(&source) {
-            plan.owners.insert(
-                target.clone(),
-                (metadata.uid(), metadata.gid(), metadata.mtime() as u32),
-            );
-        }
         insert_app_entry(
             plan,
             PlanEntry {
@@ -192,7 +186,6 @@ fn add_store_entries(
                 package: Some(plan.metadata.name.clone()),
                 original_mode: None,
                 original_capability: None,
-                identity: None,
                 mode: directory.mode,
                 kind: PlanEntryKind::Directory,
                 origin: PlanEntryOrigin::Package,
@@ -203,33 +196,14 @@ fn add_store_entries(
     for file in &manifest.files {
         let target = clean_target(&file.path)?;
         let source = store.join(target.trim_start_matches('/'));
-        let metadata = std::fs::symlink_metadata(&source)
+        std::fs::symlink_metadata(&source)
             .with_context(|| format!("reading {}", source.display()))?;
-        let identity = if metadata.file_type().is_file() {
-            Some((metadata.dev(), metadata.ino()))
-        } else if metadata.file_type().is_symlink() {
-            std::fs::metadata(&source)
-                .ok()
-                .map(|target| (target.dev(), target.ino()))
-        } else {
-            None
-        };
-        plan.owners.insert(
-            target.clone(),
-            (metadata.uid(), metadata.gid(), metadata.mtime() as u32),
-        );
-        if metadata.file_type().is_file() {
-            inode_groups
-                .entry((metadata.dev(), metadata.ino()))
-                .or_default()
-                .push(target.clone());
-        }
         let kind = if let Some(link) = &file.link {
             PlanEntryKind::Symlink {
                 target: link.clone(),
             }
         } else {
-            let sha256 = crate::store::cas::hash_verified_source(&source)?;
+            let sha256 = crate::store::hash::hash_verified_source(&source)?;
             if crate::elf::is_elf(&source) {
                 roots.push(PathBuf::from(&target));
             }
@@ -244,21 +218,11 @@ fn add_store_entries(
                 package: Some(plan.metadata.name.clone()),
                 original_mode: None,
                 original_capability: None,
-                identity,
                 mode: file.mode,
                 kind,
                 origin: PlanEntryOrigin::Package,
             },
         )?;
-    }
-    for group in inode_groups.values() {
-        if let Some(representative) = group.iter().min().cloned() {
-            for alias in group {
-                if alias != &representative {
-                    plan.hardlinks.insert(alias.clone(), representative.clone());
-                }
-            }
-        }
     }
     Ok(roots)
 }

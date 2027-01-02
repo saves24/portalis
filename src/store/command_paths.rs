@@ -35,6 +35,14 @@ pub(crate) fn is_command_entry(
     mode: u32,
     target: &str,
 ) -> bool {
+    if let Some(name) = std::path::Path::new(target)
+        .file_name()
+        .and_then(|name| name.to_str())
+    {
+        if name.contains(".so") {
+            return false;
+        }
+    }
     matches!(
         kind,
         crate::store::plan::PlanEntryKind::File { .. }

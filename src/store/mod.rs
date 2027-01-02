@@ -1,8 +1,12 @@
 //! Internal store planning support.
 
+use serde::{Deserialize, Serialize};
+
 /// Prebuilt package formats a store can be built from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum PackageFormat {
+    #[serde(rename = "debian")]
     Deb,
     Arch,
     Rpm,
@@ -34,7 +38,6 @@ impl PackageFormat {
 
 pub(crate) mod arch;
 pub(crate) mod build;
-pub(crate) mod cas;
 pub(crate) mod clean;
 pub(crate) mod command_paths;
 pub(crate) mod deb;
@@ -42,6 +45,7 @@ pub(crate) mod depends;
 pub(crate) mod detect;
 pub(crate) mod elf;
 pub(crate) mod gc;
+pub(crate) mod hash;
 pub(crate) mod host;
 pub(crate) mod install;
 pub(crate) mod layout;

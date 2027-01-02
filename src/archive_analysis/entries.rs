@@ -1,43 +1,21 @@
 //! Archive stage entry collection and path helpers.
 
+mod paths;
+pub(super) use paths::{clean_target, logical, relative};
+mod classify;
+pub(super) use classify::{
+    command_name_for, is_installer_name, is_script, is_unit_file, standard_unit_path,
+};
+mod mapping;
 use anyhow::{bail, Context, Result};
+pub(super) use mapping::{add_mapping, mapped_target};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 
-use super::types::UNIT_SUFFIXES;
-use super::types::{EntryInfo, MappingKind, PathMapping};
-
-pub(super) fn logical(rel: &str) -> String {
-    format!("/{}", rel.trim_start_matches('/'))
-}
-
-pub(super) fn relative(logical: &str) -> &str {
-    logical.trim_start_matches('/')
-}
-
-pub(super) fn clean_target(value: &str) -> Result<String> {
-    if !value.starts_with('/') {
-        bail!("archive target path is not absolute: {value}");
-    }
-    let path = Path::new(value);
-    let mut depth = 0usize;
-    for component in path.components() {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(_) => depth += 1,
-            Component::ParentDir | Component::Prefix(_) => {
-                bail!("archive target path climbs or repeats its root: {value}");
-            }
-        }
-    }
-    if depth == 0 {
-        bail!("archive target path has no filesystem entry: {value}");
-    }
-    Ok(value.to_string())
-}
+use super::types::{EntryInfo, UNIT_SUFFIXES};
 
 pub(super) fn collect_entries(root: &Path) -> Result<Vec<EntryInfo>> {
     let mut entries = Vec::new();
@@ -72,74 +50,14 @@ pub(super) fn collect_entries(root: &Path) -> Result<Vec<EntryInfo>> {
 pub(super) fn top_level_dirs(entries: &[EntryInfo]) -> BTreeSet<String> {
     entries
         .iter()
-        .filter(|entry| entry.is_dir && !entry.rel.contains('/'))
+        .filter(|entry| entry.is_dir && entry.is_top_level())
         .map(|entry| entry.rel.clone())
         .collect()
 }
 
-pub(super) fn is_unit_suffix(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    UNIT_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
-}
-
-pub(super) fn standard_unit_path(rel: &str) -> bool {
-    let lower = rel.to_ascii_lowercase();
-    lower.starts_with("usr/lib/systemd/system/")
-        || lower.starts_with("lib/systemd/system/")
-        || lower.starts_with("usr/local/lib/systemd/system/")
-        || lower.starts_with("etc/systemd/system/")
-}
-
-pub(super) fn read_prefix(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let Ok(file) = fs::File::open(path) else {
-        return Ok(Vec::new());
-    };
-    let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading {}", path.display()))?;
-    Ok(bytes)
-}
-
-pub(super) fn is_script(path: &Path) -> Result<bool> {
-    let bytes = read_prefix(path, 512)?;
-    let first = bytes.split(|byte| *byte == b'\n').next().unwrap_or(&[]);
-    Ok(std::str::from_utf8(first)
-        .ok()
-        .map(str::trim)
-        .is_some_and(|line| line.starts_with("#!")))
-}
-
-pub(super) fn is_unit_file(entry: &EntryInfo) -> Result<bool> {
-    if entry.is_dir || entry.is_symlink || !is_unit_suffix(&entry.rel) {
-        return Ok(false);
-    }
-    let bytes = read_prefix(&entry.path, 256 * 1024)?;
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Ok(false);
-    };
-    Ok(text.lines().any(|line| {
-        let line = line.trim();
-        line == "[Unit]" || line == "[Service]" || line == "[Socket]" || line == "[Timer]"
-    }))
-}
-
-pub(super) fn command_name_for(file_name: &str) -> String {
-    crate::derive::raw_binary_identity(file_name)
-        .map(|(name, _)| name)
-        .unwrap_or_else(|| file_name.to_string())
-}
-
-pub(super) fn is_installer_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "install.sh" | "install" | "setup.sh" | "uninstall.sh" | "update.sh"
-    )
-}
-
-pub(super) fn executable_path_kind(path: &Path) -> Result<Option<bool>> {
+pub(super) fn executable_path_kind(path: &Path) -> Result<bool> {
     if !crate::elf::is_elf(path) {
-        return Ok(Some(is_script(path)?).filter(|script| *script));
+        return is_script(path);
     }
     let Some(info) = crate::elf::elf_info(path) else {
         bail!("cannot read ELF header of {}", path.display());
@@ -151,7 +69,7 @@ pub(super) fn executable_path_kind(path: &Path) -> Result<Option<bool>> {
         bail!("{} is an ELF core dump", path.display());
     }
     if info.e_type == goblin::elf::header::ET_DYN && info.entry == 0 && info.interpreter.is_none() {
-        return Ok(None);
+        return Ok(false);
     }
     if info.bits != usize::BITS as u8 {
         bail!(
@@ -161,53 +79,26 @@ pub(super) fn executable_path_kind(path: &Path) -> Result<Option<bool>> {
             usize::BITS
         );
     }
-    Ok(Some(false))
+    Ok(true)
 }
 
-pub(super) fn mapped_target(source: &str, mappings: &[PathMapping]) -> Option<String> {
-    if let Some(mapping) = mappings.iter().find(|mapping| mapping.from == source) {
-        return Some(mapping.to.clone());
+pub(super) fn resolve_relative_link(target: &Path) -> Option<String> {
+    if target.is_absolute() {
+        return None;
     }
-    mappings.iter().find_map(|mapping| {
-        let prefix = format!("{}/", mapping.from);
-        source
-            .strip_prefix(&prefix)
-            .map(|rest| format!("{}/{rest}", mapping.to))
-    })
-}
-
-pub(super) fn add_mapping(
-    mappings: &mut Vec<PathMapping>,
-    used_targets: &mut BTreeSet<String>,
-    from: String,
-    to: String,
-) -> Result<()> {
-    let to = clean_target(&to)?;
-    if !used_targets.insert(to.clone()) {
-        bail!("two archive paths map to the same target: {to}");
+    let mut resolved = Vec::new();
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(name) => resolved.push(name.to_string_lossy().to_string()),
+            Component::ParentDir => {
+                resolved.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
     }
-    mappings.push(PathMapping {
-        from,
-        to,
-        kind: MappingKind::Move,
-    });
-    Ok(())
-}
-
-pub(super) fn add_link_mapping(
-    mappings: &mut Vec<PathMapping>,
-    used_targets: &mut BTreeSet<String>,
-    from: String,
-    to: String,
-) -> Result<()> {
-    let to = clean_target(&to)?;
-    if !used_targets.insert(to.clone()) {
-        bail!("two archive paths map to the same target: {to}");
+    if resolved.is_empty() {
+        return None;
     }
-    mappings.push(PathMapping {
-        from,
-        to,
-        kind: MappingKind::Link,
-    });
-    Ok(())
+    Some(format!("/{}", resolved.join("/")))
 }

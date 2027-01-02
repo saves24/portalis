@@ -2,7 +2,55 @@
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 
+use crate::relpath::RelPath;
 use crate::util::sandbox::BUILD_ROOT;
+
+/// Splits a relative member path, refusing anything that could leave the tree.
+pub(crate) fn safe_parts(path: &str) -> Result<Vec<String>> {
+    let rel = RelPath::parse(path)?;
+    Ok(rel.components().map(str::to_string).collect())
+}
+
+/// Splits a member path written from the filesystem root (`/usr/...`) into
+/// relative parts, refusing anything that could leave the tree.
+pub(crate) fn absolute_parts(path: &str) -> Result<Vec<String>> {
+    if path.contains('\0') {
+        bail!("member path contains NUL: {path:?}");
+    }
+    let Some(rest) = path.strip_prefix('/') else {
+        bail!("member path is not absolute: {path:?}");
+    };
+    if rest.is_empty() {
+        bail!("member path has no usable path: {path:?}");
+    }
+    let parts = safe_parts(rest)?;
+    if parts.is_empty() {
+        bail!("member path has no usable path: {path:?}");
+    }
+    Ok(parts)
+}
+
+/// Rejects a relative link target with more `..` components than the member depth.
+pub(crate) fn ensure_link_stays_inside(path: &str, target: &str) -> Result<()> {
+    if target.starts_with('/') {
+        return Ok(());
+    }
+    // depth of the directory that holds the link, counted from normalized components
+    let mut budget = safe_parts(path)?.len() as isize - 1;
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                budget -= 1;
+                if budget < 0 {
+                    bail!("archive member {path:?} links outside the tree: {target:?}");
+                }
+            }
+            _ => budget += 1,
+        }
+    }
+    Ok(())
+}
 
 /// Walks a finished tree and refuses a symlink whose target leaves it. An
 /// absolute target is refused unless `allow_absolute` is set.
@@ -45,6 +93,7 @@ fn parts_of(path: &Path) -> Result<Vec<Part>> {
 }
 
 
+
 pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result<usize> {
     let stage_root = format!("{BUILD_ROOT}/stage");
     let mut rewritten = 0usize;
@@ -75,18 +124,21 @@ pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result
                 ),
             }
         };
-        if !exists_inside(root, &rest) {
-            // An absolute link names the live root; it is kept as the archive
-            // wrote it, and only then is the host-side policy applied.
-            crate::policy::validate_link_target(
-                target_root,
-                "",
-                &target.to_string_lossy(),
-                None,
-                None,
-            )?;
-            continue;
-        }
+        let rest = match resolve_inside(root, &rest) {
+            Some(resolved) => resolved,
+            None => {
+                // An absolute link names the live root; it is kept as the archive
+                // wrote it, and only then is the host-side policy applied.
+                crate::policy::validate_link_target(
+                    target_root,
+                    "",
+                    &target.to_string_lossy(),
+                    None,
+                    None,
+                )?;
+                continue;
+            }
+        };
         let parent = link.strip_prefix(root)?.parent().unwrap_or(Path::new(""));
         let relative = relative_target(parent, &rest)?;
         std::fs::remove_file(link)?;
@@ -96,21 +148,55 @@ pub(crate) fn close_absolute_links_at(root: &Path, target_root: &Path) -> Result
     Ok(rewritten)
 }
 
-/// True when every component of `rel` exists below `root` and no intermediate
-/// component is a symlink.
-fn exists_inside(root: &Path, rel: &Path) -> bool {
-    let parts: Vec<_> = rel.components().collect();
-    let mut current = root.to_path_buf();
-    for (index, part) in parts.iter().enumerate() {
-        current.push(part.as_os_str());
-        let Ok(meta) = std::fs::symlink_metadata(&current) else {
-            return false;
-        };
-        if index + 1 < parts.len() && meta.file_type().is_symlink() {
-            return false;
+/// Resolves `rel` below `root`, expanding intermediate symlinks in place, and
+/// returns the resolved path relative to `root`. Returns `None` when the walk
+/// ends at something that does not exist or climbs out of the tree.
+fn resolve_inside(root: &Path, rel: &Path) -> Option<std::path::PathBuf> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    const MAX_LINK_DEPTH: usize = 40;
+    let mut pending: VecDeque<OsString> = rel
+        .components()
+        .map(|component| component.as_os_str().to_os_string())
+        .collect();
+    let mut resolved: Vec<OsString> = Vec::new();
+    let mut expansions = 0usize;
+    while let Some(component) = pending.pop_front() {
+        if component == ".." {
+            resolved.pop()?;
+        } else if component == "." {
+            continue;
+        } else if component == "/" {
+            resolved.clear();
+        } else {
+            resolved.push(component);
+            let candidate = root.join(resolved.iter().collect::<std::path::PathBuf>());
+            let meta = std::fs::symlink_metadata(&candidate).ok()?;
+            if meta.file_type().is_symlink() {
+                expansions += 1;
+                if expansions > MAX_LINK_DEPTH {
+                    return None;
+                }
+                let target = std::fs::read_link(&candidate).ok()?;
+                resolved.pop();
+                if target.is_absolute() {
+                    resolved.clear();
+                }
+                for part in target
+                    .components()
+                    .map(|part| part.as_os_str().to_os_string())
+                    .rev()
+                {
+                    pending.push_front(part);
+                }
+            }
         }
     }
-    true
+    let final_path = root.join(resolved.iter().collect::<std::path::PathBuf>());
+    match std::fs::symlink_metadata(&final_path) {
+        Ok(_) => Some(resolved.iter().collect()),
+        Err(_) => None,
+    }
 }
 
 /// The path that reaches `to` from the directory `from`, both relative to the

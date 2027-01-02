@@ -103,7 +103,6 @@ pub(super) fn sha256_open_file(file: &mut std::fs::File) -> std::io::Result<Stri
 pub(super) fn check_entry(
     root: Option<&Path>,
     path: &Path,
-    mut cache: Option<&mut super::hash_cache::HashCache>,
     validated_parents: &mut std::collections::BTreeMap<PathBuf, Option<String>>,
     entry: &PlanEntry,
 ) -> Result<Option<String>> {
@@ -140,10 +139,6 @@ pub(super) fn check_entry(
         match &entry.kind {
             PlanEntryKind::File { .. } => match open_regular_in_root(root, &relative) {
                 Ok(file) => {
-                    let state = crate::file_capability::inspect_open_file(&file);
-                    if let Some(problem) = file_capability_state_problem(path, state) {
-                        return Ok(Some(problem));
-                    }
                     let metadata = match file.metadata() {
                         Ok(metadata) => metadata,
                         Err(error) => {
@@ -218,7 +213,7 @@ pub(super) fn check_entry(
     };
     if !matches!(entry.kind, PlanEntryKind::Symlink { .. }) {
         let actual = metadata.mode() & 0o7777;
-        let expected = entry.mode & 0o7777;
+        let expected = (entry.mode | (entry.original_mode.unwrap_or(0) & 0o6000)) & 0o7777;
         if actual != expected {
             return Ok(Some(format!(
                 "{} has mode {:o}, manifest requires {:o}",
@@ -241,26 +236,11 @@ pub(super) fn check_entry(
             if entry.target.starts_with("/var/") || entry.target.starts_with("/etc/") {
                 return Ok(None);
             }
-            if let Some(hit) = cache.as_mut().and_then(|slot| slot.lookup(path, &metadata)) {
-                return Ok(if hit.eq_ignore_ascii_case(sha256) {
-                    None
-                } else {
-                    Some(format!(
-                        "{} has sha256 {hit}, manifest requires {sha256}",
-                        path.display()
-                    ))
-                });
-            }
             let actual = if let Some(mut file) = confined_file {
                 sha256_open_file(&mut file).map_err(anyhow::Error::from)
             } else {
                 crate::util::sha256_file(path)
             };
-            if let Ok(digest) = actual.as_ref() {
-                if let Some(slot) = cache.as_mut() {
-                    slot.insert(path, &metadata, digest);
-                }
-            }
             match actual {
                 Ok(actual) if actual.eq_ignore_ascii_case(sha256) => Ok(None),
                 Ok(actual) => Ok(Some(format!(
@@ -305,7 +285,11 @@ pub(super) fn check_entry(
                     path.display()
                 )));
             };
-            if let Err(error) = crate::store::root::validate_link(&entry.target, actual_text) {
+            if let Err(error) = crate::store::root::validate_link_for_origin(
+                &entry.target,
+                actual_text,
+                entry.origin,
+            ) {
                 return Ok(Some(format!(
                     "{} has an unsafe symlink target {}: {error:#}",
                     path.display(),

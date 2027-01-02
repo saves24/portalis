@@ -1,7 +1,6 @@
 //! Store index, CAS references and layout path helpers.
 
 use anyhow::{bail, Context, Result};
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,14 +10,6 @@ use super::types::*;
 use super::{list_entries, printable, stores};
 
 use crate::paths::Paths;
-
-pub(crate) fn referenced_cas(paths: &Paths) -> Result<HashSet<String>> {
-    let mut referenced = HashSet::new();
-    for entry in list_entries_strict(paths)? {
-        referenced.extend(entry.manifest.cas_references().map(str::to_string));
-    }
-    Ok(referenced)
-}
 
 /// Reads every published store manifest, failing on the first unreadable,
 /// invalid or misplaced store.
@@ -163,10 +154,6 @@ pub(crate) fn store_manifest_problems(paths: &Paths) -> Vec<String> {
     problems
 }
 
-pub(crate) fn cas(paths: &Paths) -> PathBuf {
-    paths.host_deps_dir()
-}
-
 /// Resolves a published store's version directory by its full ID.
 pub(crate) fn directory(paths: &Paths, id: &str) -> PathBuf {
     if let Ok(entries) = list_entries(paths) {
@@ -185,6 +172,61 @@ pub(crate) fn root(paths: &Paths, id: &str) -> PathBuf {
 /// Resolves the active store for `name` from the current profile manifest.
 pub(crate) fn active_id(paths: &Paths, name: &str) -> Result<Option<String>> {
     crate::profile::active_store_id(paths, name)
+}
+
+/// Entries for one software name: the active store first, then the rest
+/// from the highest version down, breaking ties by store id.
+pub(crate) fn named_entries(paths: &Paths, name: &str) -> Result<Vec<StoreEntry>> {
+    let requested = crate::store::depends::base_package_name(name);
+    let entries: Vec<StoreEntry> = list_entries(paths)?
+        .into_iter()
+        .filter(|entry| entry.manifest.plan.metadata.name == requested)
+        .collect();
+    Ok(sort_ranked_entries(paths, requested, entries))
+}
+
+/// Entries whose manifest provides `name`, ordered like `named_entries`.
+pub(crate) fn provides_entries(paths: &Paths, name: &str) -> Result<Vec<StoreEntry>> {
+    let entries: Vec<StoreEntry> = list_entries(paths)?
+        .into_iter()
+        .filter(|entry| {
+            crate::store::depends::package_provides(
+                &entry.manifest.plan.metadata.provides,
+                name,
+            )
+        })
+        .collect();
+    Ok(sort_ranked_entries(paths, name, entries))
+}
+
+fn sort_ranked_entries(paths: &Paths, name: &str, mut entries: Vec<StoreEntry>) -> Vec<StoreEntry> {
+    let requested = crate::store::depends::base_package_name(name);
+    let active = crate::profile::active_store_id(paths, requested)
+        .ok()
+        .flatten();
+    entries.sort_by(|left, right| {
+        let left_active = active.as_deref() == Some(left.id.as_str());
+        let right_active = active.as_deref() == Some(right.id.as_str());
+        right_active
+            .cmp(&left_active)
+            .then_with(|| {
+                let format = right
+                    .manifest
+                    .plan
+                    .package_lifecycle
+                    .first()
+                    .map(|lifecycle| lifecycle.format)
+                    .unwrap_or(crate::store::PackageFormat::Deb);
+                crate::store::depends::version_order(
+                    format,
+                    &right.manifest.plan.metadata.version,
+                    &left.manifest.plan.metadata.version,
+                )
+                .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    entries
 }
 
 /// Finds one store by its user-facing selector.

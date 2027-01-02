@@ -1,36 +1,15 @@
-//! Removal journal records and selector-level removal entry points.
+//! Selector-level removal entry points and capability diagnostics.
 
 use anyhow::{bail, Result};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicU64;
 
 use super::entries::remove_entries;
 use crate::paths::Paths;
 use crate::store::layout::{self, StoreEntry};
 use crate::util::WriteLock;
 
-pub(super) const TRANSACTION_PREFIX: &str = ".remove-tx-";
-pub(super) const STAGING_PREFIX: &str = ".portalis-staging-";
-pub(super) const JOURNAL_NAME: &str = "journal.json";
-pub(super) const JOURNAL_TEMP: &str = "journal.json.tmp";
-pub(super) static TRANSACTION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct RemovalJournal {
-    pub(super) committed: bool,
-    pub(super) entries: Vec<RemovalRecord>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct RemovalRecord {
-    pub(super) id: String,
-    pub(super) name: String,
-    pub(super) path: String,
-}
-
-
-/// Removes every published store as one recoverable transaction.
+/// Removes every published store as one operation.
 pub(crate) fn remove_all(paths: &Paths, _lock: &WriteLock) -> Result<Vec<String>> {
     let entries = layout::list_entries_strict(paths)?;
     let names: BTreeSet<_> = entries

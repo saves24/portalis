@@ -6,18 +6,16 @@ use std::path::PathBuf;
 
 use crate::store::plan::StorePlan;
 
-pub use crate::runtime::protocol::RuntimePolicy;
-
-/// True for a manifest store id: 1..=64 ASCII alphanumerics or `.` `-` `_`.
+/// True for a manifest store id: 1..=200 ASCII alphanumerics or `.` `-` `_`.
 pub(crate) fn is_valid_manifest_store_id(id: &str) -> bool {
     !id.is_empty()
-        && id.len() <= 64
+        && id.len() <= 200
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
-/// True when `id` is a safe removal-journal store identifier.
+/// True when `id` is a safe store identifier for removal.
 pub(crate) fn is_valid_removal_id(id: &str) -> bool {
     !id.is_empty()
         && id != "."
@@ -114,16 +112,8 @@ pub(crate) struct Manifest {
     pub(crate) plan: StorePlan,
     #[serde(default)]
     pub(crate) runtime_capability: Option<crate::store::detect::RuntimeCapability>,
-    #[serde(default = "default_payload_cas")]
-    pub(crate) payload_cas: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) plan_fingerprint: Option<String>,
-    #[serde(default)]
-    pub(crate) runtime: RuntimePolicy,
-}
-
-fn default_payload_cas() -> bool {
-    true
 }
 
 impl Manifest {
@@ -137,20 +127,6 @@ impl Manifest {
                 .package
                 .as_deref()
                 .is_none_or(|package| package == name)
-        })
-    }
-
-    /// CAS blob references of file entries, when the payload lives in CAS.
-    pub(crate) fn cas_references(&self) -> impl Iterator<Item = &str> {
-        let payload_cas = self.payload_cas;
-        self.plan.entries.iter().filter_map(move |entry| {
-            if !payload_cas {
-                return None;
-            }
-            match &entry.kind {
-                crate::store::plan::PlanEntryKind::File { sha256 } => Some(sha256.as_str()),
-                _ => None,
-            }
         })
     }
 }
@@ -198,7 +174,7 @@ pub(crate) fn short_id(id: &str) -> &str {
     let Some((_, tail)) = id.rsplit_once('-') else {
         return id;
     };
-    if tail.len() == 12 && tail.chars().all(|character| character.is_ascii_hexdigit()) {
+    if crate::util::is_hex_digits(tail, 12) {
         tail
     } else {
         id
@@ -216,7 +192,7 @@ pub(crate) fn parse_selector(value: &str) -> Result<(String, String)> {
     if crate::recipe::PackageName::parse(name).is_err() {
         anyhow::bail!("invalid software name in selector: {name}");
     }
-    if short.len() != 12 || !short.chars().all(|character| character.is_ascii_hexdigit()) {
+    if !crate::util::is_hex_digits(short, 12) {
         anyhow::bail!("store id must be 12 lowercase hexadecimal characters: {short}");
     }
     if short

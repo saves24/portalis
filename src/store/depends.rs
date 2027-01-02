@@ -76,6 +76,103 @@ pub(crate) enum VersionOp {
     StrictlyAfter,
 }
 
+/// The bare package name of a dependency spec, before any `:` qualifier.
+pub(crate) fn base_package_name(name: &str) -> &str {
+    name.split(':').next().unwrap_or(name)
+}
+
+/// True when one of the `provides` strings declares the bare name `requested`.
+/// Each provide entry is reduced to its name part (the ` (…)` version suffix,
+/// if any, is dropped) and compared with `base_package_name`, case-sensitively.
+pub(crate) fn package_provides(provides: &[String], requested: &str) -> bool {
+    provides.iter().any(|provide| {
+        let name = provide.split('(').next().unwrap_or(provide).trim();
+        base_package_name(name) == requested
+    })
+}
+
+/// True when one alternative of `dependency` provides the bare name
+/// `requested`. Without a constraint, any alternative with the bare name
+/// matches; with a constraint, the alternative must carry an `=` constraint
+/// whose version satisfies the requested constraint under `format`'s native
+/// semantics.
+pub(crate) fn alternatives_provide(
+    dependency: &Dependency,
+    requested: &str,
+    constraint: Option<&VersionConstraint>,
+    format: crate::store::PackageFormat,
+) -> Result<bool> {
+    for alternative in &dependency.alternatives {
+        if base_package_name(&alternative.package) != requested {
+            continue;
+        }
+        let Some(requested) = constraint else {
+            return Ok(true);
+        };
+        let Some(provided) = alternative.constraint.as_ref() else {
+            continue;
+        };
+        if provided.op == VersionOp::Exactly
+            && version_satisfies(format, &provided.version, requested)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Evaluates a version constraint with the native semantics of the
+/// package format. Unknown formats are an error, never a generic fallback.
+pub(crate) fn version_satisfies(
+    format: crate::store::PackageFormat,
+    version: &str,
+    constraint: &VersionConstraint,
+) -> Result<bool> {
+    match format {
+        crate::store::PackageFormat::Deb => {
+            crate::store::host::dpkg::version_matches(version, constraint)
+        }
+        crate::store::PackageFormat::Rpm => {
+            crate::distro::rpm::RpmHost::version_matches(version, constraint)
+        }
+        crate::store::PackageFormat::Arch => {
+            crate::distro::pacman::PacmanHost::version_matches(version, constraint)
+        }
+    }
+}
+
+/// Maps a constraint operator onto the result of a native version comparison.
+pub(crate) fn constraint_matches(op: VersionOp, ordering: std::cmp::Ordering) -> bool {
+    match op {
+        VersionOp::StrictlyBefore => ordering == std::cmp::Ordering::Less,
+        VersionOp::BeforeOrEqual => {
+            matches!(ordering, std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        }
+        VersionOp::Exactly => ordering == std::cmp::Ordering::Equal,
+        VersionOp::AfterOrEqual => {
+            matches!(ordering, std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        }
+        VersionOp::StrictlyAfter => ordering == std::cmp::Ordering::Greater,
+    }
+}
+
+/// Orders two versions with the native comparison of `format`.
+pub(crate) fn version_order(
+    format: crate::store::PackageFormat,
+    left: &str,
+    right: &str,
+) -> Result<std::cmp::Ordering> {
+    match format {
+        crate::store::PackageFormat::Deb => crate::store::host::dpkg::version_compare(left, right),
+        crate::store::PackageFormat::Rpm => {
+            crate::distro::rpm::RpmHost::version_compare(left, right)
+        }
+        crate::store::PackageFormat::Arch => {
+            crate::distro::pacman::PacmanHost::version_compare(left, right)
+        }
+    }
+}
+
 /// Parses a Debian `Depends` or `Pre-Depends` field.
 pub(crate) fn parse_depends(input: &str) -> Result<Vec<Dependency>> {
     let input = input.trim();

@@ -31,6 +31,16 @@ pub(super) fn drain_tail(stream: &mut impl std::io::Read, limit: u64) -> std::io
     }
 }
 
+/// Peeks at the first bytes of an archive and rewinds it.
+pub(super) fn peek_magic(source: &mut std::fs::File) -> Result<([u8; 6], usize)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut magic = [0u8; 6];
+    let read = source.read(&mut magic)?;
+    source.seek(SeekFrom::Start(0))?;
+    Ok((magic, read))
+}
+
 /// Detects the compression of an archive by its first bytes.
 pub(crate) fn decompressor(magic: &[u8]) -> Option<&'static str> {
     if magic.starts_with(&[0x1f, 0x8b]) {
@@ -186,11 +196,7 @@ fn through_decompressor<R>(
     creds: Option<(u32, u32)>,
     mut consume: impl FnMut(&mut dyn std::io::Read) -> Result<R>,
 ) -> Result<R> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-
-    let mut magic = [0u8; 6];
-    let read = source.read(&mut magic)?;
-    source.seek(SeekFrom::Start(0))?;
+    let (magic, read) = peek_magic(source)?;
     let Some(program) = decompressor(&magic[..read]) else {
         return consume(source);
     };
@@ -270,11 +276,7 @@ pub(crate) fn decompress_to(
     dest: &Path,
     creds: Option<(u32, u32)>,
 ) -> Result<bool> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-
-    let mut magic = [0u8; 6];
-    let read = source.read(&mut magic)?;
-    source.seek(SeekFrom::Start(0))?;
+    let (magic, read) = peek_magic(source)?;
     let Some(program) = decompressor(&magic[..read]) else {
         return Ok(false);
     };
@@ -288,17 +290,8 @@ pub(crate) fn decompress_to(
         + std::time::Duration::from_secs(crate::util::build_timeout_seconds());
     let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
     let mut bounded = DeadlineReader::new(&mut stream, fd, deadline);
-    let room = dest
-        .parent()
-        .and_then(crate::util::free_bytes)
-        .map(|free| free / 2)
-        .unwrap_or(u64::MAX);
-    let copied = copy_bounded(
-        &mut bounded,
-        &mut out,
-        crate::tar::max_unpacked_bytes().min(room),
-        deadline,
-    );
+    let ceiling = crate::archive::budget::decompress_ceiling(dest.parent())?;
+    let copied = copy_bounded(&mut bounded, &mut out, ceiling, deadline);
     let stopped = match copied {
         Ok(_) => wait_for_decompressor(&mut child, deadline),
         Err(error) => {
@@ -318,10 +311,8 @@ pub(crate) fn decompress_to(
 pub(crate) struct MemberMode {
     pub path: String,
     pub mode: u32,
-    pub uid: Option<u32>,
     pub gid: Option<u32>,
     pub gname: Option<String>,
-    pub mtime: i64,
     pub capability: Option<Vec<u8>>,
 }
 
@@ -331,11 +322,7 @@ pub(crate) fn member_modes(
     source: &mut std::fs::File,
     creds: Option<(u32, u32)>,
 ) -> Result<Vec<MemberMode>> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-
-    let mut magic = [0u8; 4];
-    let read = source.read(&mut magic)?;
-    source.seek(SeekFrom::Start(0))?;
+    let (magic, read) = peek_magic(source)?;
     if crate::archive::is_zip(&magic[..read]) {
         return crate::archive::zip_member_modes(source);
     }
@@ -346,10 +333,8 @@ pub(crate) fn member_modes(
             .map(|member| MemberMode {
                 path: member.path,
                 mode: member.mode,
-                uid: member.uid,
                 gid: member.gid,
                 gname: member.gname,
-                mtime: member.mtime,
                 capability: member.capability,
             })
             .collect())

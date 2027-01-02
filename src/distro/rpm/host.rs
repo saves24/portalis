@@ -1,12 +1,13 @@
 //! RpmHost package database queries.
 
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::dependency::parse_requires;
 use super::package::RpmHost;
-use crate::store::depends::{Dependency, VersionConstraint, VersionOp};
+use crate::store::depends::{Dependency, VersionConstraint};
 use crate::store::host::{HostIndex, HostPackage};
 
 impl RpmHost {
@@ -68,27 +69,25 @@ impl RpmHost {
         Ok(Some((package.trim().to_string(), version)))
     }
 
-    fn version_matches(version: &str, constraint: &VersionConstraint) -> Result<bool> {
+    /// Compares two RPM versions with rpm's native `rpm.vercmp` primitive.
+    pub(crate) fn version_compare(left: &str, right: &str) -> Result<Ordering> {
         // rpm's Lua interpreter has the same comparison primitive the
         // dependency solver uses; rpm --whatprovides accepts package names but
         // not the `name >= version` form used in Requires lines.
-        if version.is_empty()
-            || constraint.version.is_empty()
-            || version.chars().any(|character| {
+        if left.is_empty()
+            || right.is_empty()
+            || left.chars().any(|character| {
                 !character.is_ascii_alphanumeric()
-                    && !matches!(character, '.' | '_' | '+' | '~' | ':' | '-')
+                    && !matches!(character, '.' | '_' | '+' | '~' | '^' | ':' | '-')
             })
-            || constraint.version.chars().any(|character| {
+            || right.chars().any(|character| {
                 !character.is_ascii_alphanumeric()
-                    && !matches!(character, '.' | '_' | '+' | '~' | ':' | '-')
+                    && !matches!(character, '.' | '_' | '+' | '~' | '^' | ':' | '-')
             })
         {
             bail!("invalid RPM version constraint");
         }
-        let expression = format!(
-            "%{{lua: print(rpm.vercmp(\"{version}\", \"{}\"))}}",
-            constraint.version
-        );
+        let expression = format!("%{{lua: print(rpm.vercmp(\"{left}\", \"{right}\"))}}");
         let output = Self::query(&["--eval", &expression])?;
         if !output.status.success() {
             bail!(
@@ -100,13 +99,16 @@ impl RpmHost {
             .trim()
             .parse()
             .with_context(|| "parsing rpm version comparison")?;
-        Ok(match constraint.op {
-            VersionOp::StrictlyBefore => comparison < 0,
-            VersionOp::BeforeOrEqual => comparison <= 0,
-            VersionOp::Exactly => comparison == 0,
-            VersionOp::AfterOrEqual => comparison >= 0,
-            VersionOp::StrictlyAfter => comparison > 0,
+        Ok(match comparison.cmp(&0) {
+            std::cmp::Ordering::Less => Ordering::Less,
+            std::cmp::Ordering::Greater => Ordering::Greater,
+            std::cmp::Ordering::Equal => Ordering::Equal,
         })
+    }
+
+    pub(crate) fn version_matches(version: &str, constraint: &VersionConstraint) -> Result<bool> {
+        let comparison = Self::version_compare(version, &constraint.version)?;
+        Ok(crate::store::depends::constraint_matches(constraint.op, comparison))
     }
 
     fn files(name: &str) -> Result<Vec<PathBuf>> {
@@ -175,5 +177,19 @@ impl HostIndex for RpmHost {
 
     fn libraries(&self) -> Result<Vec<PathBuf>> {
         crate::store::host::host_libraries()
+    }
+
+    fn file_owner(&self, path: &Path) -> Result<Option<String>> {
+        let Ok(output) = Self::query(&["-qf", "--qf", "%{NAME}\\n", "--", &path.to_string_lossy()])
+        else {
+            return Ok(None);
+        };
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_string()))
     }
 }

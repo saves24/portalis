@@ -8,25 +8,6 @@ use super::store_paths::{fingerprinted_store_id, store_id};
 use super::types::*;
 
 
-
-/// Reads only the runtime policy section from a manifest file, failing loudly
-/// on any problem instead of degrading silently.
-pub(crate) fn read_runtime_policy(path: &std::path::Path) -> Result<super::types::RuntimePolicy> {
-    #[derive(serde::Deserialize, Default)]
-    struct Envelope {
-        #[serde(default)]
-        runtime: super::types::RuntimePolicy,
-    }
-    let body = read_manifest_body(path)?;
-    let envelope: Envelope =
-        serde_json::from_slice(&body).context("parsing store manifest runtime policy")?;
-    Ok(envelope.runtime)
-}
-
-
-
-
-
 fn expected_layout_owner() -> u32 {
     unsafe { libc::geteuid() }
 }
@@ -204,11 +185,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
         anyhow::bail!("invalid archive SHA-256 in store manifest: {}", manifest.id);
     }
     if let Some(fingerprint) = &manifest.plan_fingerprint {
-        if fingerprint.len() != 64
-            || !fingerprint
-                .chars()
-                .all(crate::util::is_lower_hex_digit)
-        {
+        if fingerprint.len() != 64 || !fingerprint.chars().all(crate::util::is_lower_hex_digit) {
             anyhow::bail!("invalid plan fingerprint in store manifest: {fingerprint:?}");
         }
         if crate::store::plan::plan_fingerprint(&manifest.plan) != *fingerprint {

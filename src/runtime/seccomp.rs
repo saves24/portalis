@@ -89,7 +89,6 @@ pub(crate) fn build_filter(blocked: &[i64]) -> Vec<SockFilter> {
 
 /// Serialize a filter program into raw cBPF bytes for writing into a
 /// memfd/pipe handed to `bwrap --seccomp`.
-#[allow(dead_code)]
 pub(crate) fn filter_bytes(filter: &[SockFilter]) -> Vec<u8> {
     let mut out = Vec::with_capacity(std::mem::size_of_val(filter));
     for inst in filter {
@@ -99,45 +98,4 @@ pub(crate) fn filter_bytes(filter: &[SockFilter]) -> Vec<u8> {
         out.extend_from_slice(&inst.k.to_ne_bytes());
     }
     out
-}
-
-/// Close inherited file descriptors 3 and above in the forked child before
-/// exec. Prefers close_range(2); on ENOSYS falls back to getrlimit
-/// (RLIMIT_NOFILE) + per-fd close up to 65536. Callable from pre_exec: only
-/// async-signal safe syscalls, no heap allocation.
-pub(crate) fn close_inherited_fds() -> std::io::Result<()> {
-    // SAFETY: close_range takes three primitive arguments; no pointers.
-    let rc = unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) };
-    if rc == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() != Some(libc::ENOSYS) {
-        return Err(error);
-    }
-    let mut rlimit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes into a properly aligned &mut rlimit.
-    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlimit) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let limit = rlimit.rlim_cur.min(65536) as u32;
-    let mut fd = 3u32;
-    while fd < limit {
-        // SAFETY: close takes a single fd int.
-        let rc = unsafe { libc::close(fd as libc::c_int) };
-        if rc != 0 {
-            let error = std::io::Error::last_os_error();
-            match error.raw_os_error() {
-                // Already-closed or interrupted: keep scanning.
-                Some(libc::EBADF) | Some(libc::EINTR) => {}
-                _ => return Err(error),
-            }
-        }
-        fd += 1;
-    }
-    Ok(())
 }

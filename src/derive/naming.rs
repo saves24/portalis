@@ -20,6 +20,9 @@ pub(super) fn source_marker(relative: &str) -> Option<&'static str> {
         "pyproject.toml" => Some("pyproject.toml"),
         "go.mod" => Some("go.mod"),
         "build.sh" => Some("build.sh"),
+        "BUILD.gn" => Some("BUILD.gn"),
+        ".gn" => Some(".gn"),
+        "DEPS" => Some("DEPS"),
         _ => None,
     }
 }
@@ -33,6 +36,7 @@ pub(super) fn marker_rank(marker: &str) -> u8 {
         "CMakeLists.txt" => 4,
         "setup.py" | "pyproject.toml" => 3,
         "go.mod" => 5,
+        "BUILD.gn" | ".gn" | "DEPS" => 5,
         "build.sh" => 1,
         "Makefile" => 2,
         _ => 0,

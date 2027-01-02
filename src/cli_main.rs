@@ -7,13 +7,6 @@ use clap::Parser;
 
 pub fn main() {
     let cli = Cli::parse();
-    if matches!(&cli.command, Some(Commands::Daemon)) {
-        if let Err(err) = crate::portalisd::daemon::run() {
-            eprintln!("portalisd: {err:#}");
-            std::process::exit(1);
-        }
-        return;
-    }
     // a build step that detaches must leave its children below this process
     util::become_subreaper();
     if let Err(err) = run(cli) {
@@ -68,7 +61,7 @@ fn dispatch(
 }
 
 fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<bool> {
-    let Some(Commands::Profile { command }) = command else {
+    let Some(Commands::Profile { command, .. }) = command else {
         return Ok(false);
     };
     match command {
@@ -102,12 +95,6 @@ fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<b
             }
             crate::store::clean::clean(paths, *yes, lock.as_ref())?;
             Ok(true)
-        }
-        ProfileCommand::Export { .. } => {
-            bail!("bundle export is disabled: the bundle feature is not complete")
-        }
-        ProfileCommand::Import { .. } => {
-            bail!("bundle import is disabled: the bundle feature is not complete")
         }
         ProfileCommand::Install { targets } => {
             if !targets.iter().all(|target| {
@@ -158,11 +145,11 @@ fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<b
             crate::commands::profile::wipe(paths, *keep, &_lock)?;
             Ok(true)
         }
-        ProfileCommand::Repair { runtime_only } => {
+        ProfileCommand::Repair => {
             paths.require_initialized()?;
             let _lock = util::lock_state(paths)?;
             crate::install::recover_before_write(paths, &_lock)?;
-            crate::commands::profile::repair(paths, &_lock, *runtime_only)?;
+            crate::commands::profile::repair(paths, &_lock)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -171,7 +158,7 @@ fn dispatch_store_command(command: Option<&Commands>, paths: &Paths) -> Result<b
 
 fn command_profile(command: Option<&Commands>) -> Option<&ProfileCommand> {
     match command {
-        Some(Commands::Profile { command }) => Some(command),
+        Some(Commands::Profile { command, .. }) => Some(command),
         _ => None,
     }
 }
@@ -181,12 +168,11 @@ fn user_command_writes(command: Option<&Commands>) -> bool {
         Some(
             ProfileCommand::Install { .. }
             | ProfileCommand::Upgrade { .. }
-            | ProfileCommand::Import { .. }
             | ProfileCommand::Remove { .. }
             | ProfileCommand::Rollback { .. }
             | ProfileCommand::Use { .. }
             | ProfileCommand::Wipe { .. }
-            | ProfileCommand::Repair { .. },
+            | ProfileCommand::Repair,
         ) => true,
         Some(ProfileCommand::Clean { yes }) => *yes,
         _ => false,
@@ -207,26 +193,21 @@ fn run(cli: Cli) -> Result<()> {
         println!("{} {}", COMMAND_NAME, env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let paths = Paths::detect()?;
+    let (user, system) = match cli.command.as_ref() {
+        Some(Commands::Profile { user, system, .. }) => (*user, *system),
+        _ => (false, false),
+    };
+    let paths = if user {
+        if util::is_root() {
+            bail!("user scope must be run as a normal user without sudo");
+        }
+        Paths::detect_user()?
+    } else if system {
+        Paths::detect_system()?
+    } else {
+        Paths::detect()?
+    };
     paths.validate()?;
-    // Bundle commands stay hidden and disabled.
-    match command_profile(cli.command.as_ref()) {
-        Some(ProfileCommand::Export { .. }) => {
-            bail!("bundle export is disabled: the bundle feature is not complete")
-        }
-        Some(ProfileCommand::Import { .. }) => {
-            bail!("bundle import is disabled: the bundle feature is not complete")
-        }
-        Some(ProfileCommand::Install { targets })
-            if targets.iter().any(|target| {
-                target.ends_with(".portalis-bundle")
-                    || crate::bundle::is_bundle_archive(std::path::Path::new(target))
-            }) =>
-        {
-            bail!("bundle import is disabled: the bundle feature is not complete")
-        }
-        _ => {}
-    }
     if paths.is_user() {
         say!("user scope ({})", paths.display_root().display());
         if user_command_writes(cli.command.as_ref()) && !paths.is_initialized() {
@@ -237,7 +218,11 @@ fn run(cli: Cli) -> Result<()> {
         if command_requires_root(cli.command.as_ref()) && !util::is_root() {
             bail!("this command requires root privileges; run it with sudo");
         }
-        paths.require_initialized()?;
+        if user_command_writes(cli.command.as_ref()) {
+            paths.ensure_initialized_for_write()?;
+        } else {
+            paths.require_initialized()?;
+        }
     }
     if matches!(
         command_profile(cli.command.as_ref()),
@@ -257,7 +242,7 @@ fn run(cli: Cli) -> Result<()> {
         json::done(serde_json::json!({ "kind": "doctor" }));
         return Ok(());
     }
-    let Some(Commands::Profile { command }) = cli.command else {
+    let Some(Commands::Profile { command, .. }) = cli.command else {
         bail!("a command is required");
     };
     let _lock = util::lock_state(&paths)?;

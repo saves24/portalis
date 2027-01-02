@@ -3,11 +3,6 @@ use std::fs;
 use std::path::Path;
 
 use super::super::plan::{PlanEntryKind, PlanEntryOrigin, StorePlan};
-use crate::paths::Paths;
-
-pub(crate) fn logical_path(paths: &Paths, path: &Path) -> String {
-    paths.logical_path(path)
-}
 
 pub(crate) fn ensure_store_destination_absent(destination: &Path) -> Result<()> {
     match fs::symlink_metadata(destination) {
@@ -140,11 +135,4 @@ pub(crate) fn find_host_entry(plan: &StorePlan) -> Option<String> {
         .iter()
         .find(|entry| entry.target == target)
         .and_then(|entry| entry.host_path.clone())
-}
-
-pub(crate) fn is_portalis_launcher(body: &[u8]) -> bool {
-    let marker = b"# portalis-store-id=";
-    body.split(|byte| *byte == b'\n')
-        .any(|line| line.starts_with(marker))
-        || body.starts_with(b"#!/bin/sh\n# moirse launcher for ")
 }
